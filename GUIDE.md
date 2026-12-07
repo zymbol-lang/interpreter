@@ -2213,6 +2213,22 @@ i = 99
 >> ¶    // → 0 3 6 9
 ```
 
+### Arithmetic in the Ends
+
+Each end of a range, and its step, is a whole expression of arithmetic: `..` binds
+looser than `+ - * / ^`, so no parentheses are needed.
+
+```zymbol
+first = 1
+last = 4
+@ i:first + 1..last - 1 { >> i " " }
+>> ¶    // → 2 3
+
+n = 3
+@ i:0..n * 3:n - 1 { >> i " " }
+>> ¶    // → 0 2 4 6 8
+```
+
 ### Reverse Range with Step
 
 ```zymbol

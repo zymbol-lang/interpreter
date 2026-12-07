@@ -1181,80 +1181,93 @@ impl<W: Write> Interpreter<W> {
 
     /// Evaluate collection insert operator: collection$+[index] element
     pub(crate) fn eval_collection_insert(&mut self, op: &CollectionInsertExpr) -> Result<Value> {
-        let collection = self.eval_expr(&op.collection)?;
+        let mut collection = self.eval_expr(&op.collection)?;
         let index_val = self.eval_expr(&op.index)?;
         let element = self.eval_expr(&op.element)?;
+        Self::insert_in(&mut collection, index_val, element, op.span)?;
+        Ok(collection)
+    }
 
+    /// `$+[i] v` on a collection where it is — see `append_in`. Every check
+    /// comes before the insertion. An array or a tuple with one owner moves
+    /// its tail by one place and copies nothing (BUG-ZYE-014: the receiver was
+    /// held twice while it was edited, so every insertion copied all of it).
+    pub(crate) fn insert_in(
+        collection: &mut Value,
+        index_val: Value,
+        element: Value,
+        span: zymbol_span::Span,
+    ) -> Result<()> {
         let index = match index_val {
             Value::Int(n) => n,
             _ => return Err(RuntimeError::kinded(
                 "Type",
                 format!("$+[i] index must be an integer, got {}", index_val.type_label()),
-                op.span,
+                span,
             )),
         };
         if index <= 0 {
             return Err(RuntimeError::Generic {
                 message: format!("$+[i] index must be positive (1-based, use 1 to insert at the beginning), got {}", index),
-                span: op.span,
+                span,
             });
         }
         let i = (index - 1) as usize;
 
         match collection {
-            Value::Array(mut arr) => {
+            Value::Array(arr) => {
                 if i > arr.len() {
                     return Err(RuntimeError::Generic {
                         message: format!("$+[{}] index out of bounds for array of length {}", index, arr.len()),
-                        span: op.span,
+                        span,
                     });
                 }
-                zymbol_common::count::make_mut(&mut arr).insert(i, element);
-                Ok(Value::Array(arr))
+                zymbol_common::count::make_mut(arr).insert(i, element);
+                Ok(())
             }
-            Value::Tuple(mut tup) => {
+            Value::Tuple(tup) => {
                 if i > tup.len() {
                     return Err(RuntimeError::Generic {
                         message: format!("$+[{}] index out of bounds for tuple of length {}", index, tup.len()),
-                        span: op.span,
+                        span,
                     });
                 }
-                zymbol_common::count::make_mut(&mut tup).insert(i, element);
-                Ok(Value::Tuple(tup))
+                zymbol_common::count::make_mut(tup).insert(i, element);
+                Ok(())
             }
             Value::NamedTuple(_) => Err(RuntimeError::kinded(
                 "Type",
                 "$+[i] is not supported on named tuples — no field name available".to_string(),
-                op.span,
+                span,
             )),
             Value::String(s) => {
                 let mut chars: Vec<char> = s.chars().collect();
                 if i > chars.len() {
                     return Err(RuntimeError::Generic {
                         message: format!("$+[{}] index out of bounds for string of length {}", index, chars.len()),
-                        span: op.span,
+                        span,
                     });
                 }
                 match element {
-                    Value::Char(c) => { chars.insert(i, c); Ok(Value::String(chars.iter().collect())) }
+                    Value::Char(c) => chars.insert(i, c),
                     Value::String(ref ins) => {
-                        let insert_chars: Vec<char> = ins.chars().collect();
-                        for (j, c) in insert_chars.iter().enumerate() {
-                            chars.insert(i + j, *c);
+                        for (j, c) in ins.chars().enumerate() {
+                            chars.insert(i + j, c);
                         }
-                        Ok(Value::String(chars.iter().collect()))
                     }
-                    _ => Err(RuntimeError::kinded(
+                    _ => return Err(RuntimeError::kinded(
                         "Type",
                         format!("$+[i] on string requires char or string element, got {}", element.type_label()),
-                        op.span,
+                        span,
                     )),
                 }
+                *collection = Value::String(chars.iter().collect::<String>().into());
+                Ok(())
             }
             _ => Err(RuntimeError::kinded(
                 "Type",
                 format!("$+[i] requires an array, tuple, or string, got {}", collection.type_label()),
-                op.span,
+                span,
             )),
         }
     }
@@ -1378,19 +1391,37 @@ impl<W: Write> Interpreter<W> {
 
     /// Evaluate collection remove range operator: collection$-[start..end]
     pub(crate) fn eval_collection_remove_range(&mut self, op: &CollectionRemoveRangeExpr) -> Result<Value> {
-        let collection = self.eval_expr(&op.collection)?;
+        let mut collection = self.eval_expr(&op.collection)?;
+        let length = Self::remove_range_length(&collection, op.span)?;
+        let (start, end) = self.remove_range_bounds(op, length)?;
+        Self::remove_range_in(&mut collection, start, end, op.span)?;
+        Ok(collection)
+    }
 
-        let length = match &collection {
-            Value::Array(a) => a.len(),
-            Value::Tuple(t) => t.len(),
-            Value::NamedTuple(f) => f.len(),
-            Value::String(s) => s.char_len(),
-            _ => return Err(RuntimeError::kinded(
+    /// The length `$-[a..b]` measures its bounds against, or the refusal of a
+    /// receiver that has none. It comes before either bound is evaluated.
+    pub(crate) fn remove_range_length(collection: &Value, span: zymbol_span::Span) -> Result<usize> {
+        match collection {
+            Value::Array(a) => Ok(a.len()),
+            Value::Tuple(t) => Ok(t.len()),
+            Value::NamedTuple(f) => Ok(f.len()),
+            Value::String(s) => Ok(s.char_len()),
+            _ => Err(RuntimeError::kinded(
                 "Type",
                 format!("$-[..] requires an array, tuple, or string, got {}", collection.type_label()),
-                op.span,
+                span,
             )),
-        };
+        }
+    }
+
+    /// The bounds of `$-[a..b]` and `$-[a:n]`, 0-based and end-exclusive, each
+    /// evaluated and checked in turn: a bad start is refused before the end is
+    /// evaluated.
+    pub(crate) fn remove_range_bounds(
+        &mut self,
+        op: &CollectionRemoveRangeExpr,
+        length: usize,
+    ) -> Result<(usize, usize)> {
 
         // What the reader WROTE, for the diagnostics below — see the slice above.
         let mut written_start: i64 = 1;
@@ -1477,24 +1508,37 @@ impl<W: Write> Interpreter<W> {
                 op.span,
             ));
         }
+        Ok((start, end))
+    }
+
+    /// `$-[a..b]` on a collection where it is, with bounds `remove_range_bounds`
+    /// has already checked — see `append_in`. An array or a tuple with one
+    /// owner closes the gap and copies nothing (BUG-ZYE-014).
+    pub(crate) fn remove_range_in(
+        collection: &mut Value,
+        start: usize,
+        end: usize,
+        span: zymbol_span::Span,
+    ) -> Result<()> {
         // i == j → no-op
         if start == end {
-            return Ok(collection);
+            return Ok(());
         }
 
         match collection {
-            Value::Array(mut arr) => { zymbol_common::count::make_mut(&mut arr).drain(start..end); Ok(Value::Array(arr)) }
-            Value::Tuple(mut tup) => { zymbol_common::count::make_mut(&mut tup).drain(start..end); Ok(Value::Tuple(tup)) }
+            Value::Array(arr) => { zymbol_common::count::make_mut(arr).drain(start..end); Ok(()) }
+            Value::Tuple(tup) => { zymbol_common::count::make_mut(tup).drain(start..end); Ok(()) }
             // Removing a RUN of keys by position: same family, same refusal.
             Value::NamedTuple(fields) => Err(RuntimeError::kinded(
                 "Type",
                 dict_not_positional("d$-[a..b]", fields.first().map(|(k, _)| k.as_str())),
-                op.span,
+                span,
             )),
             Value::String(s) => {
                 let mut chars: Vec<char> = s.chars().collect();
                 chars.drain(start..end);
-                Ok(Value::String(chars.iter().collect()))
+                *collection = Value::String(chars.iter().collect());
+                Ok(())
             }
             _ => unreachable!(),
         }

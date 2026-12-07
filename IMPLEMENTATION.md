@@ -965,10 +965,11 @@ juxtapose_token =
     2.  Logical OR     ||
     3.  Logical AND    &&
     4.  Comparison     ==  <>  <  >  <=  >=
-    5.  Addition       +  -
-    6.  Multiplication *  /  %
-    7.  Power          ^   (right-associative)
-    8.  Range          ..  (and ..  :step)
+    5.  Range          ..  (and ..  :step; each part an addition —
+                                    BUG-ZYE-009, 2026-12-07)
+    6.  Addition       +  -
+    7.  Multiplication *  /  %
+    8.  Power          ^   (right-associative)
     9.  Unary          !  -  +   (applies to the operand WITH its postfix:
                                     -v[1] is -(v[1]) — GLB-145, 2026-10-21)
     10. Postfix        []  .  ()  $ops  #ops  ::
@@ -996,9 +997,25 @@ logic_and_expr =
   ;
 
 comparison_expr =
-    addition_expr
-  | comparison_expr , ( "==" | "<>" | "<" | ">" | "<=" | ">=" ) , addition_expr
+    range_expr
+  | comparison_expr , ( "==" | "<>" | "<" | ">" | "<=" | ">=" ) , range_expr
   ;
+
+(*
+  Range expression: start..end  or  start..end:step
+  `..` binds looser than arithmetic and tighter than comparison: each of the
+  three parts is an addition, so  @ i:r1 + 1..r2 - 1  runs from r1 + 1 to
+  r2 - 1 (BUG-ZYE-009, decided by the author on 2026-12-07). Until then the
+  parts were postfix expressions, and the two Rust parsers read that loop as
+  r1 + (1..r2) - 1 and refused it; the browser engine read it as written.
+  A range is still only an iterable (D4): anywhere but the head of a for-each
+  loop it is refused, "ranges can only be used in for-each loops".
+*)
+range_expr =
+    addition_expr
+  | addition_expr , ".." , addition_expr , [ ":" , addition_expr ]
+  ;
+
 
 addition_expr =
     mul_expr
@@ -1015,18 +1032,8 @@ mul_expr =
 
 (*  Power is right-associative: 2^3^4 = 2^(3^4)  *)
 power_expr =
-    range_expr
-  | range_expr , "^" , power_expr
-  ;
-
-(*
-  Range expression: start..end  or  start..end:step
-  Both endpoints are parsed at postfix level.
-  Valid wherever a full expression is valid.
-*)
-range_expr =
     postfix_expr
-  | postfix_expr , ".." , postfix_expr , [ ":" , postfix_expr ]
+  | postfix_expr , "^" , power_expr
   ;
 
 (*

@@ -889,39 +889,37 @@ impl Parser {
     // Parse multiplication/division/modulo: *, /, %
     // Parse power/exponentiation: ^ (right-associative)
 
-    /// Parse range expression: start..end (only literals and identifiers allowed)
-    fn parse_range(&mut self) -> Result<Expr, Diagnostic> {
-        let start = self.parse_postfix()?;
+    /// Parse range expression: `start..end` and `start..end:step`.
+    ///
+    /// `..` binds looser than arithmetic and tighter than comparison: each of
+    /// the three parts is an addition, so `@ i:r1 + 1..r2 - 1` runs from
+    /// `r1 + 1` to `r2 - 1` (BUG-ZYE-009, decided by the author on 2026-12-07).
+    /// It used to take each part as a postfix, which read that loop as
+    /// `r1 + (1..r2) - 1` and refused it, while the browser engine read the
+    /// parts as additions already. A range is still only an iterable: written
+    /// anywhere else it is refused, at the same place as before.
+    pub(crate) fn parse_range(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.parse_addition()?;
 
-        // Check for .. operator
-        if matches!(self.peek().kind, TokenKind::DotDot) {
-            self.advance(); // consume ..
+        if !matches!(self.peek().kind, TokenKind::DotDot) {
+            return Ok(start);
+        }
+        self.advance(); // consume ..
+        let end = self.parse_addition()?;
 
-            let end = self.parse_postfix()?;
-
-            // Check for optional step: :step
-            if matches!(self.peek().kind, TokenKind::Colon) {
-                self.advance(); // consume :
-                let step = self.parse_postfix()?;
-                let span = start.span().to(&step.span());
-
-                Ok(Expr::Range(RangeExpr::with_step(
-                    Box::new(start),
-                    Box::new(end),
-                    Box::new(step),
-                    span,
-                )))
-            } else {
-                let span = start.span().to(&end.span());
-
-                Ok(Expr::Range(RangeExpr::new(
-                    Box::new(start),
-                    Box::new(end),
-                    span,
-                )))
-            }
+        if matches!(self.peek().kind, TokenKind::Colon) {
+            self.advance(); // consume :
+            let step = self.parse_addition()?;
+            let span = start.span().to(&step.span());
+            Ok(Expr::Range(RangeExpr::with_step(
+                Box::new(start),
+                Box::new(end),
+                Box::new(step),
+                span,
+            )))
         } else {
-            Ok(start)
+            let span = start.span().to(&end.span());
+            Ok(Expr::Range(RangeExpr::new(Box::new(start), Box::new(end), span)))
         }
     }
 
@@ -2013,6 +2011,33 @@ mod tests {
         assert_eq!(stmts.len(), 3); // SetNumeralMode + Output + Newline
         assert!(matches!(stmts[0], Statement::SetNumeralMode { base: 0x0030, .. }));
         assert!(matches!(stmts[1], Statement::Output(_)));
+    }
+
+    /// BUG-ZYE-009: `..` binds looser than arithmetic. Each end and the step of
+    /// a range is a whole addition, so `@ i:a + 1..b - 1:c * 2` is one range
+    /// whose three parts are binary expressions, not `a + (1..b) - …`.
+    #[test]
+    fn range_ends_and_step_are_additions() {
+        use zymbol_ast::Expr;
+        use zymbol_common::BinaryOp;
+        let stmts = parse("@ i:a + 1..b - 1:c * 2 { }");
+        let Statement::Loop(l) = &stmts[0] else { panic!("expected a loop, got {:?}", stmts[0]) };
+        let Some(iterable) = l.iterable.as_deref() else { panic!("expected a for-each loop") };
+        let Expr::Range(r) = iterable else { panic!("expected a range, got {:?}", iterable) };
+        assert!(matches!(&*r.start, Expr::Binary(b) if b.op == BinaryOp::Add));
+        assert!(matches!(&*r.end, Expr::Binary(b) if b.op == BinaryOp::Sub));
+        assert!(matches!(r.step.as_deref(), Some(Expr::Binary(b)) if b.op == BinaryOp::Mul));
+    }
+
+    /// And tighter than comparison: `a < 1..3` is a comparison against a
+    /// range, which is refused later, not a range that starts at `a < 1`.
+    #[test]
+    fn range_binds_tighter_than_comparison() {
+        use zymbol_ast::Expr;
+        let stmts = parse("x = a < 1..3");
+        let Statement::Assignment(asg) = &stmts[0] else { panic!("expected an assignment") };
+        let Expr::Binary(b) = &asg.value else { panic!("expected a comparison, got {:?}", asg.value) };
+        assert!(matches!(&*b.right, Expr::Range(_)));
     }
 }
 

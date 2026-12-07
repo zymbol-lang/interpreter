@@ -3083,29 +3083,32 @@ impl<W: Write> VM<W> {
                             "$+[i] index must be positive (1-based, use 1 to insert at the beginning), got {}", idx)));
                     }
                     let val = rreg!(val_reg).clone();
-                    match self.value_stack[base + arr_reg as usize].clone() {
+                    // In place: the register is the only owner of an array a
+                    // statement edits, so its tail moves by one and nothing is
+                    // copied. It cloned the whole array into a new one on every
+                    // insertion (BUG-ZYE-014). Checked before it is touched.
+                    let i = (idx - 1) as usize;
+                    match &mut self.value_stack[base + arr_reg as usize] {
                         Value::Array(rc_arr) => {
-                            let mut arr = rc_arr.as_ref().clone();
-                            if idx <= 0 || (idx - 1) as usize > arr.len() {
-                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for array of length {}", idx, arr.len())));
+                            if i > rc_arr.len() {
+                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for array of length {}", idx, rc_arr.len())));
                             }
-                            arr.insert((idx - 1) as usize, val);
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
+                            zymbol_common::count::make_mut(rc_arr).insert(i, val);
                         }
                         Value::Tuple(rc_tup) => {
-                            let mut tup = rc_tup.as_ref().clone();
-                            if idx <= 0 || (idx - 1) as usize > tup.len() {
-                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for tuple of length {}", idx, tup.len())));
+                            if i > rc_tup.len() {
+                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for tuple of length {}", idx, rc_tup.len())));
                             }
-                            tup.insert((idx - 1) as usize, val);
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
+                            zymbol_common::count::make_mut(rc_tup).insert(i, val);
                         }
-                        Value::String(rc_s) => {
-                            let mut chars: Vec<char> = rc_s.chars().collect();
-                            if idx <= 0 || (idx - 1) as usize > chars.len() {
+                        slot @ Value::String(_) => {
+                            let mut chars: Vec<char> = match &*slot {
+                                Value::String(st) => st.chars().collect(),
+                                _ => Vec::new(),
+                            };
+                            if i > chars.len() {
                                 raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for string of length {}", idx, chars.len())));
                             }
-                            let i = (idx - 1) as usize;
                             match val {
                                 Value::Char(c) => { chars.insert(i, c); }
                                 Value::String(ref ins) => {
@@ -3113,7 +3116,7 @@ impl<W: Write> VM<W> {
                                 }
                                 _ => raise!(VmError::TypeMsg(format!("$+[i] on string requires char or string element, got {}", val.type_label()))),
                             }
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(chars.iter().collect()));
+                            *slot = Value::String(ZyStr::new(chars.iter().collect()));
                         }
                         // Same reason as `$+`: a dictionary has no field name
                         // to give what is inserted.
@@ -3158,34 +3161,10 @@ impl<W: Write> VM<W> {
                         },
                         None => (0usize, 0usize),
                     };
-                    match self.value_stack[base + arr_reg as usize].clone() {
-                        Value::Array(rc_arr) => {
-                            let mut arr = rc_arr.as_ref().clone();
-                            if lo <= hi && hi <= arr.len() {
-                                arr.drain(lo..hi);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
-                        }
-                        Value::Tuple(rc_tup) => {
-                            let mut tup = rc_tup.as_ref().clone();
-                            if lo <= hi && hi <= tup.len() {
-                                tup.drain(lo..hi);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
-                        }
-                        Value::NamedTuple(rc_nt) => {
-                            let _ = (lo, hi);
-                            let first = rc_nt.first().map(|(k, _)| k.clone());
-                            raise!(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())));
-                        }
-                        Value::String(rc_s) => {
-                            let mut chars: Vec<char> = rc_s.chars().collect();
-                            if lo <= hi && hi <= chars.len() {
-                                chars.drain(lo..hi);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(chars.iter().collect()));
-                        }
-                        other => raise!(VmError::TypeMsg(format!("$-[..] requires an array, tuple, or string, got {}", other.type_label()))),
+                    // In place, as `$+[i]` (BUG-ZYE-014): it cloned the whole
+                    // array to close the gap.
+                    if let Err(e) = remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi) {
+                        raise!(e);
                     }
                 }
                 &Instruction::ArrayRemoveCount(arr_reg, lo_reg) => {
@@ -3222,27 +3201,8 @@ impl<W: Write> VM<W> {
                         }
                         None => (0usize, 0usize),
                     };
-                    match self.value_stack[base + arr_reg as usize].clone() {
-                        Value::Array(rc_arr) => {
-                            let mut arr = rc_arr.as_ref().clone();
-                            arr.drain(lo..hi);
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
-                        }
-                        Value::Tuple(rc_tup) => {
-                            let mut tup = rc_tup.as_ref().clone();
-                            tup.drain(lo..hi);
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
-                        }
-                        Value::NamedTuple(rc_nt) => {
-                            let first = rc_nt.as_ref().first().map(|(k, _)| k.clone());
-                            raise!(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())));
-                        }
-                        Value::String(rc_s) => {
-                            let mut chars: Vec<char> = rc_s.chars().collect();
-                            chars.drain(lo..hi);
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(chars.iter().collect()));
-                        }
-                        other => raise!(VmError::TypeMsg(format!("$-[..] requires an array, tuple, or string, got {}", other.type_label()))),
+                    if let Err(e) = remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi) {
+                        raise!(e);
                     }
                 }
 
@@ -5588,6 +5548,40 @@ fn slice_span(lo: i64, hi: i64, len: usize) -> Result<SliceSpan, VmError> {
     }
     let (a, b) = range_bounds(lo, hi, len, RangeUse::Slice)?;
     Ok(SliceSpan::Up(a, b))
+}
+
+/// `$-[a..b]` and `$-[a:n]` on the value where it is, with bounds already
+/// checked against it: an array or a tuple with one owner closes the gap and
+/// copies nothing (BUG-ZYE-014). A dictionary has no positions to remove, and
+/// anything else is not a collection.
+fn remove_run_in(slot: &mut Value, lo: usize, hi: usize) -> Result<(), VmError> {
+    match slot {
+        Value::Array(rc_arr) => {
+            if lo <= hi && hi <= rc_arr.len() && lo < hi {
+                zymbol_common::count::make_mut(rc_arr).drain(lo..hi);
+            }
+            Ok(())
+        }
+        Value::Tuple(rc_tup) => {
+            if lo <= hi && hi <= rc_tup.len() && lo < hi {
+                zymbol_common::count::make_mut(rc_tup).drain(lo..hi);
+            }
+            Ok(())
+        }
+        Value::NamedTuple(rc_nt) => {
+            let first = rc_nt.first().map(|(k, _)| k.clone());
+            Err(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())))
+        }
+        Value::String(st) => {
+            let mut chars: Vec<char> = st.chars().collect();
+            if lo <= hi && hi <= chars.len() && lo < hi {
+                chars.drain(lo..hi);
+                *slot = Value::String(ZyStr::new(chars.iter().collect()));
+            }
+            Ok(())
+        }
+        other => Err(VmError::TypeMsg(format!("$-[..] requires an array, tuple, or string, got {}", other.type_label()))),
+    }
 }
 
 fn range_bounds(lo: i64, hi: i64, len: usize, use_: RangeUse) -> Result<(usize, usize), VmError> {

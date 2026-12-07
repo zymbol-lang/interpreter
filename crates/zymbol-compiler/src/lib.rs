@@ -209,7 +209,8 @@ struct FunctionCtx {
     /// Names some `\` in this body ends. Their destruction is tracked at run
     /// time, and reading one checks it (ZYVM-005).
     destroyable: HashSet<String>,
-    /// Temporaries a call has written its result into and nothing has shown
+    /// Temporaries that may hold a collection: a call has written its result
+    /// into them, or a literal was built in them, and nothing has shown them
     /// to be a number since (ZYVM-022). `release_temps` clears them when their
     /// statement ends: a result used once and dropped — `big()$#` — stayed
     /// alive in its register until another temporary reused it, so two such
@@ -219,7 +220,13 @@ struct FunctionCtx {
     /// nothing — `acc + classify(i)` paid one a turn. Clearing every
     /// temporary of unknown type cost 18.7 % of the steps of `bench/big`;
     /// this costs 0.05 %.
-    call_results: HashSet<Reg>,
+    ///
+    /// A literal is the same case (BUG-ZYE-011, 2026-12-07): `[(big, 1)]`
+    /// builds the tuple in a temporary and pushes a second reference to it,
+    /// so the temporary kept the tuple — and the array inside it — alive
+    /// after the statement, and the first edit of that array, taken out of
+    /// the tuple later, copied all of it.
+    collection_temps: HashSet<Reg>,
 }
 
 impl FunctionCtx {
@@ -232,7 +239,7 @@ impl FunctionCtx {
             state_temps: Vec::new(),
             postfix_hot_vars: HashSet::new(),
             destroyable: HashSet::new(),
-            call_results: HashSet::new(),
+            collection_temps: HashSet::new(),
             reg_types: Vec::new(),
             next_reg: 0,
             live_temps: Vec::new(),
@@ -320,8 +327,8 @@ impl FunctionCtx {
             }
             if self.poison_temps {
                 self.emit(Instruction::LoadInt(r, POISON));
-            } else if self.call_results.remove(&r) {
-                // A call's result, perhaps a collection: let it go now.
+            } else if self.collection_temps.remove(&r) {
+                // A call's result or a literal, perhaps a collection: let it go now.
                 self.emit(Instruction::LoadUnit(r));
             }
             self.free_temps.push(r);
@@ -338,19 +345,20 @@ impl FunctionCtx {
 
     fn emit(&mut self, instr: Instruction) -> usize {
         match &instr {
-            Instruction::Call(d, ..) | Instruction::CallDynamic(d, ..) | Instruction::CallBuiltin(d, ..) => {
-                self.call_results.insert(*d);
+            Instruction::Call(d, ..) | Instruction::CallDynamic(d, ..) | Instruction::CallBuiltin(d, ..)
+            | Instruction::NewArray(d) | Instruction::MakeTuple(d, _) | Instruction::MakeNamedTuple(d, ..) => {
+                self.collection_temps.insert(*d);
             }
             Instruction::AddInt(_, a, b) | Instruction::SubInt(_, a, b) | Instruction::MulInt(_, a, b)
             | Instruction::DivInt(_, a, b) | Instruction::ModInt(_, a, b) | Instruction::PowInt(_, a, b)
             | Instruction::AddFloat(_, a, b) | Instruction::SubFloat(_, a, b) | Instruction::MulFloat(_, a, b)
             | Instruction::DivFloat(_, a, b) | Instruction::PowFloat(_, a, b) => {
-                self.call_results.remove(a);
-                self.call_results.remove(b);
+                self.collection_temps.remove(a);
+                self.collection_temps.remove(b);
             }
             Instruction::NegInt(_, a) | Instruction::NegFloat(_, a)
             | Instruction::AddIntImm(_, a, _) | Instruction::SubIntImm(_, a, _) | Instruction::MulIntImm(_, a, _) => {
-                self.call_results.remove(a);
+                self.collection_temps.remove(a);
             }
             _ => {}
         }
@@ -766,7 +774,17 @@ impl Compiler {
             let mut reachable: HashSet<String> = HashSet::new();
             for stmt in &program.statements {
                 if let Statement::FunctionDecl(decl) = stmt {
-                    reachable.extend(zymbol_semantic::mentioned_names(&decl.body));
+                    // A parameter shadows the file variable of the same name
+                    // in the whole body: `take(bufs<~)` mentions its own
+                    // `bufs`, never the file's, and giving the file's a slot
+                    // for it made every call copy the collection it lent
+                    // (BUG-ZYE-011).
+                    let own: HashSet<&str> = decl.parameters.iter().map(|p| p.name.as_str()).collect();
+                    reachable.extend(
+                        zymbol_semantic::mentioned_names(&decl.body)
+                            .into_iter()
+                            .filter(|n| !own.contains(n.as_str())),
+                    );
                 }
             }
             for stmt in &program.statements {
@@ -1856,6 +1874,61 @@ impl Compiler {
                     Self::release_state_temps(g, &[t, r_idx], ctx);
                     ctx.emit(Instruction::DetachGlobal(g, t));
                     ctx.emit(Instruction::ArrayRemove(t, r_idx));
+                    ctx.emit(Instruction::StoreGlobal(g, t));
+                    return Ok(());
+                }
+                Receiver::Copy => {}
+            },
+            // `a$+[i] v` and `a$-[i..j]`, edited where they are, as `$-[i]`
+            // above. They compiled to a copy of the receiver into a temporary,
+            // the edit on the temporary and a store back: the array was held
+            // twice while it was edited, so every insertion and every removal
+            // of a run cost all of it (BUG-ZYE-014).
+            Expr::CollectionInsert(ci) => match receiver_of(&ci.collection) {
+                Receiver::Own(mirror) => {
+                    let reg = ctx.get_reg(name)?;
+                    let r_idx = self.compile_expr(&ci.index, ctx)?;
+                    let r_elem = self.compile_expr(&ci.element, ctx)?;
+                    if let Some(g) = mirror {
+                        ctx.emit(Instruction::DetachGlobal(g, reg));
+                    }
+                    ctx.emit(Instruction::ArrayInsert(reg, r_idx, r_elem));
+                    if let Some(g) = mirror {
+                        ctx.emit(Instruction::StoreGlobal(g, reg));
+                    }
+                    return Ok(());
+                }
+                Receiver::State(g) => {
+                    let t = self.compile_expr(&ci.collection, ctx)?;
+                    let r_idx = self.compile_expr(&ci.index, ctx)?;
+                    let r_elem = self.compile_expr(&ci.element, ctx)?;
+                    Self::release_state_temps(g, &[t, r_idx, r_elem], ctx);
+                    ctx.emit(Instruction::DetachGlobal(g, t));
+                    ctx.emit(Instruction::ArrayInsert(t, r_idx, r_elem));
+                    ctx.emit(Instruction::StoreGlobal(g, t));
+                    return Ok(());
+                }
+                Receiver::Copy => {}
+            },
+            Expr::CollectionRemoveRange(cr) => match receiver_of(&cr.collection) {
+                Receiver::Own(mirror) => {
+                    let reg = ctx.get_reg(name)?;
+                    let r_lo = self.compile_remove_range_bounds(cr, reg, ctx)?;
+                    if let Some(g) = mirror {
+                        ctx.emit(Instruction::DetachGlobal(g, reg));
+                    }
+                    ctx.emit(Self::remove_range_instruction(cr, reg, r_lo));
+                    if let Some(g) = mirror {
+                        ctx.emit(Instruction::StoreGlobal(g, reg));
+                    }
+                    return Ok(());
+                }
+                Receiver::State(g) => {
+                    let t = self.compile_expr(&cr.collection, ctx)?;
+                    let r_lo = self.compile_remove_range_bounds(cr, t, ctx)?;
+                    Self::release_state_temps(g, &[t, r_lo, r_lo + 1], ctx);
+                    ctx.emit(Instruction::DetachGlobal(g, t));
+                    ctx.emit(Self::remove_range_instruction(cr, t, r_lo));
                     ctx.emit(Instruction::StoreGlobal(g, t));
                     return Ok(());
                 }
@@ -3654,10 +3727,23 @@ impl Compiler {
                 // temporary, and the write came back to that temporary: store
                 // it. The VM lost it, where the tree-walker and zyjs kept it
                 // (ZYVM-014).
+                //
+                // And a script's file variable that a function captures is
+                // mirrored in a slot, written from `<main>` on every
+                // assignment: the write that came back to its register has to
+                // reach the slot too. It did not, so a function calling a
+                // lambda kept in the variable called the one it was before
+                // `swap(f<~)` (BUG-ZYE-011, 2026-12-07) — and the slot kept the
+                // old collection alive, so the next edit of what had been
+                // inside it copied all of it.
+                let in_main = ctx.name == "<main>";
                 let to_store: Vec<(u16, Reg)> = pairs.iter().filter_map(|&(i, reg)| {
                     match call.arguments[i as usize].unwrap_group() {
                         Expr::Identifier(id) if ctx.get_reg(&id.name).is_err() => {
                             self.global_var_map.get(&id.name).map(|&g| (g, reg))
+                        }
+                        Expr::Identifier(id) if in_main => {
+                            self.file_var_map.get(&id.name).map(|&g| (g, reg))
                         }
                         _ => None,
                     }
@@ -4783,6 +4869,22 @@ impl Compiler {
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
         let r_coll = self.compile_expr(&cr.collection, ctx)?;
+        let r_lo = self.compile_remove_range_bounds(cr, r_coll, ctx)?;
+        let dst = ctx.alloc_temp()?;
+        ctx.emit(Instruction::CopyReg(dst, r_coll));
+        ctx.emit(Self::remove_range_instruction(cr, dst, r_lo));
+        Ok(dst)
+    }
+
+    /// The two bounds of `$-[a..b]` / `$-[a:n]`, in a consecutive pair whose
+    /// first register is returned: the VM reads `lo` and `lo + 1`. `r_coll`
+    /// is measured when the end is left out.
+    fn compile_remove_range_bounds(
+        &mut self,
+        cr: &zymbol_ast::CollectionRemoveRangeExpr,
+        r_coll: Reg,
+        ctx: &mut FunctionCtx,
+    ) -> Result<Reg, CompileError> {
         // Pre-allocate both bounds consecutively BEFORE any compile_expr calls, so
         // r_hi == r_lo + 1 is always guaranteed (VM reads lo_reg and lo_reg+1).
         let (r_lo, r_hi) = ctx.alloc_temp_pair()?; // r_hi == r_lo + 1
@@ -4804,20 +4906,20 @@ impl Compiler {
             // where the reader wrote a count, and refused `$-[1:0]`, which asks
             // to remove nothing.
             ctx.emit(Instruction::CopyReg(r_hi, r_end));
-        } else if cr.count_based {
+        } else {
             // `$-[start:]` has no count; removing to the end is the range form.
             ctx.emit(Instruction::ArrayLen(r_hi, r_coll));
-        } else {
-            ctx.emit(Instruction::ArrayLen(r_hi, r_coll));
         }
-        let dst = ctx.alloc_temp()?;
-        ctx.emit(Instruction::CopyReg(dst, r_coll));
-        ctx.emit(if cr.count_based && cr.end.is_some() {
-            Instruction::ArrayRemoveCount(dst, r_lo)
+        Ok(r_lo)
+    }
+
+    /// The instruction that removes the run, by range or by count.
+    fn remove_range_instruction(cr: &zymbol_ast::CollectionRemoveRangeExpr, target: Reg, r_lo: Reg) -> Instruction {
+        if cr.count_based && cr.end.is_some() {
+            Instruction::ArrayRemoveCount(target, r_lo)
         } else {
-            Instruction::ArrayRemoveRange(dst, r_lo)
-        });
-        Ok(dst)
+            Instruction::ArrayRemoveRange(target, r_lo)
+        }
     }
 
     fn compile_collection_map(

@@ -170,6 +170,8 @@ impl<W: Write> Interpreter<W> {
             Expr::Index(idx) => self.assign_element_read(assign, idx)?,
             Expr::CollectionAppend(op) => self.assign_append(assign, op)?,
             Expr::CollectionRemoveAt(op) => self.assign_remove_at(assign, op)?,
+            Expr::CollectionInsert(op) => self.assign_insert(assign, op)?,
+            Expr::CollectionRemoveRange(op) => self.assign_remove_range(assign, op)?,
             Expr::CollectionUpdate(op) => self.assign_update(assign, op)?,
             Expr::ConcatBuild(op) => self.assign_concat_build(assign, op)?,
             Expr::Binary(bin) => self.assign_binary(assign, bin)?,
@@ -263,6 +265,50 @@ impl<W: Write> Interpreter<W> {
             }
         }
         Ok(false)
+    }
+
+    /// `arr$+[i] v`, and `s$+[i] c` on a string: inserted where it is. It took
+    /// the general path, which holds the receiver a second time while it
+    /// inserts, so each insertion copied the whole array (BUG-ZYE-014).
+    #[inline(never)]
+    fn assign_insert(&mut self, assign: &Assignment, op: &zymbol_ast::CollectionInsertExpr) -> Result<bool> {
+        let name = assign.name.as_str();
+        if !is_named(name, &op.collection) {
+            return Ok(false);
+        }
+        let read = self.receiver_read_first(name, &[&op.index, &op.element]);
+        let index_val = self.eval_expr(&op.index)?;
+        let element = self.eval_expr(&op.element)?;
+        self.edit_receiver_done(name, read, &op.collection, |c| {
+            Self::insert_in(c, index_val, element, op.span)
+        })
+    }
+
+    /// `arr$-[a..b]` and `arr$-[a:n]`: the run removed where it is
+    /// (BUG-ZYE-014, as `assign_insert`). The general path measures the
+    /// receiver before it evaluates a bound, and refuses one that is not a
+    /// collection before any bound runs; so does this one. A bound that could
+    /// write the receiver, or a receiver not in view, is left to it.
+    #[inline(never)]
+    fn assign_remove_range(&mut self, assign: &Assignment, op: &zymbol_ast::CollectionRemoveRangeExpr) -> Result<bool> {
+        let name = assign.name.as_str();
+        if !is_named(name, &op.collection) {
+            return Ok(false);
+        }
+        let bounds: Vec<&Expr> = op.start.iter().chain(op.end.iter()).map(|b| &**b).collect();
+        if self.operands_may_write(name, &bounds) {
+            return Ok(false);
+        }
+        let length = match self.get_variable(name) {
+            Some(collection) => Self::remove_range_length(collection, op.span)?,
+            None => return Ok(false),
+        };
+        let (start, end) = self.remove_range_bounds(op, length)?;
+        match self.get_variable_mut(name) {
+            Some(slot) => Self::remove_range_in(slot, start, end, op.span)?,
+            None => unreachable!("the receiver was in view a moment ago"),
+        }
+        Ok(true)
     }
 
     /// `arr[i]$~ v`, `d["k"]$~ v` and `d.k$~ v`: one element written in place,

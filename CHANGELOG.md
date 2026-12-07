@@ -14,6 +14,12 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Changed
 
+- **`..` binds looser than arithmetic.** Each end of a range, and its step, is a whole
+  addition: `@ i:r1 + 1..r2 - 1 { … }` runs from `r1 + 1` to `r2 - 1`. The two Rust engines
+  read it as `r1 + (1..r2) - 1` and refused it — inside a for-each loop — with *"ranges can
+  only be used in for-each loops"*, while the browser engines read it as written. `..` still
+  binds tighter than comparison, and a range is still only an iterable (BUG-ZYE-009, decided
+  by the author on 2026-12-07).
 - `zymbol --version` names the release stage: `zymbol 0.0.12 (alpha)`. The stage is a
   label, not part of the version: as `0.0.12-alpha`, no existing `.zyp` would run, since a
   pre-release satisfies no `engine = ">=…"` requirement that does not name it (D-01).
@@ -207,6 +213,20 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   no longer queued as a `'\0'` key ahead of the key it belongs to (ZYJS-074).
 - `zymbol fmt` writes `>>| {` with one space; it wrote two in every program with a TUI block
   (GLB-153).
+- In the VM, an output argument that is a script variable some function reaches — by
+  calling the lambda kept in it — gets the value written back through `<~`: after
+  `swap(f<~)`, a function calling `f` called the lambda from before the call. The write
+  reached the variable's register and not the slot the function reads. In both VMs, the
+  Rust one and `zymbol_vm.js` (BUG-ZYE-011).
+- **Inserting with `$+[i]` and removing a run with `$-[a..b]` / `$-[a:n]` no longer copy the
+  array** when the variable is its only owner, in all four engines: the tail moves, as
+  `$-[i]` and `[i]$~` already did. Each Enter in a 10 000-line ZyEdit buffer copied the 10 000
+  lines (BUG-ZYE-014).
+- The VM no longer keeps a collection alive in a temporary after its statement: a literal
+  built inside another (`[(big, 1)]`) held the tuple, and the first edit of the array taken
+  out of it later copied all of it. A parameter named like a script variable no longer gives
+  that variable a second owner, which made every call that lent it through `<~` copy it
+  (BUG-ZYE-011).
 
 - `zymbol package` warns about a `zyp.toml` key the manifest does not define (`W012`)
   instead of dropping it in silence. Chaturanga and ZyBank wrote `description`; the key is
