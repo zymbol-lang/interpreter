@@ -51,6 +51,14 @@ impl Lexer {
         self.source[self.current..].contains(&'}')
     }
 
+    /// An escape that is not one (D-30). The help names the two ways out: the
+    /// backslash itself is `\\`, and a character is written as it is.
+    fn invalid_escape(c: char, span: zymbol_span::Span) -> Diagnostic {
+        Diagnostic::error(format!("invalid escape sequence: '\\{c}'"))
+            .with_span(span)
+            .with_help("the escapes are \\n \\t \\r \\0 \\\\ \\' \\\" \\{ \\} — a backslash is written \\\\, and any other character as it is")
+    }
+
     fn skip_rest_of_string(&mut self) {
         while !self.is_at_end() && self.current_char() != '"' {
             if self.current_char() == '\\' {
@@ -83,18 +91,28 @@ impl Lexer {
                     break;
                 }
 
+                // One set of escapes for a String and a Char (D-30): an escape
+                // is for what cannot stand in the literal as it is, never a
+                // way to write a character — those are typed as they are, or
+                // by their code. Anything else is an error: it used to be
+                // kept without its backslash, and `"\s"` reached grep as `s`.
                 let escaped_ch = match self.current_char() {
                     'n'  => '\n',
                     't'  => '\t',
                     'r'  => '\r',
+                    '0'  => '\0',
                     '"'  => '"',
+                    '\'' => '\'',
                     '\\' => '\\',
                     // \{ → sentinel \x01 (suppresses interpolation — resolved to { at runtime)
                     '{'  => '\x01',
                     // \} → sentinel \x02 (symmetric to \x01 — resolved to } at runtime,
                     // preserves source form so the formatter can reconstruct \})
                     '}'  => '\x02',
-                    other => other,
+                    other => {
+                        self.diagnostics.push(Self::invalid_escape(other, self.span(start)));
+                        other
+                    }
                 };
                 current_text.push(escaped_ch);
                 self.advance();
@@ -312,20 +330,20 @@ impl Lexer {
                 );
                 return Token::new(TokenKind::Error("unterminated char".to_string()), span);
             }
+            // The same set as a String's (D-30).
             let escaped = match self.current_char() {
                 'n' => '\n',
                 't' => '\t',
                 'r' => '\r',
-                '\'' => '\'',
-                '\\' => '\\',
                 '0' => '\0',
-                _ => {
-                    let span = self.span(start);
-                    self.diagnostics.push(
-                        Diagnostic::error(format!("invalid escape sequence: '\\{}'", self.current_char()))
-                            .with_span(span),
-                    );
-                    self.current_char()
+                '\'' => '\'',
+                '"' => '"',
+                '\\' => '\\',
+                '{' => '{',
+                '}' => '}',
+                other => {
+                    self.diagnostics.push(Self::invalid_escape(other, self.span(start)));
+                    other
                 }
             };
             self.advance(); // consume escaped char

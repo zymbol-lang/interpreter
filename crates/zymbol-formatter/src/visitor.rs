@@ -2186,6 +2186,9 @@ fn escape_string(s: &str) -> String {
             '\n'   => result.push_str("\\n"),
             '\r'   => result.push_str("\\r"),
             '\t'   => result.push_str("\\t"),
+            // The character of code 0 has an escape of its own (D-30);
+            // written raw it would be invisible in the file.
+            '\0'   => result.push_str("\\0"),
             '\\'   => result.push_str("\\\\"),
             '"'    => result.push_str("\\\""),
             // \x01/\x02 are sentinels for \{ and \} — restore to source form
@@ -2205,6 +2208,7 @@ fn escape_char(c: char) -> String {
         '\n' => "\\n".to_string(),
         '\r' => "\\r".to_string(),
         '\t' => "\\t".to_string(),
+        '\0' => "\\0".to_string(),
         '\\' => "\\\\".to_string(),
         '\'' => "\\'".to_string(),
         _ => c.to_string(),

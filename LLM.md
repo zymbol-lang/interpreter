@@ -50,7 +50,7 @@ retired on 2026-08-17; it appears in this document only as history.
 | --- | --- | --- | --- |
 | Int | `42` | `###` | safe integer ±(2⁵³−1); `/` on two Ints is integer division |
 | Float | `3.14`, `1.0e10` | `##.` | IEEE-754 double; overflow → `inf` (a value, not an error); `==` exact; NaN false in every direction; prints as digits, never exponent |
-| String | `"hi"`, `"Hi {name}"` | `##"` | interpolation works everywhere; `\{`/`\}` escape braces |
+| String | `"hi"`, `"Hi {name}"` | `##"` | interpolation works everywhere; escapes `\n \t \r \0 \\ \' \" \{ \}` (a Char takes the same), any other is an error — a backslash for grep or the shell is `\\`; no `\u{…}`: type the character, or `0x…` |
 | Char | `'A'`, `'↑'`, `0x41`, `0b1010`, `0o17`, `0d99` | `##'` | a base-prefixed literal is a character code, in any range: `0x41` is `'A'`, `0xFF` is `'ÿ'`; its Int is `#|0x41|` |
 | Bool | `#1` / `#0` | `##?` | `#0 < #1` |
 | Array | `[1,2,3]` | `##]` | homogeneous by design |
@@ -304,7 +304,9 @@ append exists delete list mkdir read_bytes write_bytes` — bytes are a String o
 most emoji are 2 columns, so lay TUI out with `t::width`, never `$#`) · `std/time`
 (`now today parts of format add diff`) · `std/text` (`upper lower fold` — Unicode case with no
 locale; `upper`/`lower` may change the length, `ß` → `SS`; `fold` keeps it, for comparing ·
-`graphemes(s)` — an Array of the grapheme clusters: `$#` counts code points, not letters) ·
+`graphemes(s)` — an Array of the grapheme clusters: `$#` counts code points, not letters ·
+`utf8(s)` — the UTF-8 bytes, a String of Chars `0x00`–`0xFF`; `from_utf8(b)` back, a soft `##IO`
+when they are not UTF-8) ·
 `std/bits` (`and or xor shl shr not to_le to_be from_le from_be signed` — the bits of a
 non-negative Int up to 2⁵³ − 1, a Char taken as its code; `not(n, w)` and `signed(n, w)` take
 a width; `to_le(n, k)` writes `k` bytes, 1 to 6).

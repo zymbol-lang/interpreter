@@ -346,14 +346,25 @@ String literals are delimited by double quotes `"..."`.
 | `\n`   | newline (U+000A) |
 | `\t`   | horizontal tab (U+0009) |
 | `\r`   | carriage return (U+000D) |
-| `\"`   | double quote |
+| `\0`   | the character of code 0 (U+0000) |
 | `\\`   | backslash |
+| `\'`   | single quote |
+| `\"`   | double quote |
 | `\{`   | literal `{` (suppresses interpolation) |
 | `\}`   | literal `}` |
 
-Any other `\X` sequence passes `X` through unchanged.
+A Char takes the same escapes, and any other `\X` is an error before the program runs, in
+both. A backslash meant for another program — grep's `\s`, the shell's `\*` — is written
+`\\`: before v0.0.12 a String dropped the backslash of an escape it did not know without a
+word, and `"grep -c '^\s*//'"` reached grep as `^s*//` (D-30).
 
-There are no Unicode escape sequences (`\uXXXX` is not supported).
+```zymbol
+>> "grep -c '^\\s*//' f.zy" ¶                      // → grep -c '^\s*//' f.zy
+```
+
+There are no Unicode escape sequences (`\u{…}`, `\x…`), on purpose: an escape is for what
+cannot stand in a literal as it is, never a way to write a character. Any character is typed
+as it is — `"Привет"`, `'こ'` — or written by its code, `0x3053` or `|n|`.
 
 **String interpolation:**
 
@@ -4684,7 +4695,7 @@ the i18n pattern with no special handling:
 | `std/db` | `connect` `disconnect` `exec` `query` `query_one` `query_value` `tx` `begin` `commit` `rollback` `savepoint` `release` `rollback_to` `exec_script` `table_exists` | v0.0.7 |
 | `std/term` | `width` `pad_left` `pad_right` `center` `truncate` | v0.0.8 |
 | `std/time` | `now` `today` `parts` `of` `format` `add` `diff` | v0.0.9 |
-| `std/text` | `upper` `lower` `fold` `graphemes` | v0.0.12 |
+| `std/text` | `upper` `lower` `fold` `graphemes` `utf8` `from_utf8` | v0.0.12 |
 | `std/bits` | `and` `or` `xor` `shl` `shr` `not` · `to_le` `to_be` `from_le` `from_be` `signed` | v0.0.12 |
 
 **`std/random` — a seed repeats a run.** `entero(lo, hi)` is an Int in `[lo, hi]`,
@@ -4765,6 +4776,40 @@ g = tx::graphemes(texto)
 
 A Char gives an array of one. The clusters follow the same Unicode version as `std/term`'s
 `width` and `truncate`, so a cut and a measurement agree.
+
+**`utf8(s)` and `from_utf8(b)` — a text and its bytes, in memory.** `utf8` gives the bytes
+UTF-8 writes a String or a Char with, the same ones `io::write` would put in a file: a String
+of Chars from `0x00` to `0xFF`, one per byte, the form `io::read_bytes` gives. `from_utf8`
+reads such bytes back into the text they encode.
+
+```zymbol
+<# std/text => tx
+b = tx::utf8("こ🌕")
+>> b$# ¶                                           // → 7
+@ c:b { >> 0x|c| " " }                             // → 0xE3 0x81 0x93 0xF0 0x9F 0x8C 0x95
+>> ¶
+>> tx::from_utf8(b) ¶                              // → こ🌕
+```
+
+Bytes that are not UTF-8 come from outside the program, so `from_utf8` gives them back as a
+soft `##IO`, as `io::read` does for the same file, and counts how many were UTF-8 before the
+first that is not: `##IO(text::from_utf8: not UTF-8 after 2 valid bytes)`. Tested with `$!`,
+that is the whole of a Latin-1 fallback, because a byte is already the character of its own
+code:
+
+```zymbol
+<# std/text => tx
+leer(b) {
+    t = tx::from_utf8(b)
+    ? t$! { <~ b }                                 // not UTF-8: Latin-1, as it is
+    <~ t
+}
+>> leer("caf" |0xE9|) " " leer(tx::utf8("café")) ¶   // → café café
+```
+
+A Char past `0xFF` in what `from_utf8` is given is no byte, a `##Range`; anything that is not
+a String or a Char is a `##Type`. Since v0.0.12 (C-2 of `zymbol-design/CHARACTERS.md`):
+before, the only way from a text to its bytes was to write it to a file and read it back.
 
 > Since v0.0.12 (D-18). Before that, a program converted case by adding 32 to code
 > points one script at a time (GAP-ZYE-010 in `ZyEdit/HALLAZGOS.md`, GAP-TET-005 in

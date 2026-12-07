@@ -9,14 +9,18 @@
 //!   extended grapheme cluster each (D-19).
 //! - `fold(s)` gives back what it was given — a String for a String, a Char for
 //!   a Char — because it maps one code point to one.
+//! - `utf8(s)` gives the bytes UTF-8 writes `s` with, one Char 0x00–0xFF each,
+//!   and `from_utf8(b)` reads them back (C-2). Bytes that are not UTF-8 are a
+//!   soft `##IO`, as `io::read` gives for the same file; a Char past 0xFF is no
+//!   byte, a `##Range`.
 //!
 //! Names are the international (English) forms; a project wanting localized
 //! names re-exports them through the i18n three-layer pattern (I18N.md).
 
-use crate::{FunctionDef, Result, RuntimeError, Value};
+use crate::{ErrorValue, FunctionDef, Result, RuntimeError, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
-use zymbol_intrinsics::text;
+use zymbol_intrinsics::{bytes, text};
 use zymbol_span::Span;
 
 /// The message of an argument that is not text. It names the type, never the
@@ -64,6 +68,32 @@ fn text_fold(args: Vec<Value>, span: Span) -> Result<Value> {
     }
 }
 
+/// `utf8(s)`: the bytes of `s` in UTF-8, as a text of bytes (C-2).
+fn text_utf8(args: Vec<Value>, span: Span) -> Result<Value> {
+    match args.first() {
+        Some(Value::String(s)) => Ok(Value::String(bytes::utf8_of(s).into())),
+        Some(Value::Char(c)) => Ok(Value::String(bytes::utf8_of(&c.to_string()).into())),
+        _ => Err(err("utf8", &args, span)),
+    }
+}
+
+/// `from_utf8(b)`: the text a text of bytes encodes in UTF-8 (C-2).
+fn text_from_utf8(args: Vec<Value>, span: Span) -> Result<Value> {
+    let read = match args.first() {
+        Some(Value::String(s)) => bytes::from_utf8(s),
+        Some(Value::Char(c)) => bytes::from_utf8(&c.to_string()),
+        _ => return Err(err("from_utf8", &args, span)),
+    };
+    match read {
+        Ok(text) => Ok(Value::String(text.into())),
+        Err(bytes::FromUtf8Error::Invalid { valid }) => Ok(Value::error(ErrorValue::io(bytes::not_utf8(valid)))),
+        Err(bytes::FromUtf8Error::NotAByte(c)) => Err(RuntimeError::Generic {
+            message: bytes::not_a_byte_from_utf8(c),
+            span,
+        }),
+    }
+}
+
 pub(crate) fn register() -> HashMap<String, Rc<FunctionDef>> {
     let mut m: HashMap<String, Rc<FunctionDef>> = HashMap::new();
     macro_rules! native {
@@ -77,5 +107,7 @@ pub(crate) fn register() -> HashMap<String, Rc<FunctionDef>> {
     native!("lower", 1, text_lower);
     native!("fold",  1, text_fold);
     native!("graphemes", 1, text_graphemes);
+    native!("utf8", 1, text_utf8);
+    native!("from_utf8", 1, text_from_utf8);
     m
 }

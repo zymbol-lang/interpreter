@@ -6235,6 +6235,8 @@ pub fn stdlib_builtin_entries(module_key: &str) -> Option<Vec<(&'static str, u16
             ("lower", B::TEXT_LOWER),
             ("fold",  B::TEXT_FOLD),
             ("graphemes", B::TEXT_GRAPHEMES),
+            ("utf8",  B::TEXT_UTF8),
+            ("from_utf8", B::TEXT_FROM_UTF8),
         ]),
         "std/term" => Some(vec![
             ("width",     B::TERM_WIDTH),

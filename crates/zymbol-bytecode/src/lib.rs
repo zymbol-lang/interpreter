@@ -718,6 +718,8 @@ pub mod builtins {
     pub const TEXT_LOWER:  u16 = 801;
     pub const TEXT_FOLD:   u16 = 802;
     pub const TEXT_GRAPHEMES: u16 = 803;
+    pub const TEXT_UTF8:   u16 = 804;
+    pub const TEXT_FROM_UTF8: u16 = 805;
     // std/bits functions (the bits of an integer, words of bytes, D-28)
     pub const BITS_AND:     u16 = 900;
     pub const BITS_OR:      u16 = 901;

@@ -2178,6 +2178,25 @@ mod tests {
         }
     }
 
+    /// D-30: one set of escapes for a String and a Char, anything else an error.
+    #[test]
+    fn test_one_set_of_escapes() {
+        for (esc, ch) in [("n", '\n'), ("t", '\t'), ("r", '\r'), ("0", '\0'), ("\\", '\\'),
+                          ("'", '\''), ("\"", '"'), ("{", '{'), ("}", '}')] {
+            let (tokens, diagnostics) = Lexer::new(&format!("'\\{esc}'"), FileId(0)).tokenize();
+            assert!(diagnostics.is_empty(), "'\\{esc}' in a Char");
+            assert!(matches!(tokens[0].kind, TokenKind::Char(c) if c == ch), "'\\{esc}'");
+            let (tokens, diagnostics) = Lexer::new(&format!("\"\\{esc}\""), FileId(0)).tokenize();
+            assert!(diagnostics.is_empty(), "\"\\{esc}\" in a String");
+            let want = match ch { '{' => '\x01', '}' => '\x02', c => c };
+            assert!(matches!(&tokens[0].kind, TokenKind::String(s) if *s == want.to_string()), "\"\\{esc}\"");
+        }
+        for src in [r"'\q'", r#""\q""#, r#""grep '^\s*//'""#, r#""\u{41}""#, r"'\x41'"] {
+            let (_, diagnostics) = Lexer::new(src, FileId(0)).tokenize();
+            assert!(diagnostics.iter().any(|d| d.message.starts_with("invalid escape sequence")), "{src}");
+        }
+    }
+
     #[test]
     fn test_mixed_types() {
         let tokens = lex("42 3.14 \"hello\" 'A' #1");

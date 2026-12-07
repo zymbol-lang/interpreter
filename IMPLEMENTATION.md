@@ -1529,21 +1529,20 @@ unit_literal = "##_" ;
 
 (*
   String literal: delimited by double quotes.
-  Escape sequences: \n  \t  \r  \"  \\  \{  \}
-  There is NO \u{hex} escape sequence.                           [D10]
+  Escape sequences, the same for a String and a Char (D-30):
+    \n  \t  \r  \0  \\  \'  \"  \{  \}
+  Any other backslash is an error before the program runs: it used to be
+  kept without its backslash, so  "\s"  reached grep as  s .  An escape is
+  never a way to write a character — there is NO \u{hex} and no \x [D10]:
+  a character is typed as it is, or written by its code ( 0x3053 ,  |n| ).
   \{  and  \}  are replaced by sentinel bytes to escape interpolation braces.
 *)
 string_literal = '"' , { string_char } , '"' ;
 string_char =
     (* any Unicode character except  "  and  \ *)
-  | "\\n"
-  | "\\t"
-  | "\\r"
-  | '\\"'
-  | "\\\\"
-  | "\\{"
-  | "\\}"
+  | escape
   ;
+escape = "\\n" | "\\t" | "\\r" | "\\0" | "\\\\" | "\\'" | '\\"' | "\\{" | "\\}" ;
 
 (*
   Interpolated string: a string with  {variable}  substitutions.
@@ -1557,12 +1556,10 @@ interpolated_part =
 
 (*
   Char literal: delimited by single quotes, exactly one grapheme cluster.
-  Escape sequences: \n  \t  \r  \'  \\  \0
-  There is no \u{hex} escape for chars either.
+  Escape sequences: the String's  escape , all of them and nothing else (D-30).
 *)
-char_literal = "'" , ( char_char | char_escape ) , "'" ;
+char_literal = "'" , ( char_char | escape ) , "'" ;
 char_char    = (* any Unicode grapheme cluster except  '  and  \ *) ;
-char_escape  = "\\n" | "\\t" | "\\r" | "\\'" | "\\\\" | "\\0" ;
 
 (*
   Integer literal: decimal digits.  Underscores are allowed as separators.

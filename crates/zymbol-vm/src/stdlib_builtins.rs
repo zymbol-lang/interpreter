@@ -792,6 +792,34 @@ fn text_graphemes(args: Vec<Value>) -> Result<Value, String> {
     Ok(Value::Array(Rc::new(parts)))
 }
 
+/// `utf8(s)`: the bytes of `s` in UTF-8, as a text of bytes (C-2).
+fn text_utf8(args: Vec<Value>) -> Result<Value, String> {
+    use zymbol_intrinsics::bytes;
+    match args.first() {
+        Some(Value::String(v)) => Ok(Value::String(ZyStr::new(bytes::utf8_of(v.as_str())))),
+        Some(Value::Char(c)) => Ok(Value::String(ZyStr::new(bytes::utf8_of(&c.to_string())))),
+        other => Err(text_wrong_type("utf8", other)),
+    }
+}
+
+/// `from_utf8(b)`: the text a text of bytes encodes in UTF-8 (C-2). Bytes that
+/// are not UTF-8 are a soft `##IO`; a Char past 0xFF, a `##Range`.
+fn text_from_utf8(args: Vec<Value>) -> Result<Value, String> {
+    use zymbol_intrinsics::bytes;
+    let read = match args.first() {
+        Some(Value::String(v)) => bytes::from_utf8(v.as_str()),
+        Some(Value::Char(c)) => bytes::from_utf8(&c.to_string()),
+        other => return Err(text_wrong_type("from_utf8", other)),
+    };
+    match read {
+        Ok(text) => Ok(Value::String(ZyStr::new(text))),
+        Err(bytes::FromUtf8Error::Invalid { valid }) => {
+            Ok(Value::Error(ZyStr::new(format!("##IO({})", bytes::not_utf8(valid)))))
+        }
+        Err(bytes::FromUtf8Error::NotAByte(c)) => Err(bytes::not_a_byte_from_utf8(c)),
+    }
+}
+
 // ── std/bits ───────────────────────────────────────────────────────────────────
 //
 // The bits of an integer and words of several bytes (D-28). The rules and the
@@ -945,6 +973,8 @@ pub fn call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Va
         B::TEXT_LOWER     => text_case(args, "lower"),
         B::TEXT_FOLD      => text_case(args, "fold"),
         B::TEXT_GRAPHEMES => text_graphemes(args),
+        B::TEXT_UTF8      => text_utf8(args),
+        B::TEXT_FROM_UTF8 => text_from_utf8(args),
         B::BITS_AND       => bits_call("and", args),
         B::BITS_OR        => bits_call("or", args),
         B::BITS_XOR       => bits_call("xor", args),

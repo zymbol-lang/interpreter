@@ -154,8 +154,16 @@ pub const MODULES: &[StdModule] = &[
     },
     StdModule {
         path: "std/text",
-        // Upper case, lower case and case folding (D-18).
-        functions: &[f("upper", 1), f("lower", 1), f("fold", 1), f("graphemes", 1)],
+        // Upper case, lower case and case folding (D-18); clusters (D-19);
+        // a text's UTF-8 bytes and back (C-2).
+        functions: &[
+            f("upper", 1),
+            f("lower", 1),
+            f("fold", 1),
+            f("graphemes", 1),
+            f("utf8", 1),
+            f("from_utf8", 1),
+        ],
         constants: &[],
         feature_gated: false,
     },

@@ -115,6 +115,32 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   browser engines a table generated from the same version (`web/src/zymbol/normalize.js`),
   which passes all of `NormalizationTest.txt` and is held to the Rust lexer on 4 000 names
   by `web/tests/test_normalize.mjs`.
+- **One set of escapes for a String and a Char, and any other is an error** (D-30, C-1 of
+  `zymbol-design/CHARACTERS.md`): `\n \t \r \0 \\ \' \" \{ \}`, in both. A String used to
+  drop the backslash of an escape it did not know without a word — `"\s"` was `"s"` — and
+  of the eleven such escapes in the workspace's sources, nine meant to keep it for another
+  program: ZyAudit's `grep -c '^\s*//'` reached grep as `^s*//` and missed every comment
+  with indentation (`ZyAudit/HALLAZGOS_ES.md` BUG-005), and ZyDDT's `expr 6 \* 7` reached
+  the shell as an unquoted `*`. Now `invalid escape sequence: '\s'`, with a help that says a
+  backslash is written `\\`. `"\0"` is the character of code 0, as `'\0'` always was — it
+  was the text `"0"`, and nothing wrote it. A Char takes `\"`, `\{` and `\}` too. There is
+  still no `\u{…}`, on purpose: an escape is never a way to write a character, which is
+  typed as it is or written by its code. `zymbol fmt` writes the character of code 0 back
+  as `\0`. **Breaking** for a program with an unknown escape in a String; none in the corpus.
+  `zyquality/corpus/i18n/matematicas/db.zy` is corrected by hand: its shell `'\''` lost the
+  backslash too, and `\'` *is* an escape, so `test_database.zy` inserted no row while
+  printing that it had inserted three.
+- **`std/text`: `utf8(s)` and `from_utf8(b)`** — a text and the bytes UTF-8 writes it with,
+  both ways, in memory (C-2 of `zymbol-design/CHARACTERS.md`). The bytes are a String of
+  Chars `0x00`–`0xFF`, as `io::read_bytes` gives them. Bytes that are not UTF-8 are a soft
+  `##IO` that counts the ones that were — `not UTF-8 after 2 valid bytes` — as Python's
+  `UnicodeDecodeError.start` does (a ZyDDT cell holds the four engines to Python on 14
+  invalid sequences); a Char past `0xFF` is a `##Range`. Before, the only way to the bytes
+  was a file round trip. The browser validates by hand, since `TextDecoder` does not say
+  where the bytes stopped being UTF-8.
+- **zyjs: the bare bars after a value inside `(…)` and `[…]`.** `f("ab" |0x41|)` and
+  `["x" |0x41|]` were a parse error in both browser engines while both Rust engines ran
+  them: D-25's juxtaposition rule reached statements only (found writing C-2's probes).
 - **`std/text`: `graphemes(s)`** cuts a text into its extended grapheme clusters (UAX #29)
   and gives an Array of Strings, one each: what a reader takes for one letter, `e` + U+0301,
   a flag, a family joined by U+200D. A Char stays one code point. The browser engines use
