@@ -115,6 +115,14 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   browser engines a table generated from the same version (`web/src/zymbol/normalize.js`),
   which passes all of `NormalizationTest.txt` and is held to the Rust lexer on 4 000 names
   by `web/tests/test_normalize.mjs`.
+- **zyjs, zymbol_vm.js: `std/term` measures with `unicode-width`'s own rule** (ZYJS-075). The browser
+  engines summed a hand-made subset of ranges code point by code point: a family joined by ZWJ
+  measured 6 columns where the Rust engines say 2, a skin tone 4, a syllable of jamo 4, CR LF 0,
+  a control character inside a text 0 instead of 1, a soft hyphen 1 instead of 0. Now
+  `web/src/zymbol/width.js` ports the crate's `width_in_str` state machine over its tables, which
+  `web/tools/gen_width.mjs` reads out of the `unicode-width` of `Cargo.lock` (0.2.2, Unicode 17).
+  `web/tests/test_width.mjs`, in the gate, holds it to the binary on all 1 112 064 code points and
+  4 000 texts. The playground's canvas measures with the same function.
 - **One set of escapes for a String and a Char, and any other is an error** (D-30, C-1 of
   `zymbol-design/CHARACTERS.md`): `\n \t \r \0 \\ \' \" \{ \}`, in both. A String used to
   drop the backslash of an escape it did not know without a word — `"\s"` was `"s"` — and
