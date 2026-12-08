@@ -199,6 +199,11 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Fixed
 
+- A range written where it cannot be gets the same sentence in all four engines, *"ranges can
+  only be used in for-each loops"*, with its `= help:`. `>> 1..3` said *"expected expression,
+  found '..'"* in the two Rust engines, and `? 1 < 2..3 { … }` said *"expected '{' to start
+  block"* in the browser ones. Found while correcting BUG-ZYE-009; held by
+  `corpus/errors/parser/range_in_output.zy` and `corpus/errors/semantic/range_compared.zy`.
 - `$^+`/`$^-` now order characters — `['b', 'A', 'a']$^+` is `[A, a, b]`; it returned the
   array untouched, and `$^-` reversed it — and refuse elements with no natural order
   between them (arrays, tuples, dictionaries, a mixed `#[…]`) with a `##Type`

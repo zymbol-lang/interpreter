@@ -1770,6 +1770,14 @@ impl Parser {
             }
             TokenKind::Eof => Err(Diagnostic::error("expected expression, found end of file")
                 .with_span(token.span)),
+            // D4: a range is only an iterable. A `..` where an expression
+            // should start means one was written where it cannot be — `>> 1..3`
+            // reaches here with the `1` already taken as an item — and the
+            // sentence names the mistake, not the token. It is the one the
+            // type checker gives `x = 1..3`, and the one zyjs gives here.
+            TokenKind::DotDot => Err(Diagnostic::error("ranges can only be used in for-each loops")
+                .with_span(token.span)
+                .with_help("write '@ name:a..b { … }'; a range is not a value")),
             _ => Err(Diagnostic::error(format!(
                 "expected expression, found {}",
                 token.kind.quoted()
@@ -2038,6 +2046,14 @@ mod tests {
         let Statement::Assignment(asg) = &stmts[0] else { panic!("expected an assignment") };
         let Expr::Binary(b) = &asg.value else { panic!("expected a comparison, got {:?}", asg.value) };
         assert!(matches!(&*b.right, Expr::Range(_)));
+    }
+
+    #[test]
+    fn a_loose_range_in_output_names_the_mistake() {
+        // `>> 1..3`: the `1` is an item, and the `..` reaches the primary parser.
+        let (tokens, _) = Lexer::new(">> 1..3 ¶", FileId(0)).tokenize();
+        let errors = Parser::new(tokens).parse().expect_err("a range is not a value");
+        assert_eq!(errors[0].message, "ranges can only be used in for-each loops");
     }
 }
 
