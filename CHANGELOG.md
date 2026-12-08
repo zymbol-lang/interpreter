@@ -199,6 +199,16 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Fixed
 
+- A program that reaches for a cast to read a text as a number is told the form that does it,
+  `#|text|`. `###`, `##.` and `##!` of a String, and `+` between a text and a number, add
+  `help: to read a text as a number, write #|text|` in all four engines; between two texts
+  `+` keeps only its guidance about juxtaposition. `zymbol check`, and the browser's, refuse a
+  cast of an operand known to be a String before it runs, as `##!` of a Char is refused since
+  D-25 (D-34; GAP-ZYE-008: ZyEdit summed digits by hand because the error did not say). Held
+  by `corpus/errors/runtime/cast_on_text_caught.zy` and `corpus/errors/semantic/cast_on_text.zy`.
+  A program that caught `###"hello"` at run time is refused too, as one that caught `##!'a'`
+  has been since D-25; four corpus files that did so now hide the operand's type behind a
+  function, so they still reach the refusal and catch it.
 - A range written where it cannot be gets the same sentence in all four engines, *"ranges can
   only be used in for-each loops"*, with its `= help:`. `>> 1..3` said *"expected expression,
   found '..'"* in the two Rust engines, and `? 1 < 2..3 { … }` said *"expected '{' to start

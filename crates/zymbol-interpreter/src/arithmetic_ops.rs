@@ -63,11 +63,18 @@ impl<W: Write> Interpreter<W> {
             // either side; with no text in sight `+` speaks like every other
             // arithmetic operator and names the types (GLB-059, decided
             // 2026-10-05). `x + 1` with `x` empty used to talk about strings.
-            _ if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) => Err(RuntimeError::kinded(
-                "Type",
-                "+ is arithmetic only — use juxtaposition to concatenate strings: \"a\" b \"c\"",
-                *span,
-            )),
+            // Text beside a number may also have meant reading the text as
+            // one — `"12" + 1` — and that way is named too (GAP-ZYE-008).
+            _ if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) => {
+                let number = matches!(left, Value::Int(_) | Value::Float(_))
+                    || matches!(right, Value::Int(_) | Value::Float(_));
+                let help = if number { zymbol_common::TEXT_AS_NUMBER_HELP } else { "" };
+                Err(RuntimeError::kinded(
+                    "Type",
+                    format!("+ is arithmetic only — use juxtaposition to concatenate strings: \"a\" b \"c\"{help}"),
+                    *span,
+                ))
+            }
             _ => Err(RuntimeError::kinded(
                 "Type",
                 format!("arithmetic requires numeric operands: {}, {}", left.type_ident(), right.type_ident()),

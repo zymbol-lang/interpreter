@@ -127,7 +127,7 @@ impl<W: Write> Interpreter<W> {
                 // `##_`, so `!?` sorted `##.` one way and `###` another.
                 other => Err(RuntimeError::kinded(
                     "Type",
-                    format!("##. requires a numeric value, got {}", value_type(other)),
+                    numeric_cast_refusal("##.", value_type(other)),
                     op.span,
                 )),
             },
@@ -136,7 +136,7 @@ impl<W: Write> Interpreter<W> {
                 Value::Float(f) => cast_to_int(f.round(), "###", op.span),
                 other => Err(RuntimeError::kinded(
                     "Type",
-                    format!("### requires a numeric value, got {}", value_type(other)),
+                    numeric_cast_refusal("###", value_type(other)),
                     op.span,
                 )),
             },
@@ -152,7 +152,7 @@ impl<W: Write> Interpreter<W> {
                 )),
                 other => Err(RuntimeError::kinded(
                     "Type",
-                    format!("##! requires a numeric value, got {}", value_type(other)),
+                    numeric_cast_refusal("##!", value_type(other)),
                     op.span,
                 )),
             },
@@ -968,4 +968,15 @@ x = #!2|texto|
         let output = run(code);
         assert_eq!(output, "42\n");
     }
+}
+
+/// The refusal of `##.`, `###` and `##!` for an operand that is not a number.
+///
+/// A String gets the way to read it as one: the three casts look like the
+/// place to do it, and `#|text|` — the form that does — was not found from
+/// their error (GAP-ZYE-008, 2026-10-26: ZyEdit summed digits by hand). The
+/// same words in the VM and in both browser engines.
+fn numeric_cast_refusal(op: &str, type_name: &str) -> String {
+    let help = if type_name == "String" { zymbol_common::TEXT_AS_NUMBER_HELP } else { "" };
+    format!("{op} requires a numeric value, got {type_name}{help}")
 }

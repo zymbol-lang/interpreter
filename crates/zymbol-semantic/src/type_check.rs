@@ -3854,6 +3854,22 @@ impl TypeChecker {
                             .with_help("a character becomes its code with #|c|, and a code its character with |n|"),
                     );
                 }
+                // A String is refused by all three casts when it runs, every
+                // time, and the form that reads one as a number is `#|text|`
+                // (GAP-ZYE-008): said before it runs when the operand is known
+                // to be text, as the Char above is.
+                if operand == ZymbolType::String {
+                    let sym = match op.kind {
+                        CastKind::ToFloat => "##.",
+                        CastKind::ToIntRound => "###",
+                        CastKind::ToIntTrunc => "##!",
+                    };
+                    self.errors.push(
+                        Diagnostic::error(format!("'{sym}' requires a numeric value, got String"))
+                            .with_span(op.span)
+                            .with_help("to read a text as a number, write #|text|"),
+                    );
+                }
                 match op.kind {
                     CastKind::ToFloat => ZymbolType::Float,
                     CastKind::ToIntRound | CastKind::ToIntTrunc => ZymbolType::Int,

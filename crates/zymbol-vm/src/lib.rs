@@ -904,6 +904,14 @@ fn cmp_order_error(va: &Value, vb: &Value, op: &str) -> VmError {
     }
 }
 
+/// The refusal of `##.`, `###` and `##!` for an operand that is not a number,
+/// in the tree-walker's words: a String gets the way to read it as one,
+/// `#|text|`, which was not found from the casts' error (GAP-ZYE-008).
+fn numeric_cast_refusal(op: &str, type_name: &str) -> String {
+    let help = if type_name == "String" { zymbol_common::TEXT_AS_NUMBER_HELP } else { "" };
+    format!("{op} requires a numeric value, got {type_name}{help}")
+}
+
 /// The tree-walker's refusal for an arithmetic operation whose operands are not
 /// numbers — **spelled per operator** (ZYVM-002).
 ///
@@ -921,7 +929,13 @@ fn cmp_order_error(va: &Value, vb: &Value, op: &str) -> VmError {
 fn arith_type_error(op: &str, a: &Value, b: &Value) -> String {
     let text = matches!(a, Value::String(_)) || matches!(b, Value::String(_));
     match op {
-        "+" if text => "+ is arithmetic only — use juxtaposition to concatenate strings: \"a\" b \"c\"".to_string(),
+        // Text beside a number may also have meant reading the text as one
+        // — `"12" + 1` — and that way is named too (GAP-ZYE-008).
+        "+" if text => {
+            let number = matches!(a, Value::Int(_) | Value::Float(_)) || matches!(b, Value::Int(_) | Value::Float(_));
+            let help = if number { zymbol_common::TEXT_AS_NUMBER_HELP } else { "" };
+            format!("+ is arithmetic only — use juxtaposition to concatenate strings: \"a\" b \"c\"{help}")
+        }
         "/" if text => "/ requires numeric operands — use $/ to split strings".to_string(),
         "^" => format!("power operator requires numeric operands: {}, {}", a.type_name(), b.type_name()),
         _   => format!("arithmetic requires numeric operands: {}, {}", a.type_name(), b.type_name()),
@@ -2212,8 +2226,7 @@ impl<W: Write> VM<W> {
                     let v = match rreg!(src) {
                         Value::Int(n)   => *n as f64,
                         Value::Float(f) => *f,
-                        other => raise!(VmError::TypeMsg(format!(
-                            "##. requires a numeric value, got {}", other.type_name()))),
+                        other => raise!(VmError::TypeMsg(numeric_cast_refusal("##.", other.type_name()))),
                     };
                     wreg!(dst, Value::Float(v));
                 }
@@ -2224,8 +2237,7 @@ impl<W: Write> VM<W> {
                             None => raise!(VmError::CastOverflow { op: "###" }),
                         },
                         Value::Int(n)   => *n,
-                        other => raise!(VmError::TypeMsg(format!(
-                            "### requires a numeric value, got {}", other.type_name()))),
+                        other => raise!(VmError::TypeMsg(numeric_cast_refusal("###", other.type_name()))),
                     };
                     wreg!(dst, Value::Int(v));
                 }
@@ -2244,8 +2256,7 @@ impl<W: Write> VM<W> {
                         // `##!` does not take a Char: its code is `#|c|` (D-25).
                         Value::Char(_)  => raise!(VmError::TypeMsg(
                             "##! requires a numeric value, got Char: a character's code is #|c|".to_string())),
-                        other => raise!(VmError::TypeMsg(format!(
-                            "##! requires a numeric value, got {}", other.type_name()))),
+                        other => raise!(VmError::TypeMsg(numeric_cast_refusal("##!", other.type_name()))),
                     };
                     wreg!(dst, Value::Int(v));
                 }

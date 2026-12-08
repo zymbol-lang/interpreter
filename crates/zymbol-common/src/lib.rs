@@ -27,6 +27,13 @@ pub mod typesym;
 pub mod typeword;
 pub mod vscreen;
 
+/// The way to read a text as a number, appended — on a line of its own — to a
+/// refusal a program meets when it reached for something else: `###`, `##.`
+/// or `##!` of a String, or `+` between a text and a number (GAP-ZYE-008,
+/// D-34). The cast family looks like the place to do it, and its error never
+/// named `#|text|`. Every engine appends the same line the same way.
+pub const TEXT_AS_NUMBER_HELP: &str = "\nhelp: to read a text as a number, write #|text|";
+
 use indexmap::IndexMap;
 use std::fmt;
 
