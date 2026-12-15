@@ -452,6 +452,23 @@ elif [[ "${SCOPE}" == "full" ]]; then
     # identical "module not found: std/db". They did not until the VM stopped
     # appending .zy to stdlib module names — that divergence surfaced here first,
     # so this suite stays unfiltered to keep catching its like.
+    # zyq is a Python program, and debian:12 ships no python3. It is installed
+    # here and nowhere earlier: sections 1-5 have already proved, in the
+    # untouched image, that the package installs and runs with nothing else, so
+    # none of what python3 brings along (libssl3, libsqlite3-0, ...) can cover
+    # for a dependency the package forgot to declare. Until 2026-12-15 zyq was
+    # a native binary and the image stayed untouched to the end.
+    if ! command -v python3 >/dev/null 2>&1; then
+        if apt-get update -qq >/dev/null 2>&1 \
+           && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+                  --no-install-recommends python3 >/dev/null 2>&1
+        then
+            note "python3 $(python3 -c 'import platform; print(platform.python_version())') installed for this section only: zyq needs it"
+        else
+            bad "could not install python3, which zyq needs — section 6 cannot run"
+        fi
+    fi
+
     SUMMARY="${WORK}/vm_compare.summary"
     # No `set +e` guard around this: the script runs without errexit on purpose,
     # so that one failed check does not hide the rest of the package's problems.

@@ -17,7 +17,7 @@
 #                    worse than failing
 #   ../zyquality     the sibling layout this workspace uses
 #
-# A candidate counts only if it holds both `zyq` and `engines.toml`: a binary
+# A candidate counts only if it holds both `zyq` and `engines.toml`: a runner
 # without its configuration cannot run the corpus, and finding one without the
 # other is how a wrapper ends up reporting on a checkout nobody meant to test.
 #
@@ -62,7 +62,6 @@ zyq_require() {
         cat >&2 <<EOF
 $who: ZYQ_ROOT is set to '$ZYQ_ROOT', which is not a ZyQuality checkout.
   Expected both '$ZYQ_ROOT/zyq' and '$ZYQ_ROOT/engines.toml'.
-  Build it with: make -C '$ZYQ_ROOT'
 EOF
     else
         cat >&2 <<EOF
@@ -74,7 +73,8 @@ $who: ZyQuality not found — QA for this project lives there.
 
   Get it:
       git clone https://github.com/zymbol-lang/zyquality.git ../zyquality
-      make -C ../zyquality
+
+  It needs python3 (3.8 or newer) and nothing to build.
 
   Or point at an existing checkout:
       ZYQ_ROOT=/path/to/zyquality $who
@@ -83,11 +83,18 @@ EOF
     exit 2
 }
 
-# `--root` is passed explicitly rather than relying on zyq's own guess: the
-# binary infers its root from where it sits, which is right when you run it by
-# hand and wrong the day someone copies just the binary onto PATH.
+# `--root` is passed explicitly rather than relying on zyq's own guess: zyq
+# infers its root from where it sits, which is right when you run it by hand and
+# wrong the day someone copies just the launcher onto PATH.
+#
+# zyq is a Python program. Without python3 the launcher's `#!/usr/bin/env` would
+# exit 127, which a caller reads as a failure; it is "could not run", which is 2.
 zyq() {
     local root
     root="$(zyq_root)" || zyq_require
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "$(basename "${BASH_SOURCE[1]:-$0}"): zyq needs python3, and there is none on PATH" >&2
+        exit 2
+    fi
     "$root/zyq" --root "$root" "$@"
 }

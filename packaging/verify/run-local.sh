@@ -16,8 +16,8 @@
 #
 # Environment:
 #   ZYQ_ROOT       Where the ZyQuality checkout is (default: ../zyquality). It
-#                  holds the corpus that `--scope full` runs, and it has to be
-#                  built once: make -C ../zyquality
+#                  holds the corpus that `--scope full` runs; nothing in it has
+#                  to be built.
 #
 # Requires podman or docker:
 #   sudo apt install podman        # rootless, no daemon
@@ -130,49 +130,15 @@ if [[ "${SCOPE}" == "full" ]]; then
         ZYQ_MOUNT=(-v "${ZYQ_DIR}:/zyquality" -e ZYQ_ROOT=/zyquality)
         echo "==> ZyQuality at ${ZYQ_DIR} → mounted at /zyquality"
 
-        # `zyq` is compiled too, so the rule that decides where the interpreter
-        # is built applies to the harness as well: a binary runs on its build
-        # machine's glibc or newer, never older. A zyq built on Debian 13 does
-        # not start in debian:12, and the gate then reports that the corpus
-        # could not run — true, and about this machine rather than about the
-        # package. CI never sees this (ubuntu-22.04 is older than the image);
-        # a modern workstation always would.
-        if ! "${ENGINE}" run --rm -v "${ZYQ_DIR}:/zyquality:ro" \
-                "${VERIFY_IMAGE}" /zyquality/zyq --root /zyquality suites \
-                >/dev/null 2>&1
-        then
-            IMAGE_ZYQ="${REPO_ROOT}/target/container/zyq"
-            echo "==> zyq cannot start in ${VERIFY_IMAGE} — built against a newer glibc"
-            if [[ ! -x "${IMAGE_ZYQ}" ]] \
-               || [[ "${ZYQ_DIR}/src/main.ml" -nt "${IMAGE_ZYQ}" ]]
-            then
-                echo "    Compiling one from the same sources inside the image."
-                mkdir -p "${REPO_ROOT}/target/container"
-                # In a copy: `make` would otherwise drop this image's .cmx files
-                # into the checkout's src/, where the host's own OCaml — a
-                # different version — would refuse to link against them.
-                "${ENGINE}" run --rm \
-                    -v "${ZYQ_DIR}:/zyquality:ro" \
-                    -v "${REPO_ROOT}/target/container:/out" \
-                    "${VERIFY_IMAGE}" bash -c '
-                        set -e
-                        apt-get update -qq
-                        apt-get install -y -qq --no-install-recommends ocaml-nox make \
-                            > /dev/null
-                        cp -r /zyquality /build
-                        make -C /build clean > /dev/null 2>&1 || true
-                        make -C /build > /dev/null
-                        install -m755 /build/zyq /out/zyq'
-            else
-                echo "    Reusing ${IMAGE_ZYQ}"
-            fi
-            # Over the mount, not into the checkout: the host keeps the zyq it
-            # uses for `zyq suite`, and the container gets one that starts.
-            ZYQ_MOUNT+=(-v "${IMAGE_ZYQ}:/zyquality/zyq:ro")
-        fi
+        # zyq is a Python program, so unlike the interpreter it has no glibc
+        # floor to match against the image: it runs wherever python3 does.
+        # verify-deb.sh installs python3 in the container just before section 6
+        # — after the checks that need the image untouched. Until 2026-12-15 zyq
+        # was compiled, and a zyq built on a newer host had to be rebuilt inside
+        # the image before it would start; that is what used to be here.
     else
-        echo "==> No built ZyQuality at ${ZYQ_DIR} — section 6 will report that it" >&2
-        echo "    could not run. Build it with: make -C '${ZYQ_DIR}'" >&2
+        echo "==> No ZyQuality checkout at ${ZYQ_DIR} — section 6 will report that it" >&2
+        echo "    could not run. Clone it there; there is nothing to build." >&2
         echo "    Or run with --scope smoke, which does not need the corpus." >&2
     fi
 fi

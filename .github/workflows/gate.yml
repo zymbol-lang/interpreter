@@ -230,10 +230,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: OCaml for zyq, and the SQLite driver ZyBank keeps its money in
-        # `zyq` is written in OCaml with no dune and no opam switch — ocamlopt
-        # and the unix library that ships with it. It is not committed
-        # (zyquality/.gitignore), so it is built here.
+      - name: The SQLite driver ZyBank keeps its money in
+        # `zyq` needs nothing here: it is Python, and the step above already put
+        # a Python on the runner. Until 2026-12-15 it was an OCaml binary built
+        # from source in this job, and this step installed ocaml-nox for it.
         #
         # ZyBank is a ledger and it stores the ledger in SQLite through std/db,
         # which reaches it through unixODBC. Without the driver its suite does
@@ -244,7 +244,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            ocaml-nox unixodbc libsqliteodbc
+            unixodbc libsqliteodbc
           odbcinst -q -d
 
           # The three std/db tests connect through a data source named
@@ -283,10 +283,6 @@ jobs:
         run: |
           echo "ZYMBOL_BIN=$GITHUB_WORKSPACE/interpreter/target/release/zymbol" >> "$GITHUB_ENV"
           echo "$GITHUB_WORKSPACE/interpreter/target/release" >> "$GITHUB_PATH"
-
-      - name: Build zyq
-        working-directory: zyquality
-        run: make
 
       # One command, one verdict. `zyq suite` runs the differential questions it
       # asks itself and every suite registered in suites.toml — which now
