@@ -9,6 +9,7 @@
 use zymbol_common::num;
 use std::collections::HashMap;
 use std::rc::Rc;
+use zymbol_common::Items;
 
 use zymbol_bytecode::builtins as B;
 
@@ -480,7 +481,7 @@ fn io_list(args: Vec<Value>) -> Result<Value, String> {
                         entry.file_name().to_string_lossy().into_owned(),
                     )));
                 }
-                Ok(Value::Array(Rc::new(names)))
+                Ok(Value::Array(Rc::new(Items::from(names))))
             }
             Err(e) => Ok(io_err(e)),
         },
@@ -789,7 +790,7 @@ fn text_graphemes(args: Vec<Value>) -> Result<Value, String> {
         Some(Value::Char(c)) => vec![Value::String(ZyStr::new(c.to_string()))],
         other => return Err(text_wrong_type("graphemes", other)),
     };
-    Ok(Value::Array(Rc::new(parts)))
+    Ok(Value::Array(Rc::new(Items::from(parts))))
 }
 
 /// `utf8(s)`: the bytes of `s` in UTF-8, as a text of bytes (C-2).

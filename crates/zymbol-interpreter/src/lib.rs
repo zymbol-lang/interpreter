@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use zymbol_common::{Items, Nest};
 use thiserror::Error;
 use zymbol_ast::{
     Block, Expr, Program, Statement, TryStmt, CatchClause,
@@ -370,8 +371,8 @@ pub enum Value {
     Float(f64),
     Char(char),
     Bool(bool),
-    Array(Rc<Vec<Value>>),
-    Tuple(Rc<Vec<Value>>),
+    Array(Rc<Items<Value>>),
+    Tuple(Rc<Items<Value>>),
     /// The dictionary, `#(…)`: keys in insertion order, found by hash (GLB-132).
     NamedTuple(Rc<zymbol_common::Dict<Value>>),
     /// Boxed, as `Error` is: inline, a `FunctionValue` (120 bytes) made every
@@ -381,6 +382,34 @@ pub enum Value {
     /// Error value for try-catch error handling
     Error(Box<ErrorValue>),
     Unit,
+}
+
+/// Releasing a collection never recurses (GLB-154): see `zymbol_common::nest`.
+impl Nest for Value {
+    #[inline]
+    fn owns_nest(&self) -> bool {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            Value::NamedTuple(rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            _ => false,
+        }
+    }
+
+    fn take_nested(&mut self, pending: &mut Vec<Value>) {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) => {
+                if let Some(items) = Rc::get_mut(rc) {
+                    items.drain_nested_into(pending);
+                }
+            }
+            Value::NamedTuple(rc) => {
+                if let Some(fields) = Rc::get_mut(rc) {
+                    fields.drain_nested_into(pending);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Value {
@@ -504,8 +533,8 @@ impl PartialEq for FunctionValue {
 /// `$>` mapping over it, `json::encode` walking it — wants owned values, and
 /// this hands them over without a copy whenever the value was a temporary.
 #[inline]
-pub(crate) fn own_elements(rc: Rc<Vec<Value>>) -> Vec<Value> {
-    Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone())
+pub(crate) fn own_elements(rc: Rc<Items<Value>>) -> Vec<Value> {
+    Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone()).into_vec()
 }
 
 /// `own_elements` for a dictionary's `(key, value)` pairs.
@@ -519,13 +548,13 @@ impl Value {
     /// SHARED, so nothing outside this module should have to spell it.
     #[inline]
     pub fn array(elements: Vec<Value>) -> Value {
-        Value::Array(Rc::new(elements))
+        Value::Array(Rc::new(Items::from(elements)))
     }
 
     /// Build a positional tuple.
     #[inline]
     pub fn tuple(elements: Vec<Value>) -> Value {
-        Value::Tuple(Rc::new(elements))
+        Value::Tuple(Rc::new(Items::from(elements)))
     }
 
     /// Build a dictionary (named tuple), from its `(key, value)` pairs in order.
@@ -2201,7 +2230,7 @@ impl<W: Write> Interpreter<W> {
             // A mismatch is an error rather than a silent reinterpretation (REFERENCE.md L32).
             DestructurePattern::Array(items) => {
                 let elements: Vec<Value> = match &rhs {
-                    Value::Array(arr) => (**arr).clone(),
+                    Value::Array(arr) => arr.to_vec(),
                     _ => return Err(RuntimeError::Generic {
                         message: format!(
                             "array pattern '[ … ]' requires an array, got {}",
@@ -2214,7 +2243,7 @@ impl<W: Write> Interpreter<W> {
             }
             DestructurePattern::Positional(items) => {
                 let elements: Vec<Value> = match &rhs {
-                    Value::Tuple(tup) => (**tup).clone(),
+                    Value::Tuple(tup) => tup.to_vec(),
                     _ => return Err(RuntimeError::Generic {
                         message: format!(
                             "tuple pattern '( … )' requires a tuple, got {}",

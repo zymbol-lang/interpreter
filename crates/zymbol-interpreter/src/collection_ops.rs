@@ -25,6 +25,7 @@ use zymbol_ast::{
 use crate::{Interpreter, Result, RuntimeError, Value};
 use std::io::Write;
 use std::rc::Rc;
+use zymbol_common::Items;
 
 /// The refusal of a positional address on a dictionary, in one place.
 ///
@@ -921,8 +922,8 @@ impl<W: Write> Interpreter<W> {
     /// KEYS here, exactly as it does in `@ k:d` (decision 8).
     fn hof_items(collection: &Value) -> Option<Vec<Value>> {
         match collection {
-            Value::Array(arr) => Some(arr.as_ref().clone()),
-            Value::Tuple(tup) => Some(tup.as_ref().clone()),
+            Value::Array(arr) => Some(arr.to_vec()),
+            Value::Tuple(tup) => Some(tup.to_vec()),
             Value::String(s) => Some(s.chars().map(Value::Char).collect()),
             Value::NamedTuple(fields) => {
                 Some(fields.iter().map(|(k, _)| Value::String(k.clone().into())).collect())
@@ -1118,7 +1119,7 @@ impl<W: Write> Interpreter<W> {
                     // AND the right one goes before it. A strict comparator
                     // (`a < b`) answers #0 both ways on a tie, so ties keep their
                     // input order; a non-strict one (`a <= b`) never asks twice.
-                    let mut src: Vec<Value> = items.as_ref().clone();
+                    let mut src: Vec<Value> = items.to_vec();
                     let n = src.len();
                     let mut dst: Vec<Value> = Vec::with_capacity(n);
                     let mut width = 1;
@@ -1145,7 +1146,7 @@ impl<W: Write> Interpreter<W> {
                         std::mem::swap(&mut src, &mut dst);
                         width *= 2;
                     }
-                    items = Rc::new(src);
+                    items = Rc::new(Items::from(src));
                 } else {
                     // Natural order — refused, before anything moves, when two
                     // elements have none between them (D-08).

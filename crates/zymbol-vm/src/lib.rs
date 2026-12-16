@@ -22,6 +22,7 @@ use std::fmt;
 use std::io::Write;
 use std::mem;
 use std::rc::Rc;
+use zymbol_common::{Items, Nest};
 
 use thiserror::Error;
 use zymbol_bytecode::{BuildPart, Chunk, CompiledProgram, FuncIdx, InputKind, Instruction, Reg};
@@ -106,16 +107,44 @@ pub enum Value {
     Function(FuncIdx, u8),
     /// Sprint 5G: ZyStr (8 bytes) — inline for ≤ 7 bytes, heap Rc<String> otherwise.
     String(ZyStr),
-    Array(Rc<Vec<Value>>),
+    Array(Rc<Items<Value>>),
     /// Positional tuple: (v1, v2, v3)
-    Tuple(Rc<Vec<Value>>),
+    Tuple(Rc<Items<Value>>),
     /// The dictionary, `#(…)`: keys in insertion order, found by hash (GLB-132).
     NamedTuple(Rc<zymbol_common::Dict<Value>>),
     /// Lambda (with or without captures): function + arity + upvalues (type ##->, display <lambd/N>)
-    Closure(FuncIdx, u8, Rc<Vec<Value>>),
+    Closure(FuncIdx, u8, Rc<Items<Value>>),
     /// Error value (error-as-value flow: <~ _err inside :! block)
     /// Inner string is the formatted error: "##Kind(message)"
     Error(ZyStr),
+}
+
+/// Releasing a collection never recurses (GLB-154): see `zymbol_common::nest`.
+impl Nest for Value {
+    #[inline]
+    fn owns_nest(&self) -> bool {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) | Value::Closure(_, _, rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            Value::NamedTuple(rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            _ => false,
+        }
+    }
+
+    fn take_nested(&mut self, pending: &mut Vec<Value>) {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) | Value::Closure(_, _, rc) => {
+                if let Some(items) = Rc::get_mut(rc) {
+                    items.drain_nested_into(pending);
+                }
+            }
+            Value::NamedTuple(rc) => {
+                if let Some(fields) = Rc::get_mut(rc) {
+                    fields.drain_nested_into(pending);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Materialize a module-level initializer into a runtime value.
@@ -2803,7 +2832,7 @@ impl<W: Write> VM<W> {
 
                 // ── Arrays ───────────────────────────────────────────────────
                 &Instruction::NewArray(dst) => {
-                    wreg!(dst, Value::Array(Rc::new(Vec::new())));
+                    wreg!(dst, Value::Array(Rc::new(Items::new())));
                 }
                 &Instruction::ArrayPush(arr_reg, val_reg) => {
                     let val = unsafe { self.value_stack.get_unchecked(base + val_reg as usize).clone() };
@@ -2886,13 +2915,13 @@ impl<W: Write> VM<W> {
                     let val = match &self.value_stack[base + src as usize] {
                         Value::NamedTuple(nt) => Value::Array(Rc::new(
                             nt.iter()
-                                .map(|(k, v)| Value::Tuple(Rc::new(vec![
+                                .map(|(k, v)| Value::Tuple(Rc::new(Items::from(vec![
                                     Value::String(ZyStr::new(k.clone())), v.clone(),
-                                ])))
-                                .collect::<Vec<_>>(),
+                                ]))))
+                                .collect::<Items<_>>(),
                         )),
                         Value::String(s) => Value::Array(Rc::new(
-                            s.chars().map(Value::Char).collect::<Vec<_>>(),
+                            Items::from(s.chars().map(Value::Char).collect::<Vec<_>>()),
                         )),
                         Value::Array(arr) => Value::Array(arr.clone()),
                         Value::Tuple(t) => Value::Tuple(t.clone()),
@@ -3098,11 +3127,11 @@ impl<W: Write> VM<W> {
                     match self.value_stack[base + arr_reg as usize].clone() {
                         Value::Array(rc_arr) => {
                             let arr: Vec<Value> = rc_arr.as_ref().iter().filter(|v| !v.equals(&val)).cloned().collect();
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
+                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(Items::from(arr)));
                         }
                         Value::Tuple(rc_tup) => {
                             let tup: Vec<Value> = rc_tup.as_ref().iter().filter(|v| !v.equals(&val)).cloned().collect();
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
+                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(Items::from(tup)));
                         }
                         Value::String(rc_s) => {
                             let result = match &val {
@@ -3304,7 +3333,7 @@ impl<W: Write> VM<W> {
                 &Instruction::MakeLambda(dst, func_idx) => {
                     let arity = program.functions.get(func_idx as usize)
                         .map(|c| c.num_params as u8).unwrap_or(0);
-                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(vec![])));
+                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(Items::from(vec![]))));
                 }
                 Instruction::MakeClosure(dst, func_idx, captured_regs) => {
                     let (dst, func_idx) = (*dst, *func_idx);
@@ -3313,7 +3342,7 @@ impl<W: Write> VM<W> {
                     let upvalues: Vec<Value> = captured_regs.iter()
                         .map(|&r| rreg!(r).clone())
                         .collect();
-                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(upvalues)));
+                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(Items::from(upvalues))));
                 }
 
                 // ── String ops ──────────────────────────────────────────────
@@ -3337,7 +3366,7 @@ impl<W: Write> VM<W> {
                             (other, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", other.type_label()))),
                         }
                     };
-                    wreg!(dst, Value::Array(Rc::new(parts)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(parts))));
                 }
                 // ── Fused split instructions (via zymbol-intrinsics) ────────
                 &Instruction::StrSplitCount(dst, str_reg, sep_reg) => {
@@ -3390,7 +3419,7 @@ impl<W: Write> VM<W> {
                         Ok(())
                     };
                     if let Err(e) = outcome { raise!(e); }
-                    wreg!(dst, Value::Array(Rc::new(results)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(results))));
                 }
                 &Instruction::StrSplitFilter(dst, str_reg, sep_reg, func_reg) => {
                     let callable = rreg!(func_reg).clone();
@@ -3432,7 +3461,7 @@ impl<W: Write> VM<W> {
                         Ok(())
                     };
                     if let Err(e) = outcome { raise!(e); }
-                    wreg!(dst, Value::Array(Rc::new(results)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(results))));
                 }
                 &Instruction::StrSplitReduce(dst, str_reg, sep_reg, init_reg, func_reg) => {
                     let callable = rreg!(func_reg).clone();
@@ -3512,11 +3541,11 @@ impl<W: Write> VM<W> {
                     let result = match rreg!(arr_reg) {
                         Value::Array(a) => {
                             let a = a.as_ref();
-                            match count_span(lo, n, a.len()) { Ok((x, y)) => Value::Array(Rc::new(a[x..y].to_vec())), Err(e) => raise!(e) }
+                            match count_span(lo, n, a.len()) { Ok((x, y)) => Value::Array(Rc::new(Items::from(a[x..y].to_vec()))), Err(e) => raise!(e) }
                         }
                         Value::Tuple(t) => {
                             let t = t.as_ref();
-                            match count_span(lo, n, t.len()) { Ok((x, y)) => Value::Tuple(Rc::new(t[x..y].to_vec())), Err(e) => raise!(e) }
+                            match count_span(lo, n, t.len()) { Ok((x, y)) => Value::Tuple(Rc::new(Items::from(t[x..y].to_vec()))), Err(e) => raise!(e) }
                         }
                         Value::NamedTuple(f) => {
                             let first = f.first().map(|(k, _)| k.clone());
@@ -3548,7 +3577,7 @@ impl<W: Write> VM<W> {
                     let val = match &self.value_stack[base + src as usize] {
                         Value::String(s) => {
                             let chars: Vec<Value> = s.chars().map(Value::Char).collect();
-                            Value::Array(Rc::new(chars))
+                            Value::Array(Rc::new(Items::from(chars)))
                         }
                         Value::Array(arr)       => Value::Array(arr.clone()),
                         Value::Tuple(t)         => Value::Tuple(t.clone()),
@@ -3562,7 +3591,7 @@ impl<W: Write> VM<W> {
                         // With `d[k]` available the key is enough to reach the
                         // value, so no destructuring pattern has to enter `@`.
                         Value::NamedTuple(nt) => Value::Array(Rc::new(
-                            nt.iter().map(|(k, _)| Value::String(ZyStr::new(k.clone()))).collect::<Vec<_>>(),
+                            Items::from(nt.iter().map(|(k, _)| Value::String(ZyStr::new(k.clone()))).collect::<Vec<_>>()),
                         )),
                         other => raise!(VmError::TypeMsg(format!("can only iterate over ranges, arrays, strings, tuples and dictionaries, got {}", other.type_label()))),
                     };
@@ -3657,7 +3686,7 @@ impl<W: Write> VM<W> {
                             (other, _) => raise!(VmError::TypeMsg(format!("$?? requires an array, tuple, or string, got {}", other.type_label()))),
                         }
                     };
-                    wreg!(dst, Value::Array(Rc::new(positions)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(positions))));
                 }
                 &Instruction::StrInsert(dst, str_reg, pos_reg, text_reg) => {
                     let result = {
@@ -3838,7 +3867,7 @@ impl<W: Write> VM<W> {
 
                     // The captures stay behind their `Rc`: cloning the Vec cost
                     // an allocation on every call of a closure (2026-10-17).
-                    let (func_idx, upvalues): (FuncIdx, Option<Rc<Vec<Value>>>) = match callable {
+                    let (func_idx, upvalues): (FuncIdx, Option<Rc<Items<Value>>>) = match callable {
                         Value::Function(idx, _) => (idx, None),
                         Value::Closure(idx, _, uvs) => (idx, Some(uvs)),
                         other => raise!(VmError::TypeError { expected: "Function", got: other.type_name().to_string() }),
@@ -3990,18 +4019,18 @@ impl<W: Write> VM<W> {
                         Value::Array(arr) => {
                             let arr = arr.as_ref();
                             match slice_span(lo, hi, arr.len()) {
-                                Ok(SliceSpan::Up(a, b)) => Value::Array(Rc::new(arr[a..b].to_vec())),
+                                Ok(SliceSpan::Up(a, b)) => Value::Array(Rc::new(Items::from(arr[a..b].to_vec()))),
                                 Ok(SliceSpan::Down(a, b)) => Value::Array(Rc::new(
-                                    (b..=a).rev().map(|p| arr[(p - 1) as usize].clone()).collect::<Vec<_>>())),
+                                    Items::from((b..=a).rev().map(|p| arr[(p - 1) as usize].clone()).collect::<Vec<_>>()))),
                                 Err(e) => raise!(e),
                             }
                         }
                         Value::Tuple(tup) => {
                             let tup = tup.as_ref();
                             match slice_span(lo, hi, tup.len()) {
-                                Ok(SliceSpan::Up(a, b)) => Value::Tuple(Rc::new(tup[a..b].to_vec())),
+                                Ok(SliceSpan::Up(a, b)) => Value::Tuple(Rc::new(Items::from(tup[a..b].to_vec()))),
                                 Ok(SliceSpan::Down(a, b)) => Value::Tuple(Rc::new(
-                                    (b..=a).rev().map(|p| tup[(p - 1) as usize].clone()).collect::<Vec<_>>())),
+                                    Items::from((b..=a).rev().map(|p| tup[(p - 1) as usize].clone()).collect::<Vec<_>>()))),
                                 Err(e) => raise!(e),
                             }
                         }
@@ -4070,13 +4099,13 @@ impl<W: Write> VM<W> {
                             }))
                         }
                     };
-                    wreg!(dst, Value::Array(Rc::new(items)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(items))));
                 }
                 &Instruction::HofRebuild(dst, coll_reg, res_reg) => {
                     let results = match mem::replace(
                         unsafe { self.value_stack.get_unchecked_mut(base + res_reg as usize) }, Value::Unit)
                     {
-                        Value::Array(rc) => Rc::try_unwrap(rc).unwrap_or_else(|rc| rc.as_ref().clone()),
+                        Value::Array(rc) => Rc::try_unwrap(rc).unwrap_or_else(|rc| rc.as_ref().clone()).into_vec(),
                         _ => Vec::new(),
                     };
                     let rebuilt = hof_rebuild(rreg!(coll_reg), results);
@@ -4156,7 +4185,7 @@ impl<W: Write> VM<W> {
                 }
                 &Instruction::ArraySort(dst, arr_reg, ascending, func_reg) => {
                     let arr = match rreg!(arr_reg).clone() {
-                        Value::Array(a) => a.as_ref().clone(),
+                        Value::Array(a) => a.as_ref().to_vec(),
                         other => raise!(VmError::TypeMsg(format!("sort requires an array, got {}", other.type_label()))),
                     };
                     let mut items = arr;
@@ -4250,7 +4279,7 @@ impl<W: Write> VM<W> {
                         };
                         if let Err(e) = outcome { raise!(e); }
                     }
-                    wreg!(dst, Value::Array(Rc::new(items)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(items))));
                 }
 
                 // ── Destructuring ────────────────────────────────────────────
@@ -4409,7 +4438,7 @@ impl<W: Write> VM<W> {
                         Value::Tuple(t) => t.as_ref().get(lo..end).unwrap_or(&[]).to_vec(),
                         _ => Vec::new(),
                     };
-                    let v = if is_tuple { Value::Tuple(Rc::new(slice)) } else { Value::Array(Rc::new(slice)) };
+                    let v = if is_tuple { Value::Tuple(Rc::new(Items::from(slice))) } else { Value::Array(Rc::new(Items::from(slice))) };
                     wreg!(dst, v);
                 }
                 &Instruction::DestructureTail(dst, src, k, from, trailing) => {
@@ -4438,7 +4467,7 @@ impl<W: Write> VM<W> {
                             match rest.len() {
                                 0 => Value::Unit,
                                 1 => rest[0].clone(),
-                                _ => Value::Array(Rc::new(rest.to_vec())),
+                                _ => Value::Array(Rc::new(Items::from(rest.to_vec()))),
                             }
                         }
                         Value::Tuple(tup) => {
@@ -4446,7 +4475,7 @@ impl<W: Write> VM<W> {
                             match rest.len() {
                                 0 => Value::Unit,
                                 1 => rest[0].clone(),
-                                _ => Value::Tuple(Rc::new(rest.to_vec())),
+                                _ => Value::Tuple(Rc::new(Items::from(rest.to_vec()))),
                             }
                         }
                         _ => Value::Unit,
@@ -4458,13 +4487,13 @@ impl<W: Write> VM<W> {
                 Instruction::MakeTuple(dst, regs) => {
                     let dst = *dst;
                     let items: Vec<Value> = regs.iter().map(|&r| rreg!(r).clone()).collect();
-                    wreg!(dst, Value::Tuple(Rc::new(items)));
+                    wreg!(dst, Value::Tuple(Rc::new(Items::from(items))));
                 }
 
                 // ── Named tuples ─────────────────────────────────────────────
                 Instruction::MakeNamedTuple(dst, names, regs) => {
                     let dst = *dst;
-                    let mut fields = zymbol_common::Dict::with_capacity_and_hasher(names.len(), Default::default());
+                    let mut fields = zymbol_common::Dict::with_capacity(names.len());
                     for (name_idx, &reg) in names.iter().zip(regs.iter()) {
                         let name = program.string_pool[*name_idx as usize].clone();
                         let val = rreg!(reg).clone();
@@ -4541,18 +4570,18 @@ impl<W: Write> VM<W> {
                 &Instruction::TypeOf(dst, src) => {
                     let val = rreg!(src).clone();
                     let tuple_val = if matches!(&val, Value::Error(_)) {
-                        Value::Tuple(Rc::new(vec![
+                        Value::Tuple(Rc::new(Items::from(vec![
                             Value::String(ZyStr::new(val.tw_type_name_owned())),
                             Value::Int(val.error_message_len()),
                             val.clone(),
-                        ]))
+                        ])))
                     } else {
                         let (type_sym, len) = val.type_metadata();
-                        Value::Tuple(Rc::new(vec![
+                        Value::Tuple(Rc::new(Items::from(vec![
                             Value::String(ZyStr::new(type_sym.to_string())),
                             Value::Int(len),
                             val,
-                        ]))
+                        ])))
                     };
                     wreg!(dst, tuple_val);
                 }
@@ -5015,7 +5044,7 @@ impl<W: Write> VM<W> {
 
                 &Instruction::QueryTerminalSize(dst) => {
                     let (cols, rows) = self.terminal.size();
-                    wreg!(dst, Value::Tuple(std::rc::Rc::new(vec![Value::Int(rows as i64), Value::Int(cols as i64)])));
+                    wreg!(dst, Value::Tuple(std::rc::Rc::new(Items::from(vec![Value::Int(rows as i64), Value::Int(cols as i64)]))));
                 }
 
                 &Instruction::ReadKey(dst, blocking) => {
@@ -5141,7 +5170,7 @@ impl<W: Write> VM<W> {
                         let val = match neutral {
                             zymbol_bytecode::HotNeutral::Int => Value::Int(0),
                             zymbol_bytecode::HotNeutral::IntOne => Value::Int(1),
-                            zymbol_bytecode::HotNeutral::Array => Value::Array(Rc::new(Vec::new())),
+                            zymbol_bytecode::HotNeutral::Array => Value::Array(Rc::new(Items::new())),
                             zymbol_bytecode::HotNeutral::String => Value::String(ZyStr::from_str_ref("")),
                         };
                         wreg!(dst, val);
@@ -5152,7 +5181,7 @@ impl<W: Write> VM<W> {
                     let arr: Vec<Value> = self.cli_args.iter()
                         .map(|s| Value::String(ZyStr::from_str_ref(s)))
                         .collect();
-                    wreg!(dst, Value::Array(Rc::new(arr)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(arr))));
                 }
 
                 Instruction::Halt => return Ok(Value::Unit),
@@ -5212,7 +5241,7 @@ impl<W: Write> VM<W> {
         &mut self,
         program: &CompiledProgram,
         func_idx: FuncIdx,
-        upvalues: Option<Rc<Vec<Value>>>,
+        upvalues: Option<Rc<Items<Value>>>,
         args: [Value; N],
         dst: Reg,
     ) -> Result<(usize, FuncIdx), VmError> {
@@ -5529,8 +5558,8 @@ enum SliceSpan { Up(usize, usize), Down(i64, i64) }
 /// Mirrors `hof_items` in the tree-walker.
 fn hof_items(collection: &Value) -> Option<Vec<Value>> {
     match collection {
-        Value::Array(a) => Some(a.as_ref().clone()),
-        Value::Tuple(t) => Some(t.as_ref().clone()),
+        Value::Array(a) => Some(a.as_ref().to_vec()),
+        Value::Tuple(t) => Some(t.as_ref().to_vec()),
         Value::String(s) => Some(s.chars().map(Value::Char).collect()),
         Value::NamedTuple(f) => Some(f.iter().map(|(k, _)| Value::String(ZyStr::new(k.clone()))).collect()),
         _ => None,
@@ -5541,7 +5570,7 @@ fn hof_items(collection: &Value) -> Option<Vec<Value>> {
 /// are a list once they are out, so that case answers an array.
 fn hof_rebuild(original: &Value, items: Vec<Value>) -> Value {
     match original {
-        Value::Tuple(_) => Value::Tuple(Rc::new(items)),
+        Value::Tuple(_) => Value::Tuple(Rc::new(Items::from(items))),
         Value::String(_) => {
             if items.iter().all(|v| matches!(v, Value::Char(_) | Value::String(_))) {
                 let mut out = String::new();
@@ -5554,10 +5583,10 @@ fn hof_rebuild(original: &Value, items: Vec<Value>) -> Value {
                 }
                 Value::String(ZyStr::new(out))
             } else {
-                Value::Array(Rc::new(items))
+                Value::Array(Rc::new(Items::from(items)))
             }
         }
-        _ => Value::Array(Rc::new(items)),
+        _ => Value::Array(Rc::new(Items::from(items))),
     }
 }
 
