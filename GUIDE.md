@@ -263,7 +263,10 @@ max         = "4GiB"     # optional: no program may use more
 
 A user's `~/.config/zymbol/zymbol.toml`, the variables `ZYMBOL_MEMORY_RESERVE`,
 `ZYMBOL_MEMORY_RESERVE_MIN`, `ZYMBOL_MEMORY_SWAP`, `ZYMBOL_MEMORY_MAX` and `--max-memory`
-can only **tighten** what an administrator's file sets. A container's limit (cgroup v2), a
+can only **tighten** what an administrator's file sets. Not counted, the swap is still no
+way round the reserve: what the system pays with it while a program grows — the kernel
+keeps memory "available" by writing pages out to disk — is taken out of what is available.
+A container's limit (cgroup v2), a
 Windows job's and `ulimit -v` are read too, as the program's own limit: inside one, the
 program may come within an eighth of it. A file that cannot be read stops `zymbol` with
 status 2 before anything runs. `std/mem` gives a program the same numbers
@@ -4906,7 +4909,8 @@ Six bytes is the widest word: seven could name a number past 2⁵³.
 are asked for — the ones the engine stops a program by ([§1](#1-running-programs)):
 
 - `available()` — what the system can still give this program: the RAM, the swap on disk if
-  the configuration counts it, never more than a container's limit or the program's own.
+  the configuration counts it (if not, less what the system is paying with it), never more
+  than a container's limit or the program's own.
 - `reserve()` — what the system is never to be left without.
 - `used()` — what this program occupies, as the system sees it.
 - `total()` — the memory there is, never more than a limit set on the program.

@@ -235,6 +235,18 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   Each `zyq suite` had been leaving two `zymbol-lsp` behind (`lsp/lsp_parity.py` and
   `web/tests/test_lookalike.mjs`); 64 had piled up on one machine. Both harnesses now shut
   the server down and kill it if it is still there.
+- A reserve under the level where the kernel stops `MemAvailable` from falling is reached
+  (D-35). Under pressure the kernel keeps memory "available" by writing the coldest pages of
+  the machine to disk, so it stopped falling between 500 MiB and 1.4 GiB on a 15 GiB
+  workstation; with the reserve at 0 a program took 6 GiB of disk swap and was still growing
+  when a watchdog killed it, and the same holds for the default reserve on a small machine
+  with a swap file. When the swap does not count, the growth of the system's disk swap in
+  the current spell is now taken out of what is available (a spell ends after a minute
+  without growth) — the system's and not the program's own `VmSwap`, since the pages written
+  out are the coldest anywhere, often another program's. Measured on the workstation, with a
+  watchdog: every reserve-0 run now ends in a caught `##Memory` or a clean stop, pushing
+  0.8–2.2 GiB into the swap instead of all of it. Linux only; the Windows and macOS readers
+  do not take it out.
 - Releasing a value nested millions of levels deep no longer overflows the stack (GLB-154).
   `a = [a]` ten million times — or a dictionary or tuple built the same way — aborted with
   `stack overflow` and status 134 when the program ended, in the VM at ten million levels and

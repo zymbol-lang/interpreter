@@ -11,8 +11,12 @@
 //!   the free swap on disk from `/proc/swaps`. A `/dev/zram*` device is not
 //!   counted: it is compressed RAM, and what it holds is taken from the same
 //!   `MemAvailable` already counted (on a Raspberry Pi, counting it left the
-//!   system with 31 MiB). The process's own wall is the tightest of every
-//!   cgroup v2 limit between its group and the root —
+//!   system with 31 MiB). When the swap does not count, what the system is
+//!   paying with it is taken out instead (`linux::paid_with_swap`): under
+//!   pressure the kernel keeps `MemAvailable` up by writing pages out to disk,
+//!   so it stops falling, and a reserve under where it stops was never reached.
+//!   The process's own wall is the tightest of every cgroup v2 limit between
+//!   its group and the root —
 //!   `memory.max − (memory.current − inactive_file)`, since the kernel reclaims
 //!   inactive page cache before it kills anything — and of `ulimit -v` and
 //!   `ulimit -d` (`RLIMIT_AS` against `VmSize`, `RLIMIT_DATA` against
@@ -135,6 +139,7 @@ pub fn read(swap: bool) -> Option<Reading> {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::{CStr, CString};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::OnceLock;
 
     use zymbol_common::memory::Reading;
@@ -264,6 +269,86 @@ mod linux {
         (total, free)
     }
 
+    /// The swap on disk in use when the system was last read, plus one: 0 is
+    /// "not read yet".
+    static SWAP_USED: AtomicU64 = AtomicU64::new(0);
+    /// How much it has grown in the current spell of growth.
+    static SWAP_RUN: AtomicU64 = AtomicU64::new(0);
+    /// When it last grew, in nanoseconds of the monotonic clock.
+    static SWAP_GREW: AtomicU64 = AtomicU64::new(0);
+    /// How long the swap must stop growing for a spell of growth to be over.
+    ///
+    /// The kernel writes it out in batches — about 100 MiB at a time on a
+    /// 15 GiB machine, 2 to 2.5 s apart while a program grew 50 MiB a second
+    /// (2026-12-16) — so the quiet between two batches is as long as the
+    /// growth is slow. Two seconds were reset by those quiets, and the
+    /// tree-walker grew 2.9 GiB into the swap unstopped. A minute catches a
+    /// program that pushes 100 MiB a minute into it; one slower takes hours
+    /// to fill a swap, and is left to the kernel.
+    const QUIET_NS: u64 = 60_000_000_000;
+
+    fn monotonic_ns() -> u64 {
+        // SAFETY: a plain struct the call fills.
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+    }
+
+    /// What the system has paid with its swap on disk in the current spell of
+    /// growth, given what is in use now: to be taken out of `MemAvailable`
+    /// when the swap does not count.
+    ///
+    /// The kernel answers pressure by writing the coldest pages of the whole
+    /// system to swap — this program's or anybody else's — and `MemAvailable`
+    /// stops falling well above zero — 500 MiB to 1.4 GiB on one 15 GiB
+    /// machine, from one hour to the next (2026-12-16). A program with a
+    /// reserve under that line grew into the swap without the guard ever
+    /// seeing it: with the reserve at 0 it took 6 GiB of it, and would have
+    /// taken all. Its own swapped pages (`VmSwap`) would not do: beside an
+    /// idle program holding 6 GiB, the kernel wrote out 4.8 GiB of the idle
+    /// one's; in another run, neither's, only the desktop's.
+    ///
+    /// Every program reads the same counter, so two of them growing at once
+    /// both see what they cost together; nothing is shared but the kernel.
+    /// A spell ends when the swap has not grown for [`QUIET_NS`]: it is written
+    /// out in batches, so a quiet reading proves nothing, and swap still held
+    /// from pressure long past is not this program's growth.
+    pub(super) fn paid_with_swap(used: u64, now: u64) -> u64 {
+        let last = SWAP_USED.swap(used.saturating_add(1), Relaxed);
+        let spell = Spell { last, run: SWAP_RUN.load(Relaxed), grew: SWAP_GREW.load(Relaxed) }.next(used, now);
+        SWAP_RUN.store(spell.run, Relaxed);
+        SWAP_GREW.store(spell.grew, Relaxed);
+        spell.run
+    }
+
+    /// One spell of swap growth: what was in use at the last reading plus one
+    /// (0: none yet), how much it has grown, and when it last grew.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Spell {
+        last: u64,
+        run: u64,
+        grew: u64,
+    }
+
+    impl Spell {
+        fn next(self, used: u64, now: u64) -> Spell {
+            let Spell { last, mut run, mut grew } = self;
+            if last != 0 {
+                let last = last - 1;
+                if used > last {
+                    run = run.saturating_add(used - last);
+                    grew = now;
+                } else {
+                    run = run.saturating_sub(last - used);
+                }
+            }
+            if now.saturating_sub(grew) > QUIET_NS {
+                run = 0;
+            }
+            Spell { last: used.saturating_add(1), run, grew }
+        }
+    }
+
     pub(super) fn read(swap: bool) -> Option<Reading> {
         let mut buf = [0u8; 8192];
         let n = slurp(c"/proc/meminfo", &mut buf)?;
@@ -271,11 +356,13 @@ mod linux {
         let kib = |key: &[u8]| field(info, key).map(|v| v.saturating_mul(1024));
         let mut total = kib(b"MemTotal:")?;
         let mut available = kib(b"MemAvailable:")?;
+        // Unreadable, no swap is counted, nor any growth of it.
+        let (t, f) = slurp(c"/proc/swaps", &mut buf).map_or((0, 0), |n| disk_swap(&buf[..n]));
         if swap {
-            // Unreadable, no swap is counted: the safe side.
-            let (t, f) = slurp(c"/proc/swaps", &mut buf).map_or((0, 0), |n| disk_swap(&buf[..n]));
             total = total.saturating_add(t);
             available = available.saturating_add(f);
+        } else {
+            available = available.saturating_sub(paid_with_swap(t - f, monotonic_ns()));
         }
 
         // The process's own wall: the tightest cgroup, then the rlimits.
@@ -353,6 +440,30 @@ mod linux {
             assert_eq!(disk_swap(swaps), ((16145404 + 1024) * 1024, (16145404 - 4182348 + 1024) * 1024));
             let only_zram = b"Filename Type Size Used Priority\n/dev/zram0 partition 2097148 0 100\n";
             assert_eq!(disk_swap(only_zram), (0, 0));
+        }
+
+        #[test]
+        fn a_spell_of_swap_growth_is_paid_until_it_goes_quiet() {
+            const M: u64 = 1 << 20;
+            const S: u64 = 1_000_000_000;
+            let first = Spell { last: 0, run: 0, grew: 0 }.next(4096 * M, 100 * S);
+            assert_eq!(first.run, 0, "the first reading has nothing to compare with");
+            // Pressure: the swap grows between readings, in bursts.
+            let a = first.next(4096 * M + 300 * M, 100 * S + S / 2);
+            assert_eq!(a.run, 300 * M);
+            // The quiet between two batches of a slow growth: 30 s without a byte.
+            let b = a.next(4096 * M + 300 * M, 130 * S);
+            assert_eq!(b.run, 300 * M, "a quiet between batches does not end a spell");
+            let c = b.next(4096 * M + 700 * M, 131 * S);
+            assert_eq!(c.run, 700 * M);
+            // Pages read back in give back what they cost.
+            let d = c.next(4096 * M + 600 * M, 132 * S);
+            assert_eq!(d.run, 600 * M);
+            // A minute without growth: the spell is over, the swap still held is not counted.
+            let e = d.next(4096 * M + 600 * M, 192 * S);
+            assert_eq!(e.run, 0);
+            let f = e.next(4096 * M + 616 * M, 193 * S);
+            assert_eq!(f.run, 16 * M, "a new spell starts from zero");
         }
 
         #[test]
