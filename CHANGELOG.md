@@ -226,6 +226,15 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Fixed
 
+- The language server ends when it is told to. It waited inside `initialized` for the answer
+  to registering a file watcher, which a client that never offered dynamic registration does
+  not send, and that held the `exit` queued behind it; and tower-lsp 0.20 only notices `exit`
+  on the message after it, so even without that a server whose client kept the pipe open
+  stayed alive. The watcher is registered only when the client says it accepts one, and
+  `run` ends the process on `exit` — 0 after `shutdown`, 1 without it, as the protocol asks.
+  Each `zyq suite` had been leaving two `zymbol-lsp` behind (`lsp/lsp_parity.py` and
+  `web/tests/test_lookalike.mjs`); 64 had piled up on one machine. Both harnesses now shut
+  the server down and kill it if it is still there.
 - Releasing a value nested millions of levels deep no longer overflows the stack (GLB-154).
   `a = [a]` ten million times — or a dictionary or tuple built the same way — aborted with
   `stack overflow` and status 134 when the program ended, in the VM at ten million levels and

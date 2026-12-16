@@ -3,6 +3,7 @@
 //! Exposes `run()` so that both the standalone `zymbol-lsp` binary and the
 //! `zymbol lsp` subcommand can share the exact same server implementation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tower_lsp::jsonrpc::Result;
@@ -17,13 +18,23 @@ use zymbol_formatter::{format_with_config, FormatterConfig};
 struct ZymbolLanguageServer {
     client: Client,
     analyzer: Analyzer,
+    /// Whether the client said it accepts a dynamically registered file
+    /// watcher. One that did not would never answer the registration, and
+    /// awaiting that answer held `initialized` — and the `exit` behind it —
+    /// for ever: every test client was left running after its harness ended.
+    watch_files: AtomicBool,
 }
+
+/// Set by `shutdown`: the exit code `run` ends the process with is 0 after it
+/// and 1 without it, as the protocol asks of the `exit` notification.
+static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 
 impl ZymbolLanguageServer {
     fn new(client: Client) -> Self {
         Self {
             client,
             analyzer: Analyzer::new(),
+            watch_files: AtomicBool::new(false),
         }
     }
 
@@ -38,6 +49,15 @@ impl ZymbolLanguageServer {
 impl LanguageServer for ZymbolLanguageServer {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         info!("Zymbol Language Server initializing...");
+
+        let watch = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|w| w.did_change_watched_files.as_ref())
+            .and_then(|d| d.dynamic_registration)
+            .unwrap_or(false);
+        self.watch_files.store(watch, Ordering::Relaxed);
 
         let mut roots = Vec::new();
         if let Some(folders) = params.workspace_folders {
@@ -142,6 +162,13 @@ impl LanguageServer for ZymbolLanguageServer {
         self.analyzer.scan_workspace();
         info!("Workspace scan completed");
 
+        if !self.watch_files.load(Ordering::Relaxed) {
+            self.client
+                .log_message(MessageType::INFO, "Zymbol-Lang LSP ready")
+                .await;
+            return;
+        }
+
         let registration = Registration {
             id: "zymbol-file-watcher".to_string(),
             method: "workspace/didChangeWatchedFiles".to_string(),
@@ -167,6 +194,7 @@ impl LanguageServer for ZymbolLanguageServer {
 
     async fn shutdown(&self) -> Result<()> {
         info!("Zymbol Language Server shutting down");
+        SHUT_DOWN.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -409,11 +437,60 @@ impl LanguageServer for ZymbolLanguageServer {
     }
 }
 
-/// Start the LSP server, reading from stdin and writing to stdout.
-pub async fn run() {
+/// Passes every message to the server and wakes `run` when one is `exit`.
+///
+/// tower-lsp 0.20 marks itself exited on that notification but only notices
+/// on the message after it: its read loop is parked on stdin until then. A
+/// client that sent `exit` and kept its end of the pipe open — which the
+/// protocol allows — kept the server alive.
+struct ExitWatch<S> {
+    inner: S,
+    exited: Arc<tokio::sync::Notify>,
+}
+
+impl<S> tower::Service<tower_lsp::jsonrpc::Request> for ExitWatch<S>
+where
+    S: tower::Service<tower_lsp::jsonrpc::Request>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: tower_lsp::jsonrpc::Request) -> Self::Future {
+        let exit = req.method() == "exit";
+        let fut = self.inner.call(req);
+        if exit {
+            self.exited.notify_one();
+        }
+        fut
+    }
+}
+
+/// Start the LSP server, reading from stdin and writing to stdout, and end
+/// the process when it stops serving.
+///
+/// It does not return. It ends on `exit` (see [`ExitWatch`]) or at the end of
+/// its input, and ends the process itself rather than returning: the read of
+/// stdin runs on a blocking thread that a dropped runtime waits for, and that
+/// read only ends when the client closes the pipe. The code is 0 after
+/// `shutdown` and 1 without it, as the protocol asks.
+pub async fn run() -> ! {
     info!("Starting Zymbol Language Server...");
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let (service, socket) = LspService::new(ZymbolLanguageServer::new);
-    Server::new(stdin, stdout, socket).serve(service).await;
+    let exited = Arc::new(tokio::sync::Notify::new());
+    let service = ExitWatch { inner: service, exited: exited.clone() };
+    tokio::select! {
+        _ = Server::new(stdin, stdout, socket).serve(service) => {}
+        _ = exited.notified() => {}
+    }
+    std::process::exit(if SHUT_DOWN.load(Ordering::SeqCst) { 0 } else { 1 });
 }

@@ -343,10 +343,10 @@ fn start_repl() -> Result<()> {
 
 #[cfg(feature = "lsp")]
 fn start_lsp() -> Result<()> {
+    // `run` ends the process itself: see its doc for why it cannot return.
     tokio::runtime::Runtime::new()
         .map_err(|e| anyhow::anyhow!("failed to create tokio runtime: {}", e))?
-        .block_on(zymbol_lsp::run());
-    Ok(())
+        .block_on(zymbol_lsp::run())
 }
 
 #[cfg(not(feature = "lsp"))]
