@@ -7,12 +7,17 @@
 //! the paths of the cgroups above the process — is prepared once, by
 //! [`prepare`], before the guard is armed.
 //!
-//! * Linux: `MemAvailable` (+ `SwapFree`) from `/proc/meminfo`, and every
-//!   cgroup v2 limit between the process's group and the root:
+//! * Linux: `MemAvailable` from `/proc/meminfo`, plus — when the swap counts —
+//!   the free swap on disk from `/proc/swaps`. A `/dev/zram*` device is not
+//!   counted: it is compressed RAM, and what it holds is taken from the same
+//!   `MemAvailable` already counted (on a Raspberry Pi, counting it left the
+//!   system with 31 MiB). The process's own wall is the tightest of every
+//!   cgroup v2 limit between its group and the root —
 //!   `memory.max − (memory.current − inactive_file)`, since the kernel reclaims
-//!   inactive page cache before it kills anything. `ulimit -v` and `ulimit -d`
-//!   (`RLIMIT_AS` against `VmSize`, `RLIMIT_DATA` against `VmData`) are the
-//!   process's own wall.
+//!   inactive page cache before it kills anything — and of `ulimit -v` and
+//!   `ulimit -d` (`RLIMIT_AS` against `VmSize`, `RLIMIT_DATA` against
+//!   `VmData`). A cgroup is the program's box, not the host: the kernel kills
+//!   inside it, never outside, so the host's reserve is not taken out of it.
 //! * Windows: `GlobalMemoryStatusEx` — the available physical memory, never
 //!   more than the commit still available; with the swap, the commit alone —
 //!   and, as the process's own wall, a Job Object's per-process limit.
@@ -20,6 +25,84 @@
 //! * Anything else: `None`, and nothing is watched.
 
 use zymbol_common::memory::Reading;
+
+/// The allocator a program runs under: `A`, asked through the memory guard
+/// (D-35) and counted for `zymbol run --count`. The CLI and every executable
+/// `zymbol build` writes install it, over the system's allocator or mimalloc:
+///
+/// ```ignore
+/// #[global_allocator]
+/// static ALLOCATOR: zymbol_host::memory::Guarded<std::alloc::System> =
+///     zymbol_host::memory::Guarded(std::alloc::System);
+/// ```
+///
+/// One block of thread-local cells per request (`count::alloc`) and, every
+/// 16 MiB, a reading of the system: the counters have constant initializers
+/// and no destructors, and the guard reads into buffers on the stack, so
+/// nothing here can allocate or recurse. A request the guard refuses ends the
+/// process with Zymbol's words (`zymbol_common::memory::refuse`) instead of
+/// Rust's abort.
+pub struct Guarded<A>(pub A);
+
+#[inline(always)]
+fn guard(bytes: usize) {
+    if zymbol_common::count::alloc(bytes) {
+        reading_due(bytes);
+    }
+}
+
+/// Out of line and cold: inlined, the guard's slow path made every request pay
+/// for the registers it might need (2 % of the tree-walker's instructions,
+/// callgrind, 2026-12-15). Once every 16 MiB, it may.
+#[cold]
+#[inline(never)]
+fn reading_due(bytes: usize) {
+    if !zymbol_common::memory::on_request(bytes) {
+        zymbol_common::memory::refuse(bytes);
+    }
+}
+
+// SAFETY: every call is passed to `A` unchanged; the guard before it neither
+// allocates nor touches the memory.
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Guarded<A> {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        guard(layout.size());
+        unsafe { self.0.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        guard(layout.size());
+        unsafe { self.0.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // A growth is a request for the new size: that is what a `Vec` that
+        // doubles costs, whether or not the block could be extended in place —
+        // and moving it needs the old block and the new one at once.
+        guard(new_size);
+        unsafe { self.0.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { self.0.dealloc(ptr, layout) }
+    }
+}
+
+/// Start watching: install the reader, resolve the policy from the
+/// administrator's file, the user's file, `ZYMBOL_MEMORY_*` and `cli_max`
+/// (`--max-memory`), and arm the guard. `Err` is a configuration nobody can
+/// read, which must stop the program before it runs (exit status 2).
+pub fn arm(cli_max: Option<String>) -> Result<(), String> {
+    use crate::memory_config as config;
+    prepare();
+    zymbol_common::memory::install(read);
+    let ram = read(false).map_or(0, |r| r.total);
+    let admin = config::read_file(&config::system_file())?;
+    let user = match config::user_file() {
+        Some(p) => config::read_file(&p)?,
+        None => None,
+    };
+    let env = config::env_layer(|k| std::env::var(k).ok())?;
+    zymbol_common::memory::arm(config::resolve(ram, admin, user, env, cli_max)?);
+    Ok(())
+}
 
 /// Prepare what [`read`] needs and must not allocate while reading. Call once,
 /// at start.
@@ -160,6 +243,27 @@ mod linux {
         None
     }
 
+    /// The swap on disk in a `/proc/swaps` text, as `(total, free)` in bytes:
+    /// every device but `/dev/zram*`, which is RAM.
+    fn disk_swap(text: &[u8]) -> (u64, u64) {
+        let (mut total, mut free) = (0u64, 0u64);
+        // Filename  Type  Size  Used  Priority — sizes in KiB; the first line is the header.
+        for line in text.split(|&b| b == b'\n').skip(1) {
+            let mut cols = line.split(|&b| b == b' ' || b == b'\t').filter(|c| !c.is_empty());
+            let (Some(name), Some(_kind), Some(size), Some(used)) = (cols.next(), cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            if name.starts_with(b"/dev/zram") {
+                continue;
+            }
+            let (Some(size), Some(used)) = (number(size), number(used)) else { continue };
+            total = total.saturating_add(size.saturating_mul(1024));
+            free = free.saturating_add(size.saturating_sub(used).saturating_mul(1024));
+        }
+        (total, free)
+    }
+
     pub(super) fn read(swap: bool) -> Option<Reading> {
         let mut buf = [0u8; 8192];
         let n = slurp(c"/proc/meminfo", &mut buf)?;
@@ -168,10 +272,14 @@ mod linux {
         let mut total = kib(b"MemTotal:")?;
         let mut available = kib(b"MemAvailable:")?;
         if swap {
-            total = total.saturating_add(kib(b"SwapTotal:").unwrap_or(0));
-            available = available.saturating_add(kib(b"SwapFree:").unwrap_or(0));
+            // Unreadable, no swap is counted: the safe side.
+            let (t, f) = slurp(c"/proc/swaps", &mut buf).map_or((0, 0), |n| disk_swap(&buf[..n]));
+            total = total.saturating_add(t);
+            available = available.saturating_add(f);
         }
 
+        // The process's own wall: the tightest cgroup, then the rlimits.
+        let (mut own_limit, mut own_room) = (0u64, u64::MAX);
         for g in GROUPS.get().map(Vec::as_slice).unwrap_or(&[]) {
             let Some(n) = slurp(&g.max, &mut buf) else { continue };
             if buf[..n].starts_with(b"max") {
@@ -180,9 +288,11 @@ mod linux {
             let Some(max) = number(&buf[..n]) else { continue };
             let current = slurp(&g.current, &mut buf).and_then(|n| number(&buf[..n])).unwrap_or(0);
             let inactive = slurp(&g.stat, &mut buf).and_then(|n| field(&buf[..n], b"inactive_file ")).unwrap_or(0);
-            let used = current.saturating_sub(inactive);
-            available = available.min(max.saturating_sub(used));
-            total = total.min(max);
+            let room = max.saturating_sub(current.saturating_sub(inactive));
+            if room < own_room {
+                own_room = room;
+                own_limit = max;
+            }
         }
 
         let page = PAGE.get().copied().unwrap_or(4096);
@@ -195,7 +305,6 @@ mod linux {
             .map_or(0, |pages| pages.saturating_mul(page));
 
         // `ulimit -v` and `ulimit -d`: limits on this process alone.
-        let (mut own_limit, mut own_room) = (0u64, u64::MAX);
         let mut status_len = None;
         for (resource, key) in [(libc::RLIMIT_AS, &b"VmSize:"[..]), (libc::RLIMIT_DATA, &b"VmData:"[..])] {
             // SAFETY: a plain struct the call fills.
@@ -233,6 +342,17 @@ mod linux {
             assert_eq!(field(t, b"MemTotal:"), Some(15756332));
             assert_eq!(field(t, b"SwapFree:"), None);
             assert_eq!(field(b"anon 5\ninactive_file 4096\n", b"inactive_file "), Some(4096));
+        }
+
+        #[test]
+        fn zram_is_not_swap_on_disk() {
+            let swaps = b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+/dev/zram0                              partition\t2097148\t\t163816\t\t100\n\
+/dev/nvme0n1p3                          partition\t16145404\t4182348\t\t-2\n\
+/swapfile                               file\t\t1024\t\t0\t\t-3\n";
+            assert_eq!(disk_swap(swaps), ((16145404 + 1024) * 1024, (16145404 - 4182348 + 1024) * 1024));
+            let only_zram = b"Filename Type Size Used Priority\n/dev/zram0 partition 2097148 0 100\n";
+            assert_eq!(disk_swap(only_zram), (0, 0));
         }
 
         #[test]

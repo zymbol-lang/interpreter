@@ -257,16 +257,19 @@ otherwise in `/etc/zymbol/zymbol.toml` (on Windows `%ProgramData%\Zymbol\zymbol.
 [memory]
 reserve     = "10%"      # of the RAM, or a size: "800MiB"
 reserve_min = "256MiB"
-swap        = false      # true: free swap counts as available memory
+swap        = false      # true: free swap on disk counts (zram never does: it is RAM)
 max         = "4GiB"     # optional: no program may use more
 ```
 
 A user's `~/.config/zymbol/zymbol.toml`, the variables `ZYMBOL_MEMORY_RESERVE`,
 `ZYMBOL_MEMORY_RESERVE_MIN`, `ZYMBOL_MEMORY_SWAP`, `ZYMBOL_MEMORY_MAX` and `--max-memory`
 can only **tighten** what an administrator's file sets. A container's limit (cgroup v2), a
-Windows job's and `ulimit -v` are read too. A file that cannot be read stops `zymbol` with
+Windows job's and `ulimit -v` are read too, as the program's own limit: inside one, the
+program may come within an eighth of it. A file that cannot be read stops `zymbol` with
 status 2 before anything runs. `std/mem` gives a program the same numbers
-([§17](#standard-library-modules-std)).
+([§17](#standard-library-modules-std)). An executable made by `zymbol build` is watched the
+same way. A command run with `<\ … \>` is another process: it inherits `ulimit` and the
+container, not the reserve nor `--max-memory`.
 
 > Since v0.0.12 (D-35; `zymbol-design/MEMORY_LIMITS.md`).
 
@@ -4902,8 +4905,8 @@ Six bytes is the widest word: seven could name a number past 2⁵³.
 **`std/mem` — the memory a program has.** Four numbers, in bytes, read at the moment they
 are asked for — the ones the engine stops a program by ([§1](#1-running-programs)):
 
-- `available()` — what the system can still give this program: the RAM, the swap if the
-  configuration counts it, never more than a container's limit or the program's own.
+- `available()` — what the system can still give this program: the RAM, the swap on disk if
+  the configuration counts it, never more than a container's limit or the program's own.
 - `reserve()` — what the system is never to be left without.
 - `used()` — what this program occupies, as the system sees it.
 - `total()` — the memory there is, never more than a limit set on the program.

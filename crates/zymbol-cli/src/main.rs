@@ -2,7 +2,6 @@
 //!
 //! Supports interpreter (debug) and native compilation (release)
 
-mod memory_config;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -211,9 +210,13 @@ static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// interpreter does most — growing and freeing blocks of every size — and it
 /// made `s = s "x"` 2.1 times slower than glibc's, interpolation 1.5 (GLB-134).
 #[cfg(target_env = "musl")]
-static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+type InnerAlloc = mimalloc::MiMalloc;
+#[cfg(target_env = "musl")]
+const INNER: InnerAlloc = mimalloc::MiMalloc;
 #[cfg(not(target_env = "musl"))]
-static INNER: std::alloc::System = std::alloc::System;
+type InnerAlloc = std::alloc::System;
+#[cfg(not(target_env = "musl"))]
+const INNER: InnerAlloc = std::alloc::System;
 
 /// mimalloc as it comes keeps memory: it commits a whole arena up front and
 /// gives freed pages back a second later, and a program that grows a text
@@ -239,57 +242,11 @@ fn tune_allocator() {
     }
 }
 
-/// The allocator, counting what it is asked for (`zymbol run --count`) and
-/// asking the memory guard whether it may be given (D-35).
-///
-/// One block of thread-local cells per request (`count::alloc`) and, every
-/// 16 MiB, a reading of the system: the counters have constant initializers and no destructors, and the
-/// guard reads into buffers on the stack, so nothing here can allocate or
-/// recurse. A request the guard refuses ends the process with Zymbol's words
-/// (`zymbol_common::memory::refuse`) instead of Rust's abort.
-struct CountingAllocator;
-
-#[inline(always)]
-fn guard(bytes: usize) {
-    if zymbol_common::count::alloc(bytes) {
-        reading_due(bytes);
-    }
-}
-
-/// Out of line and cold: inlined, the guard's slow path made every request pay
-/// for the registers it might need (2 % of the tree-walker's instructions,
-/// callgrind, 2026-12-15). Once every 16 MiB, it may.
-#[cold]
-#[inline(never)]
-fn reading_due(bytes: usize) {
-    if !zymbol_common::memory::on_request(bytes) {
-        zymbol_common::memory::refuse(bytes);
-    }
-}
-
-unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        guard(layout.size());
-        unsafe { std::alloc::GlobalAlloc::alloc(&INNER, layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        guard(layout.size());
-        unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&INNER, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        // A growth is a request for the new size: that is what a `Vec` that
-        // doubles costs, whether or not the block could be extended in place —
-        // and moving it needs the old block and the new one at once.
-        guard(new_size);
-        unsafe { std::alloc::GlobalAlloc::realloc(&INNER, ptr, layout, new_size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        unsafe { std::alloc::GlobalAlloc::dealloc(&INNER, ptr, layout) }
-    }
-}
-
+/// The allocator: the guard and the counters of D-35 over `INNER`
+/// (`zymbol_host::memory::Guarded`, which the executables `zymbol build`
+/// writes install too).
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: zymbol_host::memory::Guarded<InnerAlloc> = zymbol_host::memory::Guarded(INNER);
 
 fn main() -> Result<()> {
     #[cfg(target_env = "musl")]
@@ -341,24 +298,9 @@ fn main() -> Result<()> {
 /// every layer of configuration, and arm the guard. A configuration that cannot
 /// be read stops `zymbol` here, with status 2, before anything runs.
 fn arm_memory_guard(cli_max: Option<String>) {
-    zymbol_host::memory::prepare();
-    zymbol_common::memory::install(zymbol_host::memory::read);
-    let ram = zymbol_host::memory::read(false).map_or(0, |r| r.total);
-    let policy = (|| -> Result<zymbol_common::memory::Policy, String> {
-        let admin = memory_config::read_file(&memory_config::system_file())?;
-        let user = match memory_config::user_file() {
-            Some(p) => memory_config::read_file(&p)?,
-            None => None,
-        };
-        let env = memory_config::env_layer(|k| std::env::var(k).ok())?;
-        memory_config::resolve(ram, admin, user, env, cli_max)
-    })();
-    match policy {
-        Ok(p) => zymbol_common::memory::arm(p),
-        Err(e) => {
-            eprintln!("error: memory configuration: {}", e);
-            std::process::exit(2);
-        }
+    if let Err(e) = zymbol_host::memory::arm(cli_max) {
+        eprintln!("error: memory configuration: {}", e);
+        std::process::exit(2);
     }
 }
 

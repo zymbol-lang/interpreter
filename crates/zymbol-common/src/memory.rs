@@ -36,16 +36,15 @@ pub const STEP: u64 = 16 * 1024 * 1024;
 /// What the system said at one moment, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Reading {
-    /// What the system can still give: the RAM (plus the swap, when it
-    /// counts), never more than a cgroup's or a job's limit leaves.
+    /// What the system can still give: the RAM (plus the swap on disk, when
+    /// it counts).
     pub available: u64,
-    /// The memory there is: the RAM (plus the swap, when it counts), never
-    /// more than a cgroup's or a job's limit.
+    /// The memory there is: the RAM (plus the swap on disk, when it counts).
     pub total: u64,
     /// This process, as the system sees it: its resident set.
     pub resident: u64,
-    /// A limit the system set on this process alone — `ulimit`, a Windows
-    /// job's per-process limit — in bytes; 0 when there is none.
+    /// A limit the system set on this process alone — a cgroup's, `ulimit`, a
+    /// Windows job's per-process limit — in bytes; 0 when there is none.
     pub own_limit: u64,
     /// What that limit still allows this process.
     pub own_room: u64,
@@ -78,6 +77,7 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 static PENDING_LEFT: AtomicU64 = AtomicU64::new(0);
 static PENDING_CAUSE: AtomicU8 = AtomicU8::new(0);
 static PENDING_LIMIT: AtomicU64 = AtomicU64::new(0);
+static PENDING_NEXT: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// A reading in progress on this thread: a request made from inside it is
@@ -89,9 +89,9 @@ thread_local! {
 /// Which wall a verdict ran into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause {
-    /// The system's: RAM, swap, a cgroup.
+    /// The system's: RAM, and the swap on disk when it counts.
     System = 0,
-    /// The process's own: the policy's `max`, `ulimit`, a job's limit.
+    /// The process's own: the policy's `max`, a cgroup, `ulimit`, a job's limit.
     Max = 1,
 }
 
@@ -101,7 +101,10 @@ enum Verdict {
     Grant,
     /// Granted, but the soft line is crossed: `left` is what would remain
     /// under the wall `cause`, whose own size is `limit` (0 for the system's).
-    Soft { left: u64, cause: Cause, limit: u64 },
+    /// `next` is 0 when this request crossed it, and the size of the growth
+    /// foreseen after it when that one would (see [`foresee`]): `left` is
+    /// then what the foreseen growth would leave.
+    Soft { left: u64, cause: Cause, limit: u64, next: u64 },
     /// Refused: the hard line would be crossed.
     Hard { left: u64, cause: Cause, limit: u64 },
 }
@@ -178,20 +181,29 @@ fn own_wall(r: &Reading, max: u64) -> Option<(u64, u64)> {
 /// What `bytes` more would do, against a reading and the numbers in force.
 ///
 /// Two walls, each with its own band. The system's: soft under the reserve,
-/// hard under half of it. The process's own — the policy's `max`, `ulimit`, a
-/// job's limit: soft when less than an eighth of it would be left, hard only
-/// when the request would pass it, which is never let happen. The worse of
-/// the two decides.
+/// hard under half of it. The process's own — the policy's `max`, a cgroup,
+/// `ulimit`, a job's limit: soft when less than an eighth of it would be left
+/// ([`own_band`]), hard only when the request would pass it, which is never
+/// let happen. The worse of the two decides.
 fn judge(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
     let system = band(r.available, reserve, reserve / 2, bytes, Cause::System, 0);
     let Some((limit, room)) = own_wall(r, max) else { return system };
-    let own = band(room, limit / 8, 0, bytes, Cause::Max, limit);
+    let own = band(room, own_band(limit), 0, bytes, Cause::Max, limit);
     match (system, own) {
         (Verdict::Hard { .. }, _) => system,
         (_, Verdict::Hard { .. }) => own,
         (Verdict::Soft { .. }, _) => system,
         _ => own,
     }
+}
+
+/// The soft band of a wall of the process's own: an eighth of it, but never
+/// less than two readings' worth — what a thread may take between two
+/// readings would otherwise jump the whole band of a small limit (a 128 MiB
+/// cgroup stopped hard where it should have raised `##Memory`) — nor more than
+/// half of it.
+fn own_band(limit: u64) -> u64 {
+    (limit / 8).max(2 * STEP).min(limit / 2)
 }
 
 /// One wall: `room` is what it still allows; under `soft` and under `hard`
@@ -204,7 +216,7 @@ fn band(room: u64, soft: u64, hard: u64, bytes: u64, cause: Cause, limit: u64) -
     if left < hard {
         Verdict::Hard { left, cause, limit }
     } else if left < soft {
-        Verdict::Soft { left, cause, limit }
+        Verdict::Soft { left, cause, limit, next: 0 }
     } else {
         Verdict::Grant
     }
@@ -232,13 +244,11 @@ fn foresee(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
     }
     match judge(r, reserve, max, bytes.saturating_mul(2)) {
         Verdict::Grant => Verdict::Grant,
-        Verdict::Soft { cause, limit, .. } | Verdict::Hard { cause, limit, .. } => {
-            // What is left after THIS request, which is granted.
-            let room = match cause {
-                Cause::System => r.available,
-                Cause::Max => own_wall(r, max).map_or(0, |(_, room)| room),
-            };
-            Verdict::Soft { left: room.saturating_sub(bytes), cause, limit }
+        // This request is granted; the message names the growth that would
+        // not fit, and what it would leave — not what is left now, which is
+        // over the line and would read as a contradiction.
+        Verdict::Soft { left, cause, limit, .. } | Verdict::Hard { left, cause, limit } => {
+            Verdict::Soft { left, cause, limit, next: bytes.saturating_mul(2) }
         }
     }
 }
@@ -266,7 +276,8 @@ fn on_request_slow(bytes: u64) -> bool {
     let _ = BUSY.try_with(|b| b.set(false));
     match verdict {
         None | Some(Verdict::Grant) => true,
-        Some(Verdict::Soft { left, cause, limit }) => {
+        Some(Verdict::Soft { left, cause, limit, next }) => {
+            PENDING_NEXT.store(next, Relaxed);
             PENDING_LEFT.store(left, Relaxed);
             PENDING_CAUSE.store(cause as u8, Relaxed);
             PENDING_LIMIT.store(limit, Relaxed);
@@ -295,7 +306,9 @@ pub fn take_pending() -> Option<String> {
         return None;
     }
     let cause = if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 { Cause::Max } else { Cause::System };
-    Some(message(None, PENDING_LEFT.load(Relaxed), cause, PENDING_LIMIT.load(Relaxed)))
+    let next = PENDING_NEXT.load(Relaxed);
+    let requested = if next == 0 { Requested::Nothing } else { Requested::Next(next) };
+    Some(message(requested, PENDING_LEFT.load(Relaxed), cause, PENDING_LIMIT.load(Relaxed)))
 }
 
 /// Before a growth of `bytes` the engine can size: `Err` with the message of a
@@ -314,8 +327,8 @@ pub fn admit(bytes: usize) -> Result<(), String> {
 fn admit_slow(bytes: u64) -> Result<(), String> {
     match verdict_now(bytes) {
         None | Some(Verdict::Grant) => Ok(()),
-        Some(Verdict::Soft { left, cause, limit }) | Some(Verdict::Hard { left, cause, limit }) => {
-            Err(message(Some(bytes), left, cause, limit))
+        Some(Verdict::Soft { left, cause, limit, .. }) | Some(Verdict::Hard { left, cause, limit }) => {
+            Err(message(Requested::Now(bytes), left, cause, limit))
         }
     }
 }
@@ -343,23 +356,41 @@ fn clamp(bytes: u64) -> i64 {
     bytes.min((1u64 << 53) - 1) as i64
 }
 
+/// What a `##Memory` says was asked for.
+#[derive(Debug, Clone, Copy)]
+enum Requested {
+    /// Nothing named: the line was crossed by what is already held.
+    Nothing,
+    /// A growth of this size, asked for now.
+    Now(u64),
+    /// A growth of this size foreseen after the one granted (see [`foresee`]).
+    Next(u64),
+}
+
 /// The message of a `##Memory`: `requested` when the size of the growth is
 /// known. Every one starts with "out of memory", which is what
 /// `errkind::error_kind_of_message` reads.
-fn message(requested: Option<u64>, left: u64, cause: Cause, limit: u64) -> String {
+fn message(requested: Requested, left: u64, cause: Cause, limit: u64) -> String {
     let reserve = RESERVE.load(Relaxed);
     let max = limit;
+    // Each message whole, as the diagnostic inventory reads them.
     match (cause, requested) {
-        (Cause::System, Some(b)) => format!(
+        (Cause::System, Requested::Now(b)) => format!(
             "out of memory: {} more would leave the system {}, under the reserve of {}",
             Size(b), Size(left), Size(reserve)),
-        (Cause::System, None) => format!(
+        (Cause::System, Requested::Next(b)) => format!(
+            "out of memory: the next step, {} more, would leave the system {}, under the reserve of {}",
+            Size(b), Size(left), Size(reserve)),
+        (Cause::System, Requested::Nothing) => format!(
             "out of memory: the system has {} left, under the reserve of {}",
             Size(left), Size(reserve)),
-        (Cause::Max, Some(b)) => format!(
+        (Cause::Max, Requested::Now(b)) => format!(
             "out of memory: {} more would leave {} of the program's limit of {}",
             Size(b), Size(left), Size(max)),
-        (Cause::Max, None) => format!(
+        (Cause::Max, Requested::Next(b)) => format!(
+            "out of memory: the next step, {} more, would leave {} of the program's limit of {}",
+            Size(b), Size(left), Size(max)),
+        (Cause::Max, Requested::Nothing) => format!(
             "out of memory: {} of the program's limit of {} is left",
             Size(left), Size(max)),
     }
@@ -498,7 +529,7 @@ mod tests {
     fn under_the_reserve_is_the_soft_line() {
         assert_eq!(
             judge(&r(1000 * MIB, 0), 800 * MIB, 0, 300 * MIB),
-            Verdict::Soft { left: 700 * MIB, cause: Cause::System, limit: 0 });
+            Verdict::Soft { left: 700 * MIB, cause: Cause::System, limit: 0, next: 0 });
     }
 
     #[test]
@@ -521,7 +552,7 @@ mod tests {
         // 70 MiB more leave 54 MiB, under an eighth (128 MiB) of its limit
         assert_eq!(
             judge(&r(4 * GIB, 900 * MIB), 800 * MIB, GIB, 70 * MIB),
-            Verdict::Soft { left: 54 * MIB, cause: Cause::Max, limit: GIB });
+            Verdict::Soft { left: 54 * MIB, cause: Cause::Max, limit: GIB, next: 0 });
         // well under the limit, a reserve larger than the limit changes nothing
         assert_eq!(judge(&r(4 * GIB, 10 * MIB), 800 * MIB, 64 * MIB, MIB), Verdict::Grant);
     }
@@ -543,11 +574,18 @@ mod tests {
         assert_eq!(judge(&ul, 1536 * MIB, 0, 16 * MIB), Verdict::Grant);
         assert_eq!(
             judge(&ul, 1536 * MIB, 0, 1300 * MIB),
-            Verdict::Soft { left: 148 * MIB, cause: Cause::Max, limit: 2 * GIB });
+            Verdict::Soft { left: 148 * MIB, cause: Cause::Max, limit: 2 * GIB, next: 0 });
         // with a max as well, the tighter of the two
         assert_eq!(
             judge(&ul, 0, GIB, 1000 * MIB),
-            Verdict::Soft { left: 24 * MIB, cause: Cause::Max, limit: GIB });
+            Verdict::Soft { left: 24 * MIB, cause: Cause::Max, limit: GIB, next: 0 });
+    }
+
+    #[test]
+    fn a_small_own_wall_keeps_a_band_two_readings_wide() {
+        assert_eq!(own_band(GIB), 128 * MIB);
+        assert_eq!(own_band(128 * MIB), 32 * MIB);
+        assert_eq!(own_band(40 * MIB), 20 * MIB);
     }
 
     #[test]
@@ -555,7 +593,7 @@ mod tests {
         // the system is short while the program is far under its limit
         assert_eq!(
             judge(&r(500 * MIB, 10 * MIB), 800 * MIB, 4 * GIB, MIB),
-            Verdict::Soft { left: 499 * MIB, cause: Cause::System, limit: 0 });
+            Verdict::Soft { left: 499 * MIB, cause: Cause::System, limit: 0, next: 0 });
     }
 
     #[test]
@@ -565,10 +603,11 @@ mod tests {
 
     #[test]
     fn a_large_growth_is_stopped_one_doubling_early() {
-        // 1 GiB granted leaves 3 GiB, over a reserve of 2.5; 2 GiB would leave 2
+        // 1 GiB granted leaves 3 GiB, over a reserve of 2.5; 2 GiB would leave
+        // 2, and that is what the verdict carries, with the 2 GiB that would
         assert_eq!(
             foresee(&r(4 * GIB, 0), 2560 * MIB, 0, GIB),
-            Verdict::Soft { left: 3 * GIB, cause: Cause::System, limit: 0 });
+            Verdict::Soft { left: 2 * GIB, cause: Cause::System, limit: 0, next: 2 * GIB });
         // with room for the next doubling too, nothing is said
         assert_eq!(foresee(&r(8 * GIB, 0), 2560 * MIB, 0, GIB), Verdict::Grant);
         // a small request foresees nothing
@@ -612,7 +651,16 @@ mod tests {
 
     #[test]
     fn the_message_names_the_family() {
-        let m = message(Some(GIB), 300 * MIB, Cause::System, 0);
+        let m = message(Requested::Now(GIB), 300 * MIB, Cause::System, 0);
         assert_eq!(crate::errkind::error_kind_of_message(&m), "Memory");
+        let m = message(Requested::Next(GIB), 300 * MIB, Cause::Max, GIB);
+        assert_eq!(crate::errkind::error_kind_of_message(&m), "Memory");
+    }
+
+    #[test]
+    fn a_foreseen_growth_is_named_and_never_contradicts_the_line() {
+        // 10 MiB left now is over a reserve of 0; the 32 MiB after it is not
+        let m = message(Requested::Next(32 * MIB), 0, Cause::System, 0);
+        assert!(m.contains("the next step, 32 MiB more, would leave the system 0 B"), "{m}");
     }
 }

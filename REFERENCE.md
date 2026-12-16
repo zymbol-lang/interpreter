@@ -1771,18 +1771,19 @@ through `$>` in the VM (D7, GLB-133).
 
 `##Memory` (v0.0.12, D-35) is raised when a program would leave the system with less
 than its **reserve** of memory — by default the larger of 256 MiB and 10 % of the RAM —
-or itself past a limit set on it (`--max-memory`, the administrator's `max`, `ulimit -v`, a
-container's or a Windows job's). The engine reads what the system can still give every
+or itself within an eighth of a limit set on it (`--max-memory`, the administrator's `max`,
+`ulimit -v`, a container's or a Windows job's). The engine reads what the system can still give every
 16 MiB the program asks for and before any larger request; a request of `r` bytes is taken
 as one step of a growth, so when `2r` would not fit the error comes now, while there is room
-to catch it. A `$*` whose size is known is refused before anything is built:
+to catch it, and says so: `the next step, 32 MiB more, would leave the system …`. A `$*` whose size is known is refused before anything is built:
 
 ```text
 !? { s = "x" $* 1000000000000000 } :! ##Memory { >> "memoria" ¶ }   // memoria
 ```
 
 What the engine cannot foresee — one instruction that grows past the limit by itself, as
-the output of a `<\ \>` that never ends — is refused by the allocator: the process prints
+the output of a `<\ \>` that never ends — is refused by the allocator. The command itself is
+another process, watched by the `ulimit` and the container it inherits, not by the reserve: the process prints
 `error: out of memory: … — stopped` and exits with status 1, which `!?` cannot catch. Until
 v0.0.12 there was no limit: a program grew into every byte of RAM and swap of the machine,
 and a failed allocation aborted the process with Rust's own words and status 134. The

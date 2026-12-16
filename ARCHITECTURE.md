@@ -106,7 +106,13 @@ its own and not a copy in each engine:
 - `count` — the five counters behind `zymbol run --count` (`steps`, `calls`, `allocs`,
   `bytes`, `copied`): thread-local cells with constant initializers, always compiled, and
   `make_mut`, the one function every write to a shared collection goes through — the one
-  that counts `copied`.
+  that counts `copied`;
+- `memory` — the memory guard (D-35, `zymbol-design/MEMORY_LIMITS.md`): the two lines,
+  the reading the allocator asks for every 16 MiB, `##Memory`'s messages and `std/mem`;
+  the readers of each system are `zymbol-host`'s;
+- `nest` — `Items` and `Dict`, the contents of every collection of both engines: a
+  `Vec` and an `IndexMap` whose release never recurses (GLB-154). Past 256 nested
+  releases on a thread, a collection's last-owned collections are emptied from a list.
 
 **Dependencies**: none
 
@@ -426,7 +432,9 @@ traits in `zymbol_vm::host` — `Terminal` (the seven TUI primitives, `@~`, `<<`
 (the clock, `std/random`'s seed, `std/net`, `std/db`). This crate implements them for the
 machine the binary runs on: `NativeTerminal` with `crossterm`, `NativeHost` with `ureq`
 (feature `http`) and ODBC (feature `db`). The CLI and the executable `zymbol build` writes
-install both; `zymbol run --keys` replaces the terminal with `zymbol_vm::host::Headless`
+install both, and the memory guard of D-35 with them: `memory::Guarded`, the allocator
+over the system's (or mimalloc), `memory::arm`, which reads the administrator's and the
+user's configuration, and the readers of Linux, Windows and macOS. `zymbol run --keys` replaces the terminal with `zymbol_vm::host::Headless`
 and nothing else. A VM nobody gave a host has `BasicTerminal` and `BasicHost`: standard
 input and output, the system clock, and no network or database. That split is what lets
 `zymbol-vm` build for `wasm32-unknown-unknown`. The tree-walker keeps its own calls into

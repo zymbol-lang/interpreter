@@ -21,6 +21,7 @@ use zymbol_vm::Value;
 mod db;
 
 pub mod memory;
+pub mod memory_config;
 
 // ── The terminal ─────────────────────────────────────────────────────────────
 

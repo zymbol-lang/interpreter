@@ -31,8 +31,6 @@ clap.workspace = true
 # To put the terminal back when --timeout stops a program inside `>>|` (G3).
 crossterm.workspace = true
 anyhow.workspace = true
-# The [memory] table of /etc/zymbol/zymbol.toml and the user's file (D-35).
-toml.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["full"], optional = true }
 

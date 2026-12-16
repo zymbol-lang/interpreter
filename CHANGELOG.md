@@ -87,9 +87,9 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   byte of RAM and swap of the machine — on a Raspberry Pi, `arr = arr$+ i` in `@ { }`
   rebooted it within two minutes — and a failed allocation aborted with Rust's words and
   status 134, which `!?` could not catch. Now the allocator reads what the system can still
-  give (`MemAvailable` and cgroup v2 on Linux, `GlobalMemoryStatusEx` on Windows,
-  `kern.memorystatus_level` on macOS, and `ulimit -v`/`-d` and a Windows job as the process's
-  own wall) every 16 MiB asked for and before any larger request. A growth that would leave
+  give (`MemAvailable` on Linux, `GlobalMemoryStatusEx` on Windows,
+  `kern.memorystatus_level` on macOS, and a cgroup v2, `ulimit -v`/`-d` and a Windows job as
+  the process's own wall) every 16 MiB asked for and before any larger request. A growth that would leave
   the system under its **reserve** — by default max(256 MiB, 10 % of the RAM) — raises
   **`##Memory`**, which `!?` catches; a large request is taken as a step of a doubling
   growth, so the error comes while there is room to handle it, and `$*` is refused before
@@ -102,7 +102,9 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 - **`--max-memory SIZE`** and **`/etc/zymbol/zymbol.toml`** (`%ProgramData%\Zymbol\zymbol.toml`):
   the administrator decides the `reserve`, `reserve_min`, whether `swap` counts and a `max`;
   the user's file, `ZYMBOL_MEMORY_*` and the flag can only tighten them. A file that cannot
-  be read stops `zymbol` with status 2 before anything runs.
+  be read stops `zymbol` with status 2 before anything runs. Only swap on disk counts: zram
+  is compressed RAM, and counting it let a Raspberry Pi fall to 31 MiB of RAM while the guard
+  still saw 700 MiB free. The executables `zymbol build` writes install the same guard.
 - **`std/mem`** — `available`, `reserve`, `used`, `total`: bytes, read live, the numbers the
   guard decides with, so a program can wait, free or end something else before it is
   stopped. A new effect, `mem` (`check --effects`, `--deny mem`). In the browser each is a
@@ -224,6 +226,19 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Fixed
 
+- Releasing a value nested millions of levels deep no longer overflows the stack (GLB-154).
+  `a = [a]` ten million times — or a dictionary or tuple built the same way — aborted with
+  `stack overflow` and status 134 when the program ended, in the VM at ten million levels and
+  in the tree-walker at forty, with no memory pressure at all: the release of a collection
+  descended into its elements one stack frame a level. The contents of arrays, tuples,
+  dictionaries and captures (`zymbol_common::nest`) now count how deep releases go, and past
+  256 levels release from a list. Cost, callgrind on `zyquality/bench/`: 0 to +0.3 %.
+- A container's memory limit is the program's own wall, not the host's: inside
+  `MemoryMax=256M` the reserve's floor of 256 MiB left a program nothing, and an array was
+  stopped at 262 145 elements; it now grows until the next doubling would not fit (D-35). A
+  `##Memory` raised because the *next* doubling would not fit says so — `the next step,
+  32 MiB more, would leave …` — instead of what is left now, which read as a contradiction
+  (`the system has 10 MiB left, under the reserve of 0 B`).
 - A program that reaches for a cast to read a text as a number is told the form that does it,
   `#|text|`. `###`, `##.` and `##!` of a String, and `+` between a text and a number, add
   `help: to read a text as a number, write #|text|` in all four engines; between two texts
