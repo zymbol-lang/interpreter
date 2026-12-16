@@ -19,6 +19,19 @@ odbc-api = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 once_cell = { workspace = true, optional = true }
 
+# Reading what memory the system can still give (D-35): no allocation, so the
+# operating system is called directly.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 [features]
 default = []
 # std/net through ureq (rustls, ring). Without it, `Host::http` answers that

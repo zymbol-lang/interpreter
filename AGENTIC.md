@@ -118,6 +118,7 @@ own import:
 | network | `<# std/net` (blocking `ureq`, not the shell) |
 | database | `<# std/db` |
 | clock / entropy | `<# std/time`, `<# std/random` |
+| the system's memory | `<# std/mem` (v0.0.12, D-35) |
 | process | `<\ "cmd" \>` |
 | sub-script | `</ ./sub.zy />` |
 | stdin / argv | `<<`, `><` |
@@ -373,6 +374,7 @@ zymbol check file.zy      # parse + semantics, follows imports, reports where fr
 zymbol check --effects file.zy   # every gate it can reach, with file and line (§4)
 zymbol run --deny net,shell file.zy   # refused before running if it reaches one
 zymbol run --timeout 10 file.zy       # stopped after 10 s, status 124, whatever it is doing
+zymbol run --max-memory 2GiB file.zy  # past 2 GiB, a ##Memory it can catch (always watched, D-35)
 zymbol fmt file.zy --write
 zymbol run file.zy        # register VM (the default)
 zymbol run --tw file.zy   # tree-walker — run both; a difference is a bug in one of them

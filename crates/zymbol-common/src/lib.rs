@@ -17,6 +17,7 @@ pub mod count;
 pub mod depth;
 pub mod errkind;
 pub mod keys;
+pub mod memory;
 pub mod net;
 pub mod num;
 pub mod screen;

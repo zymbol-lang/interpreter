@@ -843,6 +843,19 @@ fn bits_call(f: &str, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
+// ── std/mem ────────────────────────────────────────────────────────────────────
+//
+// The memory a program has, read live (D-35). The numbers are
+// `zymbol_common::memory`'s, shared with the tree-walker's `stdlib/mem.rs`.
+
+fn mem_call(name: &str) -> Result<Value, String> {
+    Ok(match zymbol_common::memory::std_call(name) {
+        Some(Ok(n)) => Value::Int(n),
+        Some(Err(message)) => Value::Error(ZyStr::new(format!("##IO({})", message))),
+        None => unreachable!("std/mem has only its own ids"),
+    })
+}
+
 // ── std/term ───────────────────────────────────────────────────────────────────
 //
 // Terminal display metrics. Mirrors zymbol-interpreter/src/stdlib/term.rs.
@@ -986,6 +999,10 @@ pub fn call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Va
         B::BITS_FROM_LE   => bits_call("from_le", args),
         B::BITS_FROM_BE   => bits_call("from_be", args),
         B::BITS_SIGNED    => bits_call("signed", args),
+        B::MEM_AVAILABLE  => mem_call("available"),
+        B::MEM_RESERVE    => mem_call("reserve"),
+        B::MEM_USED       => mem_call("used"),
+        B::MEM_TOTAL      => mem_call("total"),
         B::TERM_WIDTH     => term_width(args),
         B::TERM_PAD_LEFT  => term_pad_left(args),
         B::TERM_PAD_RIGHT => term_pad_right(args),

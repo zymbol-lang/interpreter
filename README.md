@@ -166,7 +166,7 @@ zymbol repl
 # Check syntax without running
 zymbol check program.zy
 
-# What it can touch: io, net, db, time, random, shell, sub, stdin, argv — file and line
+# What it can touch: io, net, db, time, random, mem, shell, sub, stdin, argv — file and line
 zymbol check --effects program.zy
 
 # Refuse it, before anything runs, if anything it reaches uses a denied effect
@@ -174,6 +174,9 @@ zymbol run --deny net,shell program.zy
 
 # Stop it after 10 seconds whatever it is doing (exit status 124)
 zymbol run --timeout 10 program.zy
+
+# No more than 2 GiB for it: past that, a ##Memory error the program can catch
+zymbol run --max-memory 2GiB program.zy
 
 # Format code
 zymbol fmt program.zy --write

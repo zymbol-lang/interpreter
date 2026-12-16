@@ -41,6 +41,12 @@ impl<W: Write> Interpreter<W> {
                 op.span,
             )),
         };
+        // The size is known before anything is built: a count that would
+        // leave the system under its reserve is a `##Memory`, not an abort
+        // (D-35). `s.len() * n` past usize is past any memory too.
+        if let Err(message) = zymbol_common::memory::admit(s.len().saturating_mul(n)) {
+            return Err(RuntimeError::kinded("Memory", message, op.span));
+        }
         Ok(Value::String(s.repeat(n).into()))
     }
 

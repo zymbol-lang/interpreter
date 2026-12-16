@@ -28,11 +28,25 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+/// What the allocator touches on every request, in one thread-local: the two
+/// counters, and the count of bytes at which the memory guard reads the system
+/// next (D-35). Three separate thread-locals cost the tree-walker 2 % of its
+/// instructions (callgrind, 2026-12-15); one block of three cells costs what
+/// the counters alone did.
+struct Alloc {
+    allocs: Cell<u64>,
+    bytes:  Cell<u64>,
+    next:   Cell<u64>,
+}
+
 thread_local! {
     static STEPS:  Cell<u64> = const { Cell::new(0) };
     static CALLS:  Cell<u64> = const { Cell::new(0) };
-    static ALLOCS: Cell<u64> = const { Cell::new(0) };
-    static BYTES:  Cell<u64> = const { Cell::new(0) };
+    static ALLOC:  Alloc = const { Alloc {
+        allocs: Cell::new(0),
+        bytes:  Cell::new(0),
+        next:   Cell::new(crate::memory::STEP),
+    } };
     static COPIED: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -44,12 +58,26 @@ pub fn step() { STEPS.with(|c| c.set(c.get().wrapping_add(1))) }
 #[inline(always)]
 pub fn call() { CALLS.with(|c| c.set(c.get().wrapping_add(1))) }
 
-/// One request to the allocator, of `bytes` bytes.
+/// One request to the allocator, of `bytes` bytes. `true` when the memory
+/// guard is due to read the system again: every `memory::STEP` bytes asked for,
+/// and on any single request of that size or more.
 #[inline(always)]
-pub fn alloc(bytes: usize) {
+pub fn alloc(bytes: usize) -> bool {
     // `try_with`: the allocator also runs while a thread is being torn down.
-    let _ = ALLOCS.try_with(|c| c.set(c.get().wrapping_add(1)));
-    let _ = BYTES.try_with(|c| c.set(c.get().wrapping_add(bytes as u64)));
+    ALLOC
+        .try_with(|a| {
+            a.allocs.set(a.allocs.get().wrapping_add(1));
+            let total = a.bytes.get().wrapping_add(bytes as u64);
+            a.bytes.set(total);
+            total >= a.next.get()
+        })
+        .unwrap_or(false)
+}
+
+/// The memory guard has read the system: the next reading is `step` bytes on.
+#[inline]
+pub fn next_reading_in(step: u64) {
+    let _ = ALLOC.try_with(|a| a.next.set(a.bytes.get().saturating_add(step)));
 }
 
 /// `n` elements duplicated because the collection being written was shared.
@@ -128,8 +156,8 @@ pub fn now() -> Counts {
     Counts {
         steps:  STEPS.with(Cell::get),
         calls:  CALLS.with(Cell::get),
-        allocs: ALLOCS.with(Cell::get),
-        bytes:  BYTES.with(Cell::get),
+        allocs: ALLOC.with(|a| a.allocs.get()),
+        bytes:  ALLOC.with(|a| a.bytes.get()),
         copied: COPIED.with(Cell::get),
     }
 }

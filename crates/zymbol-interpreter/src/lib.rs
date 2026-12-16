@@ -292,6 +292,11 @@ impl ErrorValue {
     pub fn depth(message: impl Into<String>) -> Self {
         Self::new("Depth", message)
     }
+
+    /// Create a Memory error — the system would be left under its reserve (D-35).
+    pub fn memory(message: impl Into<String>) -> Self {
+        Self::new("Memory", message)
+    }
 }
 
 /// The type symbol a value carries, before any refinement.
@@ -2527,6 +2532,7 @@ impl<W: Write> Interpreter<W> {
                     "Parse" => ErrorValue::parse(m),
                     // A subscript that is not there (GLB-099).
                     "IO" => ErrorValue::io(m),
+                    "Memory" => ErrorValue::memory(m),
                     _ => ErrorValue::generic(m),
                 })
             }
@@ -2550,6 +2556,7 @@ impl<W: Write> Interpreter<W> {
                     "Div" => ErrorValue::div(m),
                     "Parse" => ErrorValue::parse(m),
                     "Depth" => ErrorValue::depth(m),
+                    "Memory" => ErrorValue::memory(m),
                     _ => ErrorValue::generic(m),
                 })
             }

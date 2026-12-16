@@ -82,6 +82,31 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Added
 
+- **A program can no longer take its host down by memory** (D-35, decided by the author on
+  2026-12-15; `zymbol-design/MEMORY_LIMITS.md`). A program that grew without end took every
+  byte of RAM and swap of the machine — on a Raspberry Pi, `arr = arr$+ i` in `@ { }`
+  rebooted it within two minutes — and a failed allocation aborted with Rust's words and
+  status 134, which `!?` could not catch. Now the allocator reads what the system can still
+  give (`MemAvailable` and cgroup v2 on Linux, `GlobalMemoryStatusEx` on Windows,
+  `kern.memorystatus_level` on macOS, and `ulimit -v`/`-d` and a Windows job as the process's
+  own wall) every 16 MiB asked for and before any larger request. A growth that would leave
+  the system under its **reserve** — by default max(256 MiB, 10 % of the RAM) — raises
+  **`##Memory`**, which `!?` catches; a large request is taken as a step of a doubling
+  growth, so the error comes while there is room to handle it, and `$*` is refused before
+  anything is built. What cannot be foreseen stops with `error: out of memory: … — stopped`
+  and status 1. Measured: the four probes that aborted (or rebooted the Pi) now end in a
+  caught `##Memory` in both Rust engines; the browser engines report their own engine's
+  refusal (`RangeError`) as `##Memory` too — `zymbol_vm.js` used to crash the whole run.
+  Cost, in instructions counted by callgrind: within ±0.5 % in the VM and +0.7–0.8 % in the
+  tree-walker on `zyquality/bench/`.
+- **`--max-memory SIZE`** and **`/etc/zymbol/zymbol.toml`** (`%ProgramData%\Zymbol\zymbol.toml`):
+  the administrator decides the `reserve`, `reserve_min`, whether `swap` counts and a `max`;
+  the user's file, `ZYMBOL_MEMORY_*` and the flag can only tighten them. A file that cannot
+  be read stops `zymbol` with status 2 before anything runs.
+- **`std/mem`** — `available`, `reserve`, `used`, `total`: bytes, read live, the numbers the
+  guard decides with, so a program can wait, free or end something else before it is
+  stopped. A new effect, `mem` (`check --effects`, `--deny mem`). In the browser each is a
+  soft `##IO`: a page cannot read the system's memory.
 - **`std/bits`** (D-28; BYTES.md B-4 and B-5). `and`, `or`, `xor`, `shl`, `shr` and
   `not(n, width)` on the bits of a non-negative Int up to 2⁵³ − 1 — a Char is its code — and
   words of 1 to 6 bytes: `to_le(n, k)` and `to_be(n, k)` write a String of `k` Chars

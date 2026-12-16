@@ -20,6 +20,8 @@ use zymbol_vm::Value;
 #[cfg(feature = "db")]
 mod db;
 
+pub mod memory;
+
 // ── The terminal ─────────────────────────────────────────────────────────────
 
 /// Restores the terminal on drop, regardless of control-flow path.

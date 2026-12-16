@@ -119,6 +119,20 @@ impl<W: Write> Interpreter<W> {
 
     /// Execute loop statement: @ condition { } or @ var:iterable { }
     /// Always creates a persistent loop-anchor scope so that x° and °x anchoring works.
+    /// A `##Memory` the allocator left pending (D-35), raised at the top of
+    /// a turn of a loop — with a call, where a program can go on growing
+    /// without end. One load of an atomic while none is pending; checked before
+    /// every statement it cost 2–3 % of the instructions of the benchmarks.
+    #[inline(always)]
+    fn memory_turn(&mut self, span: zymbol_span::Span) -> Result<()> {
+        if zymbol_common::memory::pending() {
+            if let Some(message) = zymbol_common::memory::take_pending() {
+                return Err(crate::RuntimeError::Generic { message, span });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute_loop(&mut self, loop_stmt: &Loop) -> Result<()> {
         self.push_loop_scope();
         let result = self.run_loop(loop_stmt);
@@ -139,6 +153,7 @@ impl<W: Write> Interpreter<W> {
             let needs_scope = body_needs_own_scope(&loop_stmt.body, self);
             for value in values {
                 self.bind_destructure_pattern(pattern, value, loop_stmt.span)?;
+                self.memory_turn(loop_stmt.span)?;
                 if needs_scope {
                     self.execute_block(&loop_stmt.body)?;
                 } else {
@@ -186,6 +201,7 @@ impl<W: Write> Interpreter<W> {
                     if (forward && current > end) || (!forward && current < end) { break; }
 
                     self.set_variable(iterator_var, Value::Int(current));
+                    self.memory_turn(loop_stmt.span)?;
                     if needs_scope {
                         self.execute_block(&loop_stmt.body)?;
                     } else {
@@ -207,6 +223,7 @@ impl<W: Write> Interpreter<W> {
             for value in values {
                 self.set_variable(iterator_var, value);
 
+                self.memory_turn(loop_stmt.span)?;
                 if needs_scope {
                     self.execute_block(&loop_stmt.body)?;
                 } else {
@@ -231,6 +248,7 @@ impl<W: Write> Interpreter<W> {
                         // zero or less runs the body zero times — it is a count,
                         // not a condition, so it never falls through to WHILE.
                         for _ in 0..n.max(0) {
+                            self.memory_turn(loop_stmt.span)?;
                             if needs_scope {
                                 self.execute_block(&loop_stmt.body)?;
                             } else {
@@ -249,6 +267,7 @@ impl<W: Write> Interpreter<W> {
                         loop {
                             if !keep_going { break; }
 
+                            self.memory_turn(loop_stmt.span)?;
                             if needs_scope {
                                 self.execute_block(&loop_stmt.body)?;
                             } else {
@@ -275,6 +294,7 @@ impl<W: Write> Interpreter<W> {
                 // Infinite loop: no condition
                 let needs_scope = body_needs_own_scope(&loop_stmt.body, self);
                 loop {
+                    self.memory_turn(loop_stmt.span)?;
                     if needs_scope {
                         self.execute_block(&loop_stmt.body)?;
                     } else {

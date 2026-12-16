@@ -230,13 +230,45 @@ effects of programa.zy:
   shell   programa.zy:2  <\ … \>
 ```
 
-The effects are `io`, `net`, `db`, `time`, `random` (the `std/` modules), `shell` (`<\ \>`),
+The effects are `io`, `net`, `db`, `time`, `random`, `mem` (the `std/` modules), `shell` (`<\ \>`),
 `sub` (`</ />`), `stdin` (`<<`, `<<|`) and `argv` (`><`). `--deny` reads every file the entry
 imports or runs before deciding, so an effect hidden in a module or a sub-script is refused
 too, and a file it cannot read is refused, since nothing can say what it would do.
 `--timeout` stops a loop, a recursion, a wait or a blocked command alike, ends the commands
 `<\ \>` started with it, and cannot be caught by the program: the limit belongs to whoever
 runs it.
+
+**How much memory a program may take** (v0.0.12). Memory, unlike time, is always watched:
+a program that grows without end used to take every byte of RAM and swap of the machine
+before anything stopped it — on a Raspberry Pi, a reboot. Since v0.0.12 the engine reads
+what the system can still give while the program grows, and a program that would leave
+the system with less than a **reserve** meets a `##Memory` error that `!?` catches
+([§16](#16-error-handling)); what it cannot foresee stops with `error: out of memory` and
+exit status 1, never with the system's own collapse.
+
+```bash
+zymbol run --max-memory 2GiB programa.zy   # no more than 2 GiB for this program
+```
+
+The reserve is the larger of 256 MiB and 10 % of the RAM, unless an administrator writes
+otherwise in `/etc/zymbol/zymbol.toml` (on Windows `%ProgramData%\Zymbol\zymbol.toml`):
+
+```toml
+[memory]
+reserve     = "10%"      # of the RAM, or a size: "800MiB"
+reserve_min = "256MiB"
+swap        = false      # true: free swap counts as available memory
+max         = "4GiB"     # optional: no program may use more
+```
+
+A user's `~/.config/zymbol/zymbol.toml`, the variables `ZYMBOL_MEMORY_RESERVE`,
+`ZYMBOL_MEMORY_RESERVE_MIN`, `ZYMBOL_MEMORY_SWAP`, `ZYMBOL_MEMORY_MAX` and `--max-memory`
+can only **tighten** what an administrator's file sets. A container's limit (cgroup v2), a
+Windows job's and `ulimit -v` are read too. A file that cannot be read stops `zymbol` with
+status 2 before anything runs. `std/mem` gives a program the same numbers
+([§17](#standard-library-modules-std)).
+
+> Since v0.0.12 (D-35; `zymbol-design/MEMORY_LIMITS.md`).
 
 **Diagnostic tiers.** The same analyzers back every entry point, with one
 deliberate difference in coverage:
@@ -4268,11 +4300,15 @@ r6 = 7 |> (x -> x * factor)
 | `##DB` | Database errors (`std/db`) |
 | `##Time` | A date that does not exist, an unknown zone or unit (`std/time`) |
 | `##Depth` | More than 10 000 calls active at once (v0.0.11) — a tail call does not count |
+| `##Memory` | The system would be left with less than its reserve of memory, or the program past its limit (v0.0.12) |
 | `##_` | Generic catch-all |
 
 `##Div` to `##Type` come from the operation that fails. `##Parse` to `##Time` are
 also the kinds of the soft error values the standard modules return, tested with
-`$!`. `##Depth` comes from the call that would go one past the limit. These are the twelve kinds an engine produces; the parser accepts any name
+`$!`. `##Depth` comes from the call that would go one past the limit. `##Memory` comes from
+the growth that would leave the system without its reserve — a `$*` whose size is known is
+refused before anything is built — or from the next call or turn of a loop after it
+([§1](#1-running-programs)). These are the thirteen kinds an engine produces; the parser accepts any name
 after `##`, and a name that is not one of them simply never matches.
 
 ```zymbol
@@ -4713,6 +4749,7 @@ the i18n pattern with no special handling:
 | `std/time` | `now` `today` `parts` `of` `format` `add` `diff` | v0.0.9 |
 | `std/text` | `upper` `lower` `fold` `graphemes` `utf8` `from_utf8` | v0.0.12 |
 | `std/bits` | `and` `or` `xor` `shl` `shr` `not` · `to_le` `to_be` `from_le` `from_be` `signed` | v0.0.12 |
+| `std/mem` | `available` `reserve` `used` `total` | v0.0.12 |
 
 **`std/random` — a seed repeats a run.** `entero(lo, hi)` is an Int in `[lo, hi]`,
 `rango(n)` one in `[0, n)`, `peso_f64()` a Float in `[-0.1, 0.1]`. Unseeded, a run draws a
@@ -4861,6 +4898,39 @@ Six bytes is the widest word: seven could name a number past 2⁵³.
 
 > Since v0.0.12 (D-28; `zymbol-design/BYTES.md`, B-4 and B-5). Before that, bits were
 > arithmetic — `n / 2 ^ k % 2` — and `and` was a loop over eight of them.
+
+**`std/mem` — the memory a program has.** Four numbers, in bytes, read at the moment they
+are asked for — the ones the engine stops a program by ([§1](#1-running-programs)):
+
+- `available()` — what the system can still give this program: the RAM, the swap if the
+  configuration counts it, never more than a container's limit or the program's own.
+- `reserve()` — what the system is never to be left without.
+- `used()` — what this program occupies, as the system sees it.
+- `total()` — the memory there is, never more than a limit set on the program.
+
+```zymbol
+<# std/mem => m
+>> (m::used() > 0) " " (m::available() <= m::total()) ¶   // → #1 #1
+```
+
+With them a program decides what to do before it is stopped, and after: wait, give
+something back, end something else.
+
+```text
+!? {
+    resultado = procesar(datos)
+} :! ##Memory {
+    >> "quedan " m::available() " bytes; la reserva es " m::reserve() ¶
+    <\ "pkill -f cache_temporal" \>
+    @~ 5000                                  // the next reading sees what was freed
+}
+```
+
+Reading `std/mem` is the effect `mem` (`zymbol check --effects`, `--deny mem`). In the
+browser a page cannot read the system's memory, and each function is a soft `##IO`; a text
+or a collection longer than the browser's engine allows is a `##Memory` there.
+
+> Since v0.0.12 (D-35; `zymbol-design/MEMORY_LIMITS.md` M-5).
 
 **`std/time` — the clock and the civil calendar.** Before v0.0.9 the only way to learn the
 date was to leave the language, `<\ "date +%F" \>`, which is absent on Windows, absent in a

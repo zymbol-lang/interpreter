@@ -2,6 +2,8 @@
 //!
 //! Supports interpreter (debug) and native compilation (release)
 
+mod memory_config;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -85,7 +87,7 @@ enum Commands {
         count: bool,
 
         /// Refuse the program, before any of it runs, if anything it can reach uses one of
-        /// these effects: io, net, db, time, random (the `std/` modules), shell (`<\ \>`),
+        /// these effects: io, net, db, time, random, mem (the `std/` modules), shell (`<\ \>`),
         /// sub (`</ />`), stdin (`<<`, `<<|`) and argv (`><`). Comma-separated, or the flag
         /// repeated. Every file the entry imports or runs is read first, so an effect hidden
         /// in a module or a sub-script is refused too; a file that cannot be read is refused,
@@ -100,6 +102,16 @@ enum Commands {
         /// runs it. Without it nothing is limited.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<f64>,
+
+        /// No more memory than this for the program — a number of bytes, or one
+        /// with KiB, MiB, GiB or TiB. Near it the program meets a `##Memory`
+        /// error that `!?` catches; it is never let past it. Without it, the
+        /// limit is what the system can still give, less a reserve (by default
+        /// the larger of 256 MiB and 10 % of the RAM). An administrator's
+        /// /etc/zymbol/zymbol.toml (%ProgramData%\Zymbol\zymbol.toml) can
+        /// only be tightened by this flag, the user's file or ZYMBOL_MEMORY_*.
+        #[arg(long, value_name = "SIZE")]
+        max_memory: Option<String>,
 
         /// Arguments to pass to the script
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -155,7 +167,7 @@ enum Commands {
         /// Path to the .z file to check
         file: PathBuf,
 
-        /// Also list the program's effect surface: every use of io, net, db, time, random,
+        /// Also list the program's effect surface: every use of io, net, db, time, random, mem,
         /// shell, sub, stdin and argv in every file it can reach, with file and line —
         /// what `zymbol run --deny` decides on.
         #[arg(long)]
@@ -227,26 +239,48 @@ fn tune_allocator() {
     }
 }
 
-/// The allocator, counting what it is asked for (`zymbol run --count`).
+/// The allocator, counting what it is asked for (`zymbol run --count`) and
+/// asking the memory guard whether it may be given (D-35).
 ///
-/// Two thread-local increments per request and nothing else: the counters have
-/// constant initializers and no destructors, so reading them here cannot
-/// allocate and cannot recurse.
+/// One block of thread-local cells per request (`count::alloc`) and, every
+/// 16 MiB, a reading of the system: the counters have constant initializers and no destructors, and the
+/// guard reads into buffers on the stack, so nothing here can allocate or
+/// recurse. A request the guard refuses ends the process with Zymbol's words
+/// (`zymbol_common::memory::refuse`) instead of Rust's abort.
 struct CountingAllocator;
+
+#[inline(always)]
+fn guard(bytes: usize) {
+    if zymbol_common::count::alloc(bytes) {
+        reading_due(bytes);
+    }
+}
+
+/// Out of line and cold: inlined, the guard's slow path made every request pay
+/// for the registers it might need (2 % of the tree-walker's instructions,
+/// callgrind, 2026-12-15). Once every 16 MiB, it may.
+#[cold]
+#[inline(never)]
+fn reading_due(bytes: usize) {
+    if !zymbol_common::memory::on_request(bytes) {
+        zymbol_common::memory::refuse(bytes);
+    }
+}
 
 unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        zymbol_common::count::alloc(layout.size());
+        guard(layout.size());
         unsafe { std::alloc::GlobalAlloc::alloc(&INNER, layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        zymbol_common::count::alloc(layout.size());
+        guard(layout.size());
         unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&INNER, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
         // A growth is a request for the new size: that is what a `Vec` that
-        // doubles costs, whether or not the block could be extended in place.
-        zymbol_common::count::alloc(new_size);
+        // doubles costs, whether or not the block could be extended in place —
+        // and moving it needs the old block and the new one at once.
+        guard(new_size);
         unsafe { std::alloc::GlobalAlloc::realloc(&INNER, ptr, layout, new_size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
@@ -263,7 +297,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Run { file, vm, tw, script, keep_temp, keys, count, deny, timeout, args } => {
+        Commands::Run { file, vm, tw, script, keep_temp, keys, count, deny, timeout, max_memory, args } => {
+            arm_memory_guard(max_memory);
             COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
             if let Some(secs) = timeout {
                 if !(secs.is_finite() && secs > 0.0) {
@@ -294,8 +329,36 @@ fn main() -> Result<()> {
         Commands::Fmt { file, write, check, indent } => format_file(file, write, check, indent),
         // On the program's stack too: the REPL runs the tree-walker, whose
         // 10 000 calls the depth limit allows do not fit in 8 MiB (GLB-133).
-        Commands::Repl => on_program_stack(start_repl),
+        Commands::Repl => {
+            arm_memory_guard(None);
+            on_program_stack(start_repl)
+        }
         Commands::Lsp { .. } => start_lsp(),
+    }
+}
+
+/// Watch the memory a program takes (D-35): install the system's reader, read
+/// every layer of configuration, and arm the guard. A configuration that cannot
+/// be read stops `zymbol` here, with status 2, before anything runs.
+fn arm_memory_guard(cli_max: Option<String>) {
+    zymbol_host::memory::prepare();
+    zymbol_common::memory::install(zymbol_host::memory::read);
+    let ram = zymbol_host::memory::read(false).map_or(0, |r| r.total);
+    let policy = (|| -> Result<zymbol_common::memory::Policy, String> {
+        let admin = memory_config::read_file(&memory_config::system_file())?;
+        let user = match memory_config::user_file() {
+            Some(p) => memory_config::read_file(&p)?,
+            None => None,
+        };
+        let env = memory_config::env_layer(|k| std::env::var(k).ok())?;
+        memory_config::resolve(ram, admin, user, env, cli_max)
+    })();
+    match policy {
+        Ok(p) => zymbol_common::memory::arm(p),
+        Err(e) => {
+            eprintln!("error: memory configuration: {}", e);
+            std::process::exit(2);
+        }
     }
 }
 

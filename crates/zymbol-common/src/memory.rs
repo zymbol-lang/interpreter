@@ -1,0 +1,618 @@
+//! How much memory a program may take (D-35, decided by the author 2026-12-15;
+//! `zymbol-design/MEMORY_LIMITS.md`).
+//!
+//! It used to be no limit at all. A program that grew without end grew into
+//! every byte of RAM and swap of the machine before anything stopped it, and
+//! what stopped it was the kernel — or, on a Raspberry Pi, a reboot. When an
+//! allocation did fail, Rust aborted with its own words, and `!?` caught
+//! nothing.
+//!
+//! The limit is read, not written: what the system can still give is read live
+//! (by a [`Reader`] the host installs — this crate touches no system library),
+//! every [`STEP`] bytes a thread asks for and on any single request of `STEP`
+//! or more — `count::alloc`, which the allocator calls on every request, says
+//! when. Two lines, as D7 has a counter and a stack behind it:
+//!
+//! * **soft** — the system would be left with less than the reserve. The
+//!   request is granted, and the engine raises `##Memory` at its next step
+//!   ([`take_pending`]); `!?` catches it like any other error.
+//! * **hard** — it would be left with less than half the reserve. The request
+//!   is refused and the process stops ([`refuse`]), with status 1.
+//!
+//! A growth whose size the engine knows in advance asks [`admit`] first, and is
+//! refused with a `##Memory` before anything is allocated.
+//!
+//! Everything [`on_request`] and [`refuse`] touch is an atomic or a
+//! thread-local with a constant initializer: they run inside the allocator,
+//! and must not allocate.
+
+use std::cell::Cell;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+/// Bytes a thread may ask for between two readings of the system.
+pub const STEP: u64 = 16 * 1024 * 1024;
+
+/// What the system said at one moment, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reading {
+    /// What the system can still give: the RAM (plus the swap, when it
+    /// counts), never more than a cgroup's or a job's limit leaves.
+    pub available: u64,
+    /// The memory there is: the RAM (plus the swap, when it counts), never
+    /// more than a cgroup's or a job's limit.
+    pub total: u64,
+    /// This process, as the system sees it: its resident set.
+    pub resident: u64,
+    /// A limit the system set on this process alone — `ulimit`, a Windows
+    /// job's per-process limit — in bytes; 0 when there is none.
+    pub own_limit: u64,
+    /// What that limit still allows this process.
+    pub own_room: u64,
+}
+
+/// Reads the system. `swap`: whether free swap counts as available. Must not
+/// allocate — it runs inside the allocator.
+pub type Reader = fn(swap: bool) -> Option<Reading>;
+
+/// The numbers in force, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// The system is never to be left with less than this.
+    pub reserve: u64,
+    /// Whether free swap counts as available memory.
+    pub swap: bool,
+    /// No program may occupy more than this, if set.
+    pub max: Option<u64>,
+}
+
+// The reader, as a function pointer cast to usize; 0 = none installed.
+static READER: AtomicUsize = AtomicUsize::new(0);
+static ARMED: AtomicBool = AtomicBool::new(false);
+static RESERVE: AtomicU64 = AtomicU64::new(0);
+static SWAP: AtomicBool = AtomicBool::new(false);
+static MAX: AtomicU64 = AtomicU64::new(0); // 0 = no max
+
+// What crossed the soft line, for the message `take_pending` builds.
+static PENDING: AtomicBool = AtomicBool::new(false);
+static PENDING_LEFT: AtomicU64 = AtomicU64::new(0);
+static PENDING_CAUSE: AtomicU8 = AtomicU8::new(0);
+static PENDING_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// A reading in progress on this thread: a request made from inside it is
+    /// granted unread. (When the next reading is due is `count`'s, which the
+    /// allocator touches on every request anyway.)
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Which wall a verdict ran into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// The system's: RAM, swap, a cgroup.
+    System = 0,
+    /// The process's own: the policy's `max`, `ulimit`, a job's limit.
+    Max = 1,
+}
+
+/// What a request would do to the lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Grant,
+    /// Granted, but the soft line is crossed: `left` is what would remain
+    /// under the wall `cause`, whose own size is `limit` (0 for the system's).
+    Soft { left: u64, cause: Cause, limit: u64 },
+    /// Refused: the hard line would be crossed.
+    Hard { left: u64, cause: Cause, limit: u64 },
+}
+
+/// The host's reader. Called once, at start, before [`arm`].
+pub fn install(reader: Reader) {
+    READER.store(reader as usize, Relaxed);
+}
+
+/// Start watching, with these numbers.
+pub fn arm(policy: Policy) {
+    RESERVE.store(policy.reserve, Relaxed);
+    SWAP.store(policy.swap, Relaxed);
+    MAX.store(policy.max.unwrap_or(0), Relaxed);
+    PENDING.store(false, Relaxed);
+    ARMED.store(true, Relaxed);
+}
+
+/// Stop watching (a test, or a host that hands the memory back).
+pub fn disarm() {
+    ARMED.store(false, Relaxed);
+    PENDING.store(false, Relaxed);
+}
+
+/// The numbers in force, if the guard is armed.
+pub fn policy() -> Option<Policy> {
+    if !ARMED.load(Relaxed) {
+        return None;
+    }
+    let max = MAX.load(Relaxed);
+    Some(Policy {
+        reserve: RESERVE.load(Relaxed),
+        swap: SWAP.load(Relaxed),
+        max: if max == 0 { None } else { Some(max) },
+    })
+}
+
+/// Read the system now, with `swap` counted or not; `None` when no reader is
+/// installed or it could not read.
+pub fn read_system(swap: bool) -> Option<Reading> {
+    let raw = READER.load(Relaxed);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: the only value ever stored is a `Reader` cast to usize.
+    let reader: Reader = unsafe { std::mem::transmute::<usize, Reader>(raw) };
+    reader(swap)
+}
+
+/// A reading as the program sees it: the policy's `max` applied on top of the
+/// system's own limits. `None` when the system cannot be read.
+pub fn read() -> Option<Reading> {
+    let swap = SWAP.load(Relaxed);
+    let mut r = read_system(swap)?;
+    let max = if ARMED.load(Relaxed) { MAX.load(Relaxed) } else { 0 };
+    if let Some((limit, room)) = own_wall(&r, max) {
+        r.available = r.available.min(room);
+        r.total = r.total.min(limit);
+    }
+    Some(r)
+}
+
+/// The tightest wall of this process alone, as `(limit, room)`: the policy's
+/// `max` against the resident set, or a limit the system set on the process.
+fn own_wall(r: &Reading, max: u64) -> Option<(u64, u64)> {
+    let policy = (max != 0).then(|| (max, max.saturating_sub(r.resident)));
+    let system = (r.own_limit != 0).then_some((r.own_limit, r.own_room));
+    match (policy, system) {
+        (Some(a), Some(b)) => Some(if b.1 < a.1 { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// What `bytes` more would do, against a reading and the numbers in force.
+///
+/// Two walls, each with its own band. The system's: soft under the reserve,
+/// hard under half of it. The process's own — the policy's `max`, `ulimit`, a
+/// job's limit: soft when less than an eighth of it would be left, hard only
+/// when the request would pass it, which is never let happen. The worse of
+/// the two decides.
+fn judge(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
+    let system = band(r.available, reserve, reserve / 2, bytes, Cause::System, 0);
+    let Some((limit, room)) = own_wall(r, max) else { return system };
+    let own = band(room, limit / 8, 0, bytes, Cause::Max, limit);
+    match (system, own) {
+        (Verdict::Hard { .. }, _) => system,
+        (_, Verdict::Hard { .. }) => own,
+        (Verdict::Soft { .. }, _) => system,
+        _ => own,
+    }
+}
+
+/// One wall: `room` is what it still allows; under `soft` and under `hard`
+/// what would be left crosses each line.
+fn band(room: u64, soft: u64, hard: u64, bytes: u64, cause: Cause, limit: u64) -> Verdict {
+    if bytes > room {
+        return Verdict::Hard { left: 0, cause, limit };
+    }
+    let left = room - bytes;
+    if left < hard {
+        Verdict::Hard { left, cause, limit }
+    } else if left < soft {
+        Verdict::Soft { left, cause, limit }
+    } else {
+        Verdict::Grant
+    }
+}
+
+/// Read and judge; `None` when there is nothing to judge with.
+fn verdict_now(bytes: u64) -> Option<Verdict> {
+    let r = read_system(SWAP.load(Relaxed))?;
+    Some(judge(&r, RESERVE.load(Relaxed), MAX.load(Relaxed), bytes))
+}
+
+/// The allocator's verdict on a request: as [`judge`], and — for a request of
+/// `STEP` or more that is granted — the next one of twice its size foreseen.
+///
+/// A collection or a text that grows doubles its block: 1 GiB, then 2, then
+/// 4. One request that large jumps the whole band between the two lines, so
+/// waiting for it to cross the soft line means meeting the hard one. A large
+/// request is taken for what it nearly always is, one step of a growth, and
+/// when the step after it would not fit, the `##Memory` is raised now, while
+/// the program still has room to catch it.
+fn foresee(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
+    let now = judge(r, reserve, max, bytes);
+    if now != Verdict::Grant || bytes < STEP {
+        return now;
+    }
+    match judge(r, reserve, max, bytes.saturating_mul(2)) {
+        Verdict::Grant => Verdict::Grant,
+        Verdict::Soft { cause, limit, .. } | Verdict::Hard { cause, limit, .. } => {
+            // What is left after THIS request, which is granted.
+            let room = match cause {
+                Cause::System => r.available,
+                Cause::Max => own_wall(r, max).map_or(0, |(_, room)| room),
+            };
+            Verdict::Soft { left: room.saturating_sub(bytes), cause, limit }
+        }
+    }
+}
+
+/// The allocator's question, when `count::alloc` said a reading is due: may
+/// `bytes` be given? `false` means the hard line — the caller must not return
+/// memory, and should call [`refuse`].
+#[inline]
+pub fn on_request(bytes: usize) -> bool {
+    crate::count::next_reading_in(STEP);
+    if !ARMED.load(Relaxed) {
+        return true;
+    }
+    on_request_slow(bytes as u64)
+}
+
+#[cold]
+#[inline(never)]
+fn on_request_slow(bytes: u64) -> bool {
+    if BUSY.try_with(|b| b.replace(true)).unwrap_or(true) {
+        return true;
+    }
+    let verdict = read_system(SWAP.load(Relaxed))
+        .map(|r| foresee(&r, RESERVE.load(Relaxed), MAX.load(Relaxed), bytes));
+    let _ = BUSY.try_with(|b| b.set(false));
+    match verdict {
+        None | Some(Verdict::Grant) => true,
+        Some(Verdict::Soft { left, cause, limit }) => {
+            PENDING_LEFT.store(left, Relaxed);
+            PENDING_CAUSE.store(cause as u8, Relaxed);
+            PENDING_LIMIT.store(limit, Relaxed);
+            PENDING.store(true, Relaxed);
+            true
+        }
+        Some(Verdict::Hard { left, cause, limit }) => {
+            PENDING_LEFT.store(left, Relaxed);
+            PENDING_CAUSE.store(cause as u8, Relaxed);
+            PENDING_LIMIT.store(limit, Relaxed);
+            false
+        }
+    }
+}
+
+/// Whether a `##Memory` is waiting to be raised. One load: the engines ask at
+/// every call and every turn of a loop.
+#[inline(always)]
+pub fn pending() -> bool {
+    PENDING.load(Relaxed)
+}
+
+/// The `##Memory` waiting to be raised, if one is; it is raised once.
+pub fn take_pending() -> Option<String> {
+    if !PENDING.swap(false, Relaxed) {
+        return None;
+    }
+    let cause = if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 { Cause::Max } else { Cause::System };
+    Some(message(None, PENDING_LEFT.load(Relaxed), cause, PENDING_LIMIT.load(Relaxed)))
+}
+
+/// Before a growth of `bytes` the engine can size: `Err` with the message of a
+/// `##Memory` if it would leave the system under the reserve. Nothing is
+/// allocated either way.
+#[inline]
+pub fn admit(bytes: usize) -> Result<(), String> {
+    if (bytes as u64) < STEP || !ARMED.load(Relaxed) {
+        return Ok(());
+    }
+    admit_slow(bytes as u64)
+}
+
+#[cold]
+#[inline(never)]
+fn admit_slow(bytes: u64) -> Result<(), String> {
+    match verdict_now(bytes) {
+        None | Some(Verdict::Grant) => Ok(()),
+        Some(Verdict::Soft { left, cause, limit }) | Some(Verdict::Hard { left, cause, limit }) => {
+            Err(message(Some(bytes), left, cause, limit))
+        }
+    }
+}
+
+/// `std/mem` (M-5): the function `name`, in bytes, read now. `Err` with the
+/// message of a soft `##IO` when the system cannot be read; `None` for a name
+/// the module does not have.
+pub fn std_call(name: &str) -> Option<Result<i64, String>> {
+    let read_or = |f: fn(&Reading) -> u64| -> Result<i64, String> {
+        read()
+            .map(|r| clamp(f(&r)))
+            .ok_or_else(|| format!("mem::{}: the memory of the system cannot be read here", name))
+    };
+    Some(match name {
+        "available" => read_or(|r| r.available),
+        "total" => read_or(|r| r.total),
+        "used" => read_or(|r| r.resident),
+        "reserve" => Ok(clamp(if ARMED.load(Relaxed) { RESERVE.load(Relaxed) } else { 0 })),
+        _ => return None,
+    })
+}
+
+/// A number of bytes as a Zymbol Int, which holds up to 2^53 − 1 (8 PiB).
+fn clamp(bytes: u64) -> i64 {
+    bytes.min((1u64 << 53) - 1) as i64
+}
+
+/// The message of a `##Memory`: `requested` when the size of the growth is
+/// known. Every one starts with "out of memory", which is what
+/// `errkind::error_kind_of_message` reads.
+fn message(requested: Option<u64>, left: u64, cause: Cause, limit: u64) -> String {
+    let reserve = RESERVE.load(Relaxed);
+    let max = limit;
+    match (cause, requested) {
+        (Cause::System, Some(b)) => format!(
+            "out of memory: {} more would leave the system {}, under the reserve of {}",
+            Size(b), Size(left), Size(reserve)),
+        (Cause::System, None) => format!(
+            "out of memory: the system has {} left, under the reserve of {}",
+            Size(left), Size(reserve)),
+        (Cause::Max, Some(b)) => format!(
+            "out of memory: {} more would leave {} of the program's limit of {}",
+            Size(b), Size(left), Size(max)),
+        (Cause::Max, None) => format!(
+            "out of memory: {} of the program's limit of {} is left",
+            Size(left), Size(max)),
+    }
+}
+
+/// The hard line: print why and end the process with status 1. Called by the
+/// allocator, so it builds its line on the stack.
+#[cold]
+pub fn refuse(bytes: usize) -> ! {
+    use std::io::Write;
+    let left = PENDING_LEFT.load(Relaxed);
+    let mut buf = StackLine::default();
+    let _ = if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 {
+        fmt::write(&mut buf, format_args!(
+            "error: out of memory: {} more would pass the program's limit of {} — stopped\n",
+            Size(bytes as u64), Size(PENDING_LIMIT.load(Relaxed))))
+    } else {
+        fmt::write(&mut buf, format_args!(
+            "error: out of memory: {} more would leave the system {}, under half the reserve of {} — stopped\n",
+            Size(bytes as u64), Size(left), Size(RESERVE.load(Relaxed))))
+    };
+    let _ = std::io::stderr().write_all(buf.as_bytes());
+    std::process::exit(1)
+}
+
+/// A line of at most 256 bytes, on the stack.
+struct StackLine {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl Default for StackLine {
+    fn default() -> Self {
+        StackLine { buf: [0; 256], len: 0 }
+    }
+}
+
+impl StackLine {
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl fmt::Write for StackLine {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = self.buf.len() - self.len;
+        let n = s.len().min(room);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// A number of bytes as a person reads it: `310 MiB`, `1.5 GiB`, `12 B`.
+#[derive(Debug, Clone, Copy)]
+pub struct Size(pub u64);
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+        let mut unit = 0;
+        let mut whole = self.0;
+        let mut rest = 0u64;
+        while whole >= 1024 && unit < UNITS.len() - 1 {
+            rest = whole % 1024;
+            whole /= 1024;
+            unit += 1;
+        }
+        // One decimal below 10 of a unit, none above: "1.5 GiB", "310 MiB".
+        let tenth = rest * 10 / 1024;
+        if unit > 0 && whole < 10 && tenth > 0 {
+            write!(f, "{}.{} {}", whole, tenth, UNITS[unit])
+        } else {
+            write!(f, "{} {}", whole, UNITS[unit])
+        }
+    }
+}
+
+/// A size as configuration writes it: bytes, or a number with `KiB`, `MiB`,
+/// `GiB` or `TiB`. Spaces between the number and the unit are allowed.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(digits);
+    if num.is_empty() {
+        return Err(format!("'{}' is not a size: write a number of bytes, or one with KiB, MiB, GiB or TiB", text));
+    }
+    let n: u64 = num.parse().map_err(|_| format!("'{}' is too large a size", text))?;
+    let shift = match unit.trim() {
+        "" | "B" => 0,
+        "KiB" => 10,
+        "MiB" => 20,
+        "GiB" => 30,
+        "TiB" => 40,
+        other => {
+            return Err(format!(
+                "'{}' is not a unit Zymbol knows in '{}': write KiB, MiB, GiB or TiB",
+                other, text))
+        }
+    };
+    n.checked_mul(1u64 << shift).ok_or_else(|| format!("'{}' is too large a size", text))
+}
+
+/// A reserve as configuration writes it: a size, or a percentage of `ram`.
+pub fn parse_reserve(text: &str, ram: u64) -> Result<u64, String> {
+    let t = text.trim();
+    if let Some(p) = t.strip_suffix('%') {
+        let pct: u64 = p.trim().parse().map_err(|_| {
+            format!("'{}' is not a percentage: write a whole number from 0 to 100, as '10%'", text)
+        })?;
+        if pct > 100 {
+            return Err(format!("'{}' is more than all the memory there is", text));
+        }
+        return Ok((ram as u128 * pct as u128 / 100) as u64);
+    }
+    parse_size(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    fn r(available: u64, resident: u64) -> Reading {
+        Reading { available, total: 8 * GIB, resident, own_limit: 0, own_room: 0 }
+    }
+
+    #[test]
+    fn plenty_is_granted() {
+        assert_eq!(judge(&r(4 * GIB, 0), 800 * MIB, 0, 16 * MIB), Verdict::Grant);
+    }
+
+    #[test]
+    fn under_the_reserve_is_the_soft_line() {
+        assert_eq!(
+            judge(&r(1000 * MIB, 0), 800 * MIB, 0, 300 * MIB),
+            Verdict::Soft { left: 700 * MIB, cause: Cause::System, limit: 0 });
+    }
+
+    #[test]
+    fn under_half_the_reserve_is_the_hard_line() {
+        assert_eq!(
+            judge(&r(1000 * MIB, 0), 800 * MIB, 0, 700 * MIB),
+            Verdict::Hard { left: 300 * MIB, cause: Cause::System, limit: 0 });
+    }
+
+    #[test]
+    fn a_request_larger_than_everything_is_hard() {
+        assert_eq!(
+            judge(&r(GIB, 0), 0, 0, 100 * GIB),
+            Verdict::Hard { left: 0, cause: Cause::System, limit: 0 });
+    }
+
+    #[test]
+    fn max_is_a_second_wall_with_its_own_band() {
+        // the system has plenty; the program occupies 900 MiB of 1 GiB, and
+        // 70 MiB more leave 54 MiB, under an eighth (128 MiB) of its limit
+        assert_eq!(
+            judge(&r(4 * GIB, 900 * MIB), 800 * MIB, GIB, 70 * MIB),
+            Verdict::Soft { left: 54 * MIB, cause: Cause::Max, limit: GIB });
+        // well under the limit, a reserve larger than the limit changes nothing
+        assert_eq!(judge(&r(4 * GIB, 10 * MIB), 800 * MIB, 64 * MIB, MIB), Verdict::Grant);
+    }
+
+    #[test]
+    fn max_itself_is_never_crossed() {
+        assert_eq!(
+            judge(&r(4 * GIB, 900 * MIB), 0, GIB, 200 * MIB),
+            Verdict::Hard { left: 0, cause: Cause::Max, limit: GIB });
+        // up to the last byte is allowed
+        assert!(matches!(judge(&r(4 * GIB, 900 * MIB), 0, GIB, 124 * MIB), Verdict::Soft { .. }));
+    }
+
+    #[test]
+    fn a_ulimit_is_the_process_s_own_wall_not_the_system_s() {
+        // 2 GiB of ulimit, 600 MiB used: the system's reserve of 1.5 GiB does
+        // not apply to it — only its own eighth does
+        let ul = Reading { own_limit: 2 * GIB, own_room: 1448 * MIB, ..r(11 * GIB, 0) };
+        assert_eq!(judge(&ul, 1536 * MIB, 0, 16 * MIB), Verdict::Grant);
+        assert_eq!(
+            judge(&ul, 1536 * MIB, 0, 1300 * MIB),
+            Verdict::Soft { left: 148 * MIB, cause: Cause::Max, limit: 2 * GIB });
+        // with a max as well, the tighter of the two
+        assert_eq!(
+            judge(&ul, 0, GIB, 1000 * MIB),
+            Verdict::Soft { left: 24 * MIB, cause: Cause::Max, limit: GIB });
+    }
+
+    #[test]
+    fn the_worse_wall_decides() {
+        // the system is short while the program is far under its limit
+        assert_eq!(
+            judge(&r(500 * MIB, 10 * MIB), 800 * MIB, 4 * GIB, MIB),
+            Verdict::Soft { left: 499 * MIB, cause: Cause::System, limit: 0 });
+    }
+
+    #[test]
+    fn a_reserve_of_zero_never_stops_what_fits() {
+        assert_eq!(judge(&r(GIB, 0), 0, 0, GIB - 1), Verdict::Grant);
+    }
+
+    #[test]
+    fn a_large_growth_is_stopped_one_doubling_early() {
+        // 1 GiB granted leaves 3 GiB, over a reserve of 2.5; 2 GiB would leave 2
+        assert_eq!(
+            foresee(&r(4 * GIB, 0), 2560 * MIB, 0, GIB),
+            Verdict::Soft { left: 3 * GIB, cause: Cause::System, limit: 0 });
+        // with room for the next doubling too, nothing is said
+        assert_eq!(foresee(&r(8 * GIB, 0), 2560 * MIB, 0, GIB), Verdict::Grant);
+        // a small request foresees nothing
+        assert_eq!(foresee(&r(4 * GIB, 0), 3900 * MIB, 0, MIB), Verdict::Grant);
+    }
+
+    #[test]
+    fn sizes_read_as_a_person_writes_them() {
+        assert_eq!(parse_size("256MiB"), Ok(256 * MIB));
+        assert_eq!(parse_size("4 GiB"), Ok(4 * GIB));
+        assert_eq!(parse_size("1024"), Ok(1024));
+        assert!(parse_size("4GB").is_err());
+        assert!(parse_size("MiB").is_err());
+        assert!(parse_size("-1").is_err());
+        assert!(parse_size("99999999999TiB").is_err());
+    }
+
+    #[test]
+    fn a_reserve_may_be_a_percentage() {
+        assert_eq!(parse_reserve("10%", 8 * GIB), Ok(8 * GIB / 10));
+        assert_eq!(parse_reserve("800MiB", 8 * GIB), Ok(800 * MIB));
+        assert!(parse_reserve("101%", 8 * GIB).is_err());
+        assert!(parse_reserve("x%", 8 * GIB).is_err());
+    }
+
+    #[test]
+    fn sizes_print_as_a_person_reads_them() {
+        assert_eq!(Size(12).to_string(), "12 B");
+        assert_eq!(Size(310 * MIB).to_string(), "310 MiB");
+        assert_eq!(Size(3 * GIB / 2).to_string(), "1.5 GiB");
+        assert_eq!(Size(16 * GIB).to_string(), "16 GiB");
+    }
+
+    #[test]
+    fn a_stack_line_is_cut_not_overflowed() {
+        let mut l = StackLine::default();
+        let long = "x".repeat(400);
+        let _ = fmt::write(&mut l, format_args!("{}", long));
+        assert_eq!(l.as_bytes().len(), 256);
+    }
+
+    #[test]
+    fn the_message_names_the_family() {
+        let m = message(Some(GIB), 300 * MIB, Cause::System, 0);
+        assert_eq!(crate::errkind::error_kind_of_message(&m), "Memory");
+    }
+}

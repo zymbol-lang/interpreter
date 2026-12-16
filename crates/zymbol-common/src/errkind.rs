@@ -16,12 +16,15 @@
 //! the fragility is in one place: a message that starts to mention "index" moves
 //! family. The order matters and is the tree-walker's.
 
-/// The family of an error that carries only a message: `"Depth"`, `"Range"`,
+/// The family of an error that carries only a message: `"Memory"`, `"Depth"`, `"Range"`,
 /// `"Key"`, `"Index"`, `"Type"`, `"Div"`, `"Parse"`, or `"_"` for none of them.
 pub fn error_kind_of_message(message: &str) -> &'static str {
     let m = message.to_lowercase();
-    // First: too many calls active at once is a ##Depth (D7, GLB-133).
-    if m.starts_with("call depth exceeded") {
+    // First: the system left without its reserve is a ##Memory (D-35).
+    if m.starts_with("out of memory") {
+        "Memory"
+    // Then: too many calls active at once is a ##Depth (D7, GLB-133).
+    } else if m.starts_with("call depth exceeded") {
         "Depth"
     // Before the rest: an integer that left its range is a ##Range whatever
     // else the message happens to mention.

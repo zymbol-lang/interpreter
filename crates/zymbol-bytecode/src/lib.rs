@@ -732,6 +732,11 @@ pub mod builtins {
     pub const BITS_FROM_LE: u16 = 908;
     pub const BITS_FROM_BE: u16 = 909;
     pub const BITS_SIGNED:  u16 = 910;
+    // std/mem functions (the memory a program has, read live, D-35)
+    pub const MEM_AVAILABLE: u16 = 1000;
+    pub const MEM_RESERVE:   u16 = 1001;
+    pub const MEM_USED:      u16 = 1002;
+    pub const MEM_TOTAL:     u16 = 1003;
 }
 
 #[derive(Debug, Serialize, Deserialize)]

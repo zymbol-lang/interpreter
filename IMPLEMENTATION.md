@@ -114,6 +114,8 @@ The authoritative formal grammar is in [`zymbol-lang.ebnf`](zymbol-lang.ebnf) an
 | `std/random` seed `random::semilla(n)` | ✅ | ✅ | v0.0.11 — the same seed gives the same sequence in all three engines (AGENTIC.md G8) |
 | `std/net` time limit (`net::get(url, [], s)`, `net::timeout(s)`) | ✅ | ✅ | v0.0.11 — per request, and the process's own; `0` is none (ZethyCLI G1) |
 | Call depth limit `##Depth` | ✅ | ✅ | v0.0.11 — more than 10 000 active calls is a catchable error; a tail call does not count (GLB-133) |
+| Memory limit `##Memory`, `--max-memory`, `/etc/zymbol/zymbol.toml` | ✅ | ✅ | v0.0.12 — read live by the allocator (`zymbol_common::memory`, readers in `zymbol-host::memory`); checked at calls and loop turns (D-35) |
+| `std/mem` | ✅ | ✅ | v0.0.12 — `available`/`reserve`/`used`/`total`; builtin ids 1000–1003; effect `mem` (D-35) |
 | `std/term` (terminal display metrics) | ✅ | ✅ | v0.0.8 — `width`/`pad_*`/`center`/`truncate`; columns via `unicode-width`; builtin ids 600–604 |
 | Static undefined-function detection at `check` time | ✅ | — | v0.0.7 — semantic phase (`zymbol-semantic/type_check.rs`) |
 | Static argument-count check, all call forms | ✅ | — | v0.0.8 — `f()`, `alias::f()` and `std::f()` alike, fatal before execution; arity table from `zymbol-semantic/call_arity.rs` (REFERENCE.md L28) |

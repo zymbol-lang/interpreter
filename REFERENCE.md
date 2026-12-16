@@ -1573,6 +1573,7 @@ Related operators:
 - Integer overflow: any result outside ±(2⁵³ − 1) — see [Numeric limits](#numeric-limits)
 - Dictionary key not found: `d.nonexistent` — `##Key`
 - More than 10 000 calls active at once — `##Depth` (below)
+- A growth that would leave the system without its reserve of memory — `##Memory` (below)
 
 Runtime errors carry a **kind** (e.g., `##Index`, `##Div`, `##Type`, `##Range`, `##Key`) and a **message** string. The value in `_err` has the format `##Kind(message)`. The `#?` type symbol of an error value is the kind itself — `(##Index, N, ...)` — there is no generic error type symbol.
 
@@ -1768,12 +1769,33 @@ deep recursion ran until the Rust stack was gone and the process aborted with
 `stack overflow` and no Zymbol error, near 9 000 levels in the tree-walker and near 2 500
 through `$>` in the VM (D7, GLB-133).
 
+`##Memory` (v0.0.12, D-35) is raised when a program would leave the system with less
+than its **reserve** of memory — by default the larger of 256 MiB and 10 % of the RAM —
+or itself past a limit set on it (`--max-memory`, the administrator's `max`, `ulimit -v`, a
+container's or a Windows job's). The engine reads what the system can still give every
+16 MiB the program asks for and before any larger request; a request of `r` bytes is taken
+as one step of a growth, so when `2r` would not fit the error comes now, while there is room
+to catch it. A `$*` whose size is known is refused before anything is built:
+
+```text
+!? { s = "x" $* 1000000000000000 } :! ##Memory { >> "memoria" ¶ }   // memoria
+```
+
+What the engine cannot foresee — one instruction that grows past the limit by itself, as
+the output of a `<\ \>` that never ends — is refused by the allocator: the process prints
+`error: out of memory: … — stopped` and exits with status 1, which `!?` cannot catch. Until
+v0.0.12 there was no limit: a program grew into every byte of RAM and swap of the machine,
+and a failed allocation aborted the process with Rust's own words and status 134. The
+numbers are read by `std/mem`, and decided by the administrator
+(`zymbol-design/MEMORY_LIMITS.md` M-4).
+
 `std/term` (v0.0.8) has no soft-error channel: its five functions are pure measurements
 over a string and cannot fail environmentally. Neither has `std/text` (v0.0.12): case is a
 function of the text alone, and an argument that is not text is a `##Type`. Nor has
 `std/bits` (v0.0.12): a negative operand, a width or a word size out of its range, a number
 that does not fit and a Char past `0xFF` are `##Range`, and an argument of the wrong type is
-a `##Type`.
+a `##Type`. `std/mem` (v0.0.12) has one: where the memory of the system cannot be read — in
+the browser, by design — each function returns a soft `##IO`.
 
 `##Time` (v0.0.9) is the one soft channel that is mostly not environmental: a date arrives
 from a form, a file or a database column, and the 30th of February is *data* that a program

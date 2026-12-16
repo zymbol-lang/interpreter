@@ -6319,6 +6319,12 @@ pub fn stdlib_builtin_entries(module_key: &str) -> Option<Vec<(&'static str, u16
             ("head",      B::NET_HEAD),
             ("timeout",   B::NET_TIMEOUT),
         ]),
+        "std/mem" => Some(vec![
+            ("available", B::MEM_AVAILABLE),
+            ("reserve",   B::MEM_RESERVE),
+            ("used",      B::MEM_USED),
+            ("total",     B::MEM_TOTAL),
+        ]),
         "std/bits" => Some(vec![
             ("and",     B::BITS_AND),
             ("or",      B::BITS_OR),

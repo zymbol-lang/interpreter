@@ -1939,6 +1939,21 @@ impl<W: Write> VM<W> {
             }};
         }
 
+        // A `##Memory` the allocator left pending (D-35), raised where a
+        // program can go on growing without end: a call, and a jump back to the
+        // top of a loop — where `##Depth` is checked too. Checking before every
+        // instruction cost 4–6 % of the instructions of `bench_recursion`
+        // (callgrind, 2026-12-15); here it is one load of an atomic per turn.
+        macro_rules! memory_check {
+            () => {{
+                if zymbol_common::memory::pending() {
+                    if let Some(m) = zymbol_common::memory::take_pending() {
+                        raise!(VmError::Generic(m));
+                    }
+                }
+            }};
+        }
+
         // An integer result, or the overflow the tree-walker would have raised.
         // Every integer instruction goes through this: the VM used to use the
         // `wrapping_*` family throughout, so `10 ^ 20` answered with the low 64
@@ -2064,7 +2079,6 @@ impl<W: Write> VM<W> {
             ip += 1;
             // One instruction dispatched: the VM's unit of work (`--count`).
             zymbol_common::count::step();
-
             // Use & patterns to copy Copy fields without cloning the instruction
             match instr {
                 // ── Literals ────────────────────────────────────────────────
@@ -2399,9 +2413,12 @@ impl<W: Write> VM<W> {
 
                 &Instruction::StrRepeat(dst, str_reg, n_reg) => {
                     let result = {
-                        let s = match &self.value_stack[base + str_reg as usize] {
-                            Value::String(s) => s.as_str().to_owned(),
-                            Value::Char(c)   => c.to_string(),
+                        // The text is repeated where it is, not copied first:
+                        // the copy was a second text as large as the first, on
+                        // the edge of the memory a doubling text reaches (D-35).
+                        let len = match &self.value_stack[base + str_reg as usize] {
+                            Value::String(s) => s.as_str().len(),
+                            Value::Char(c)   => c.len_utf8(),
                             other => raise!(VmError::TypeMsg(format!("$* requires a string or char, got {}", other.type_label()))),
                         };
                         let n = match &self.value_stack[base + n_reg as usize] {
@@ -2413,7 +2430,19 @@ impl<W: Write> VM<W> {
                             other => raise!(VmError::TypeMsg(format!(
                                 "$* repetition count must be an integer, got {}", other.type_label()))),
                         };
-                        s.repeat(n)
+                        // Known before anything is built: a `##Memory`, not an
+                        // abort (D-35). Past usize is past any memory too.
+                        if let Err(m) = zymbol_common::memory::admit(len.saturating_mul(n)) {
+                            raise!(VmError::Generic(m));
+                        }
+                        match &self.value_stack[base + str_reg as usize] {
+                            Value::String(s) => s.as_str().repeat(n),
+                            Value::Char(c)   => {
+                                let mut buf = [0u8; 4];
+                                (*c.encode_utf8(&mut buf)).repeat(n)
+                            }
+                            _ => unreachable!("checked above"),
+                        }
                     };
                     wreg!(dst, Value::String(ZyStr::new(result)));
                 }
@@ -2460,9 +2489,22 @@ impl<W: Write> VM<W> {
                 }
 
                 // ── Control flow ────────────────────────────────────────────
-                &Instruction::Jump(label)          => { ip = label as usize; }
-                &Instruction::JumpIf(cond, label)    => { if  rreg!(cond).is_truthy() { ip = label as usize; } }
-                &Instruction::JumpIfNot(cond, label) => { if !rreg!(cond).is_truthy() { ip = label as usize; } }
+                &Instruction::Jump(label) => {
+                    if (label as usize) < ip { memory_check!(); }
+                    ip = label as usize;
+                }
+                &Instruction::JumpIf(cond, label) => {
+                    if rreg!(cond).is_truthy() {
+                        if (label as usize) < ip { memory_check!(); }
+                        ip = label as usize;
+                    }
+                }
+                &Instruction::JumpIfNot(cond, label) => {
+                    if !rreg!(cond).is_truthy() {
+                        if (label as usize) < ip { memory_check!(); }
+                        ip = label as usize;
+                    }
+                }
                 &Instruction::IterStep(idx, len, body) => {
                     // Both Ints: a counter from `LoadInt` and a length from
                     // `StrLen`/`ArrayLen`.
@@ -2470,6 +2512,7 @@ impl<W: Write> VM<W> {
                         let next = *i + 1;
                         if next <= *n {
                             wreg!(idx, Value::Int(next));
+                            memory_check!();
                             ip = body as usize;
                         }
                     }
@@ -2494,6 +2537,7 @@ impl<W: Write> VM<W> {
                     };
                     if let Some(next) = again {
                         wreg!(cnt, Value::Int(next));
+                        memory_check!();
                         ip = body as usize;
                     }
                 }
@@ -2526,6 +2570,7 @@ impl<W: Write> VM<W> {
                     if self.frame_stack.len() > zymbol_common::depth::MAX_ACTIVE_CALLS {
                         raise!(VmError::Generic(zymbol_common::depth::exceeded_message()));
                     }
+                    memory_check!();
 
                     // Save current IP to caller frame before pushing callee
                     self.frame_stack.last_mut().unwrap().ip = ip as u32;
@@ -3825,6 +3870,7 @@ impl<W: Write> VM<W> {
                     if self.frame_stack.len() > zymbol_common::depth::MAX_ACTIVE_CALLS {
                         raise!(VmError::Generic(zymbol_common::depth::exceeded_message()));
                     }
+                    memory_check!();
 
                     // Save caller IP
                     self.frame_stack.last_mut().unwrap().ip = ip as u32;
@@ -5182,6 +5228,9 @@ impl<W: Write> VM<W> {
         if self.frame_stack.len() > zymbol_common::depth::MAX_ACTIVE_CALLS {
             return Err(VmError::Generic(zymbol_common::depth::exceeded_message()));
         }
+        if let Some(m) = zymbol_common::memory::pending().then(zymbol_common::memory::take_pending).flatten() {
+            return Err(VmError::Generic(m));
+        }
         let new_base = self.value_stack.len();
         grow_regs(&mut self.value_stack, new_base + num_regs);
         for (i, v) in args.into_iter().enumerate() {
@@ -5231,6 +5280,9 @@ impl<W: Write> VM<W> {
             || zymbol_common::depth::stack_nearly_spent()
         {
             return Err(Box::new(VmError::Generic(zymbol_common::depth::exceeded_message())));
+        }
+        if let Some(m) = zymbol_common::memory::pending().then(zymbol_common::memory::take_pending).flatten() {
+            return Err(Box::new(VmError::Generic(m)));
         }
         let chunk = &program.functions[func_idx as usize];
         let n = chunk.num_registers as usize;
@@ -5351,6 +5403,9 @@ impl<W: Write> VM<W> {
             || zymbol_common::depth::stack_nearly_spent()
         {
             return Err(VmError::Generic(zymbol_common::depth::exceeded_message()));
+        }
+        if let Some(m) = zymbol_common::memory::pending().then(zymbol_common::memory::take_pending).flatten() {
+            return Err(VmError::Generic(m));
         }
 
         let floor = self.frame_stack.len();

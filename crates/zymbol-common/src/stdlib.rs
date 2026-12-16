@@ -57,6 +57,18 @@ const fn f(name: &'static str, arity: i32) -> StdFunction {
 /// Every `std/` module, in import-path order.
 pub const MODULES: &[StdModule] = &[
     StdModule {
+        path: "std/mem",
+        // D-35 (MEMORY_LIMITS.md M-5): bytes, read live.
+        functions: &[
+            f("available", 0),
+            f("reserve", 0),
+            f("used", 0),
+            f("total", 0),
+        ],
+        constants: &[],
+        feature_gated: false,
+    },
+    StdModule {
         path: "std/math",
         functions: &[
             f("sqrt", 1),

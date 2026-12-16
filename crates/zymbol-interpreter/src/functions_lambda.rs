@@ -74,6 +74,13 @@ impl<W: Write> Interpreter<W> {
         if self.active_calls >= depth::MAX_ACTIVE_CALLS || depth::stack_nearly_spent() {
             return Err(RuntimeError::Generic { message: depth::exceeded_message(), span: *span });
         }
+        // A `##Memory` the allocator left pending (D-35): a lambda of one
+        // expression called by `$>` runs no statement, so the call checks too.
+        if zymbol_common::memory::pending() {
+            if let Some(message) = zymbol_common::memory::take_pending() {
+                return Err(RuntimeError::Generic { message, span: *span });
+            }
+        }
         self.active_calls += 1;
         Ok(())
     }
