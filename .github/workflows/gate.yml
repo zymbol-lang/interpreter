@@ -38,13 +38,13 @@ jobs:
     name: Rust — tests, formatting, build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -127,7 +127,7 @@ jobs:
       # zyquality reaches ../interpreter and ../web, ZyDDT reaches ../web and
       # ../vscode, zyquality/project/apps.toml names ../GO/試験 and its kin.
       - name: Interpreter
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: interpreter
 
@@ -218,7 +218,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -226,7 +226,7 @@ jobs:
       # `tomllib`, which is 3.11 and up, and ubuntu-22.04 ships 3.10. The first
       # run of this workflow died there. Pinning it here means the gate does not
       # depend on which Python a runner image happens to carry that month.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -258,7 +258,7 @@ jobs:
           printf '\n[zymbol_sqlite]\nDriver = SQLite3\nDatabase =\n' >> ~/.odbc.ini
           odbcinst -q -s
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry

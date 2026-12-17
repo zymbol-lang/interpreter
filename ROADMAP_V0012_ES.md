@@ -81,7 +81,7 @@ Lo comprobado el 2026-11-22 lleva esa fecha. Las filas de `ZyDDT/PENDIENTES.md` 
 | `zymbol package` pierde la `description` del manifiesto | `interpreter/crates/zymbol-package/` | **D-12**: hecho, W012 |
 | GO, serpiente, klingon y Chaturanga piden `engine = ">=0.0.9"` en su `zyp.toml` y en su `.zyp` del playground | cada repositorio y `web/examples/games/` | **cerrado por D-10**: es verdadero |
 | El workflow de Windows sale en rojo en cada release: se detiene a propósito ante la firma | `release-windows.yml` | **D-11**: hecho (`2a404ad`), comprobado en la ejecución 45059778904 |
-| Las Actions avisan de que Node 20 está obsoleto (`checkout@v4`, `upload-artifact@v4`) | los workflows | mecánico |
+| Las Actions avisan de que Node 20 está obsoleto (`checkout@v4`, `upload-artifact@v4`) | los workflows | **hecho** el 2026-12-17: todas en su versión con Node 24 (`checkout@v7`, `cache@v6`, `setup-node@v7`, `setup-python@v7`, `upload-artifact@v7`, `download-artifact@v8`), en los cinco workflows del intérprete y el de `vscode`; `web` ya lo estaba |
 | Los marcadores «Revisado para» de 53 documentos y el registro de versiones de la cabecera de `zymbol.js` | `aprende_zymbol/`, `web/` | aplazados por el autor el 2026-10-31: cada documento se lee antes de marcarlo |
 
 ### B. Del tema: terminal
