@@ -1322,6 +1322,14 @@ impl<'a> FormatVisitor<'a> {
             },
             Expr::Identifier(ident) => ident.name.len(),
             Expr::ArrayLiteral(arr) => self.estimate_array_length(arr),
+            // `-1` is a unary minus over a literal, not a literal: estimated as
+            // a complex expression, two of them pushed `[0, 0, -1, 0, 1, 0, 0, -1]`
+            // past the inline limit, one element a line (IDEA-TET-008). The
+            // operator, the operand, and the parentheses `format_unary` adds.
+            Expr::Unary(unary) => {
+                let parens = if matches!(unary.operand.as_ref(), Expr::Binary(_)) { 2 } else { 0 };
+                1 + parens + self.estimate_expr_length(&unary.operand)
+            }
             _ => 20, // Conservative estimate for complex expressions
         }
     }

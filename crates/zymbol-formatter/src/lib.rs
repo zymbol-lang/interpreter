@@ -463,6 +463,20 @@ mod tests {
     }
 
     #[test]
+    fn test_negative_numbers_count_their_width_not_a_guess() {
+        // IDEA-TET-008: `-1` is a unary minus over a literal, and was estimated
+        // at 20 characters; two of them split this 32-character row one
+        // element a line. A table of piece shapes grew from 28 lines to 150.
+        let row = "a = [0, 0, -1, 0, 1, 0, 0, -1]\n";
+        assert_eq!(format(row).unwrap(), row);
+        let row = "b = [-1, -2, -3, -4, -5, -6, -(1 + 2)]\n";
+        assert_eq!(format(row).unwrap(), row);
+        // Past 60 characters it still breaks, negatives or not.
+        let long = format("c = [-100000, -200000, -300000, -400000, -500000, -600000, -700000]").unwrap();
+        assert!(long.contains("[\n"), "{}", long);
+    }
+
+    #[test]
     fn test_named_tuple_breaks() {
         let config = FormatterConfig::new().with_max_line_length(30);
         let result = format_with_config("p = #(name: \"Alice Smith\", age: 25, city: \"New York\")", config).unwrap();

@@ -112,14 +112,14 @@ Lo comprobado el 2026-11-22 lleva esa fecha. Las filas de `ZyDDT/PENDIENTES.md` 
 
 | Id | Qué | Origen |
 |---|---|---|
-| BUG-TET-009 | `#\|texto\|` con un entero fuera de ±(2^53−1) en `zyjs` | `ZyTetris/HALLAZGOS.md` |
-| BUG-VMJS-001 | `#^.N` en `zyjs`: los empates y el `.0` | `web/zymbol_vm/HALLAZGOS.md` |
+| BUG-TET-009 | `#\|texto\|` con un entero fuera de ±(2^53−1) en `zyjs`. **Hecho** el 2026-12-17: queda el texto, como en Rust | `ZyTetris/HALLAZGOS.md` |
+| BUG-VMJS-001 | `#^.N` en `zyjs`: los empates y el `.0`. **Hecho** el 2026-12-17: zyjs usa el formato de zymbol_vm.js | `web/zymbol_vm/HALLAZGOS.md` |
 | BUG-ZYE-011 | La VM copia el arreglo entero tras `(a, k) = v[1]` y `v[1]$~ otra`. **Hecho** el 2026-12-07 | `ZyEdit/HALLAZGOS.md` |
 | BUG-ZYE-014 | `a$+[i] v` y `a$-[i..j]` cuestan el arreglo entero. **Hecho** el 2026-12-07, en los cuatro motores | `ZyEdit/HALLAZGOS.md` |
 | GAP-ZYE-008 (resto) | Que el error de `###"42"` diga que la forma es `#\|texto\|`. **Hecho** el 2026-12-08 (D-34) | `ZyEdit/HALLAZGOS.md` |
 | BUG-ZYE-009 | `@ i:r1 + 1..r2 - 1`: los motores Rust lo rechazan y los de JavaScript lo ejecutan. **Hecho** el 2026-12-07 (D-31) | `ZyEdit/HALLAZGOS.md` |
 | IDEA-TET-007 | Escribir los símbolos de tipo de `#?` en una expresión | `ZyTetris/HALLAZGOS.md` |
-| IDEA-TET-008 | `zymbol fmt` con un arreglo de números negativos | `ZyTetris/HALLAZGOS.md` |
+| IDEA-TET-008 | `zymbol fmt` con un arreglo de números negativos. **Hecho** el 2026-12-17: `-1` cuenta su ancho, no 20 | `ZyTetris/HALLAZGOS.md` |
 | GoL | `αριθμός` en lugar de `#\|texto\|` | `ZyTetris/HALLAZGOS.md` § GAP-TET-006 |
 | `web/plan_zywasm32.md` | El playground sobre la VM wasm32 (8–9 días, sin empezar), ahora que `zymbol_vm.js` es el motor por defecto | `web/plan_zywasm32.md` |
 | wasm64 | Las pruebas sobre wasm64, que el autor dejó «para luego» | `ROADMAP_V0011_ES.md` § 3.4 |

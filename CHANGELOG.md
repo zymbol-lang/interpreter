@@ -226,6 +226,18 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Fixed
 
+- `zymbol fmt` no longer splits a short array one element a line because it holds negative
+  numbers (IDEA-TET-008). `-1` is a unary minus over a literal, and the width estimate
+  counted it as a 20-character expression: two of them pushed `[0, 0, -1, 0, 1, 0, 0, -1]`
+  past the 60-character inline limit, and a table of piece shapes grew from 28 lines to 150.
+  A unary now counts its operator, its operand and the parentheses the formatter adds.
+- zyjs writes `#^.N|…|` as the Rust engines do (BUG-VMJS-001): an exact tie rounds to even
+  and `{:.0e}` has no point — `#^.0|2.5|` is `2e0`, where it was `3.0e0`. It now shares
+  `fmtScientific` with zymbol_vm.js instead of keeping its own copy
+  (`corpus/casts/sci_ties_round_to_even.zy`).
+- zyjs gives the text back from `#|…|` when it spells an integer outside ±(2^53−1)
+  (BUG-TET-009), as the Rust engines and its own `<< #|v|` do; it answered
+  9007199254740992 for `"9007199254740993"` (`corpus/casts/cast_int_out_of_range_stays_text.zy`).
 - The language server ends when it is told to. It waited inside `initialized` for the answer
   to registering a file watcher, which a client that never offered dynamic registration does
   not send, and that held the `exit` queued behind it; and tower-lsp 0.20 only notices `exit`
