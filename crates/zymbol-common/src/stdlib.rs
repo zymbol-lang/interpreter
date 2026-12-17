@@ -122,6 +122,9 @@ pub const MODULES: &[StdModule] = &[
             // A file's bytes, one Char 0x00–0xFF each (D-22).
             f("read_bytes", 1),
             f("write_bytes", 2),
+            // A file by parts, from a position the program keeps (D-36).
+            f("read_lines", 3),
+            f("read_bytes_at", 3),
         ],
         constants: &[],
         feature_gated: false,

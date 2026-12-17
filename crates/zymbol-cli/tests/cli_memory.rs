@@ -137,7 +137,8 @@ fn what_cannot_be_foreseen_stops_with_zymbol_s_words() {
             .assert()
             .code(1)
             .stderr(contains("error: out of memory:"))
-            .stderr(contains("the program's limit of 256 MiB — stopped"));
+            .stderr(contains("the program's limit of 256 MiB"))
+            .stderr(contains("— stopped"));
     }
 }
 
@@ -213,5 +214,72 @@ fn a_program_that_fits_is_not_touched() {
             .success()
             .stdout("2000000\n")
             .stderr("");
+    }
+}
+
+/// A sparse file of `size` bytes in `dir`: it takes no disk on Linux.
+#[cfg(unix)]
+fn sparse(dir: &Path, size: u64) -> std::path::PathBuf {
+    let p = dir.join("sparse.bin");
+    fs::File::create(&p).unwrap().set_len(size).unwrap();
+    p
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_larger_than_the_limit_is_caught_before_it_is_read() {
+    // `io::read` asks for the whole file at once; a request that alone passes
+    // the limit can only be refused by ending the process, so the size is
+    // asked first (2026-12-17: status 1 inside `!?`, until it was).
+    let d = tempfile::tempdir().unwrap();
+    let f = sparse(d.path(), 1 << 30);
+    let src = format!(
+        "<# std/io => io\n\
+         !? {{ t = io::read(\"{0}\")\n >> t$# ¶ }} :! ##Memory {{ >> \"caught ##Memory\" ¶ }}\n\
+         !? {{ b = io::read_bytes(\"{0}\")\n >> b$# ¶ }} :! ##Memory {{ >> \"caught ##Memory\" ¶ }}\n\
+         >> \"after\" ¶\n",
+        f.display()
+    );
+    caught(&src);
+}
+
+#[test]
+fn cutting_a_text_into_lines_is_caught_inside_the_cut() {
+    // One `$/` builds millions of values with no call and no loop turn in
+    // between, where a pending `##Memory` is raised: it looks for one as it
+    // goes (2026-12-17: it went on to the hard line, status 1).
+    caught(
+        "s = \"0123456789abcde\\n\" $* 4000000\n\
+         !? { ls = s $/ \"\\n\"\n >> ls$# ¶ } :! ##Memory { >> \"caught ##Memory\" ¶ }\n\
+         >> \"after\" ¶\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_larger_than_the_limit_is_read_by_parts() {
+    // D-36: the cursor holds one part at a time — 1 GiB under 256 MiB.
+    let d = tempfile::tempdir().unwrap();
+    let f = sparse(d.path(), 1 << 30);
+    let p = program(
+        d.path(),
+        &format!(
+            "<# std/io => io\n\
+             n = 0\n\
+             from = 0\n\
+             @ {{ (b, from) = io::read_bytes_at(\"{}\", from, 1048576)\n\
+                  n = n + b$#\n\
+                  ? from < 0 {{ @! }} }}\n\
+             >> n ¶\n",
+            f.display()
+        ),
+    );
+    for engine in ["--vm", "--tw"] {
+        zymbol(d.path())
+            .args(["run", engine, "--max-memory", "256MiB"])
+            .arg(&p)
+            .assert()
+            .success()
+            .stdout("1073741824\n");
     }
 }

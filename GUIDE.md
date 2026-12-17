@@ -4748,7 +4748,7 @@ the i18n pattern with no special handling:
 | `std/math` | `sqrt` `exp` `ln` `log` `pow` `abs` `ceil` `floor` `round` `min` `max` `sin` `cos` `tan` `asin` `acos` `atan` `atan2` `sinh` `cosh` `tanh` `sigmoid` · constants `PI`, `E` | v0.0.6 |
 | `std/random` | `entero` `rango` `peso_f64` · `semilla` (v0.0.11) | v0.0.6 |
 | `std/json` | `decode(text)` `decode_map(text, map)` `encode(value)` | v0.0.7 |
-| `std/io` | `read` `write` `append` `exists` `delete` `list` `mkdir` · `read_bytes` `write_bytes` (v0.0.12) | v0.0.7 |
+| `std/io` | `read` `write` `append` `exists` `delete` `list` `mkdir` · `read_bytes` `write_bytes` `read_lines` `read_bytes_at` (v0.0.12) | v0.0.7 |
 | `std/net` | `get` `post` `post_json` `head` · `timeout` (v0.0.11) | v0.0.7 |
 | `std/db` | `connect` `disconnect` `exec` `query` `query_one` `query_value` `tx` `begin` `commit` `rollback` `savepoint` `release` `rollback_to` `exec_script` `table_exists` | v0.0.7 |
 | `std/term` | `width` `pad_left` `pad_right` `center` `truncate` | v0.0.8 |
@@ -5047,6 +5047,37 @@ io::write_bytes("copy.txt", b)
 io::write("e.txt", "é")
 >> 0x|io::read_bytes("e.txt")[1]| ¶      // → 0xC3 — é is C3 A9 in UTF-8
 @ f:["bad.txt", "copy.txt", "e.txt"] { io::delete(f) }
+```
+
+**`std/io` — a file by parts (v0.0.12, D-36).** `read` and `read_bytes` hold the whole file
+at once; a file larger than the program may have is a `##Memory` that `!?` catches, raised
+before anything is read. To go through a file of any size, `read_lines(path, from, count)`
+reads up to `count` lines starting at the byte `from` and answers with a tuple `(lines,
+next)`: the lines, each without its `\n` or `\r\n`, and the byte the next line starts at —
+`-1` once the file has ended. `read_bytes_at(path, from, count)` does the same with bytes, one
+Char each, as `read_bytes`. Nothing stays open between two calls: the position is a number the
+program keeps, so what a call holds is bounded by its `count`, and a program that stops half
+way leaves nothing to close. A position counts bytes, not characters; one the function
+returned is always the start of a line. A last line with no `\n` is a line, and a final `\n`
+leaves no empty line after it — unlike `$/ "\n"`. A line that is not UTF-8 is the soft `##IO`
+of `read`; a position under 0 or a count under 1 is a `##Range`.
+
+```zymbol
+<# std/io => io
+io::write("data.csv", "a,1\nb,2\nc,3\n")
+(lines, next) = io::read_lines("data.csv", 0, 2)
+>> lines " " next ¶                      // → [a,1, b,2] 8
+(lines, next) = io::read_lines("data.csv", next, 2)
+>> lines " " next ¶                      // → [c,3] -1
+
+// The loop for a file of any size: here two lines at a time.
+total = 0
+from = 0
+@ { (lines, from) = io::read_lines("data.csv", from, 2)
+    @ l:lines { total = total + #|(l $/ ',')[2]| }
+    ? from < 0 { @! } }
+>> total ¶                               // → 6
+io::delete("data.csv")
 ```
 
 **Error convention.** Type/arity mistakes raise a hard `RuntimeError` (the program is

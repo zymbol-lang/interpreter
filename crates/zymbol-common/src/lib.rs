@@ -16,6 +16,7 @@
 pub mod count;
 pub mod depth;
 pub mod errkind;
+pub mod filepart;
 pub mod keys;
 pub mod memory;
 pub mod nest;

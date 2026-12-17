@@ -182,13 +182,13 @@ fn own_wall(r: &Reading, max: u64) -> Option<(u64, u64)> {
 ///
 /// Two walls, each with its own band. The system's: soft under the reserve,
 /// hard under half of it. The process's own — the policy's `max`, a cgroup,
-/// `ulimit`, a job's limit: soft when less than an eighth of it would be left
-/// ([`own_band`]), hard only when the request would pass it, which is never
-/// let happen. The worse of the two decides.
+/// `ulimit`, a job's limit: soft when less than an eighth of it over its hard
+/// margin would be left ([`own_band`]), hard under that margin ([`own_hard`]).
+/// The worse of the two decides.
 fn judge(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
     let system = band(r.available, reserve, reserve / 2, bytes, Cause::System, 0);
     let Some((limit, room)) = own_wall(r, max) else { return system };
-    let own = band(room, own_band(limit), 0, bytes, Cause::Max, limit);
+    let own = band(room, own_band(limit), own_hard(limit), bytes, Cause::Max, limit);
     match (system, own) {
         (Verdict::Hard { .. }, _) => system,
         (_, Verdict::Hard { .. }) => own,
@@ -197,13 +197,29 @@ fn judge(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
     }
 }
 
-/// The soft band of a wall of the process's own: an eighth of it, but never
-/// less than two readings' worth — what a thread may take between two
-/// readings would otherwise jump the whole band of a small limit (a 128 MiB
-/// cgroup stopped hard where it should have raised `##Memory`) — nor more than
-/// half of it.
+/// The hard margin of a wall of the process's own: two readings' worth, never
+/// more than a quarter of it. The guard reads the system once every [`STEP`]
+/// bytes asked for, and the kernel does not wait for the next reading: with a
+/// margin of nothing, small requests reached `memory.max` between two readings
+/// and the kernel killed the program inside its cgroup, with no message
+/// (2026-12-17, splitting 256 MiB of text into lines in a cgroup of 1 GiB; with
+/// only this margin added, the same run stopped cleanly). Two readings, because what a program
+/// occupies grows faster than what it asks for when the blocks are small: the
+/// allocator rounds each one up.
+fn own_hard(limit: u64) -> u64 {
+    (2 * STEP).min(limit / 4)
+}
+
+/// The soft band of a wall of the process's own: an eighth of it over the
+/// hard margin, but never less than four readings' worth over it, nor more
+/// than half of it. Narrower, one step jumps the whole band and meets the hard
+/// line where it should have raised `##Memory`: blocks of 15 MiB in a cgroup of
+/// 128 MiB (2026-12-15), and a request of 32 MiB — the array of parts of a `$/`
+/// doubling — under `--max-memory 256MiB`, whose band over the margin was
+/// 32 MiB (2026-12-17). Four readings is one reading's worth of small requests
+/// and a request of twice that, read when it is made.
 fn own_band(limit: u64) -> u64 {
-    (limit / 8).max(2 * STEP).min(limit / 2)
+    (own_hard(limit) + (limit / 8).max(4 * STEP)).min(limit / 2)
 }
 
 /// One wall: `room` is what it still allows; under `soft` and under `hard`
@@ -311,6 +327,26 @@ pub fn take_pending() -> Option<String> {
     Some(message(requested, PENDING_LEFT.load(Relaxed), cause, PENDING_LIMIT.load(Relaxed)))
 }
 
+/// Inside one operation that builds many values from one input — `$/` cutting
+/// a text into parts, `io::read_lines` — every [`WITHIN`] of them: the
+/// `##Memory` the allocator left pending, if there is one, so the operation
+/// gives up and drops what it built. The engines raise a pending one at a call
+/// and at the turn of a loop, and one operation makes neither: a text of
+/// 256 MiB cut into seven million lines crossed the soft line and went on to
+/// the hard one, where nothing can be caught (2026-12-17).
+#[inline(always)]
+pub fn within(done: usize) -> Result<(), String> {
+    if done % WITHIN == 0 && pending() {
+        if let Some(message) = take_pending() {
+            return Err(message);
+        }
+    }
+    Ok(())
+}
+
+/// How often [`within`] looks: one load of an atomic per 1024 values.
+pub const WITHIN: usize = 1024;
+
 /// Before a growth of `bytes` the engine can size: `Err` with the message of a
 /// `##Memory` if it would leave the system under the reserve. Nothing is
 /// allocated either way.
@@ -403,10 +439,16 @@ pub fn refuse(bytes: usize) -> ! {
     use std::io::Write;
     let left = PENDING_LEFT.load(Relaxed);
     let mut buf = StackLine::default();
-    let _ = if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 {
+    let limit = PENDING_LIMIT.load(Relaxed);
+    let _ = if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 && left == 0 {
         fmt::write(&mut buf, format_args!(
             "error: out of memory: {} more would pass the program's limit of {} — stopped\n",
-            Size(bytes as u64), Size(PENDING_LIMIT.load(Relaxed))))
+            Size(bytes as u64), Size(limit)))
+    } else if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 {
+        // Short of the wall, inside the margin the kernel does not wait for.
+        fmt::write(&mut buf, format_args!(
+            "error: out of memory: {} more would leave {} of the program's limit of {}, under its margin of {} — stopped\n",
+            Size(bytes as u64), Size(left), Size(limit), Size(own_hard(limit))))
     } else {
         fmt::write(&mut buf, format_args!(
             "error: out of memory: {} more would leave the system {}, under half the reserve of {} — stopped\n",
@@ -562,8 +604,11 @@ mod tests {
         assert_eq!(
             judge(&r(4 * GIB, 900 * MIB), 0, GIB, 200 * MIB),
             Verdict::Hard { left: 0, cause: Cause::Max, limit: GIB });
-        // up to the last byte is allowed
-        assert!(matches!(judge(&r(4 * GIB, 900 * MIB), 0, GIB, 124 * MIB), Verdict::Soft { .. }));
+        // up to its hard margin, two readings (32 MiB) short of it
+        assert!(matches!(judge(&r(4 * GIB, 900 * MIB), 0, GIB, 92 * MIB), Verdict::Soft { .. }));
+        assert_eq!(
+            judge(&r(4 * GIB, 900 * MIB), 0, GIB, 93 * MIB),
+            Verdict::Hard { left: 31 * MIB, cause: Cause::Max, limit: GIB });
     }
 
     #[test]
@@ -577,15 +622,16 @@ mod tests {
             Verdict::Soft { left: 148 * MIB, cause: Cause::Max, limit: 2 * GIB, next: 0 });
         // with a max as well, the tighter of the two
         assert_eq!(
-            judge(&ul, 0, GIB, 1000 * MIB),
-            Verdict::Soft { left: 24 * MIB, cause: Cause::Max, limit: GIB, next: 0 });
+            judge(&ul, 0, GIB, 990 * MIB),
+            Verdict::Soft { left: 34 * MIB, cause: Cause::Max, limit: GIB, next: 0 });
     }
 
     #[test]
     fn a_small_own_wall_keeps_a_band_two_readings_wide() {
-        assert_eq!(own_band(GIB), 128 * MIB);
-        assert_eq!(own_band(128 * MIB), 32 * MIB);
-        assert_eq!(own_band(40 * MIB), 20 * MIB);
+        assert_eq!((own_hard(GIB), own_band(GIB)), (32 * MIB, 160 * MIB));
+        assert_eq!((own_hard(256 * MIB), own_band(256 * MIB)), (32 * MIB, 96 * MIB));
+        assert_eq!((own_hard(128 * MIB), own_band(128 * MIB)), (32 * MIB, 64 * MIB));
+        assert_eq!((own_hard(40 * MIB), own_band(40 * MIB)), (10 * MIB, 20 * MIB));
     }
 
     #[test]

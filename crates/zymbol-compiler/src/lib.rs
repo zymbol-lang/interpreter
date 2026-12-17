@@ -6300,6 +6300,8 @@ pub fn stdlib_builtin_entries(module_key: &str) -> Option<Vec<(&'static str, u16
             ("mkdir",  B::IO_MKDIR),
             ("read_bytes",  B::IO_READ_BYTES),
             ("write_bytes", B::IO_WRITE_BYTES),
+            ("read_lines",    B::IO_READ_LINES),
+            ("read_bytes_at", B::IO_READ_BYTES_AT),
         ]),
         "std/time" => Some(vec![
             ("now",    B::TIME_NOW),

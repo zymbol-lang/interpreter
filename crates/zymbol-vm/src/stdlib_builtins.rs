@@ -7,6 +7,7 @@
 //! `std/db` — goes through the [`Host`] the VM was given (3.1).
 
 use zymbol_common::num;
+use zymbol_common::filepart::{self, Failure};
 use std::collections::HashMap;
 use std::rc::Rc;
 use zymbol_common::Items;
@@ -378,12 +379,17 @@ fn io_err(e: std::io::Error) -> Value {
     Value::Error(ZyStr::new(format!("##IO({})", e)))
 }
 
+/// A whole read is sized before it starts: a file larger than the program may
+/// have is a `##Memory` that `!?` catches, not the end of the process (D-35).
 fn io_read(args: Vec<Value>) -> Result<Value, String> {
     match args.into_iter().next() {
-        Some(Value::String(path)) => match std::fs::read_to_string(path.as_str()) {
-            Ok(content) => Ok(Value::String(ZyStr::new(content))),
-            Err(e) => Ok(io_err(e)),
-        },
+        Some(Value::String(path)) => {
+            filepart::admit_whole(path.as_str())?;
+            match std::fs::read_to_string(path.as_str()) {
+                Ok(content) => Ok(Value::String(ZyStr::new(content))),
+                Err(e) => Ok(io_err(e)),
+            }
+        }
         _ => Err("io::read: expected String path".into()),
     }
 }
@@ -421,12 +427,53 @@ fn io_append(args: Vec<Value>) -> Result<Value, String> {
 /// `read_bytes(path)`: one Char 0x00–0xFF per byte (D-22).
 fn io_read_bytes(args: Vec<Value>) -> Result<Value, String> {
     match args.into_iter().next() {
-        Some(Value::String(path)) => match std::fs::read(path.as_str()) {
-            Ok(bytes) => Ok(Value::String(ZyStr::new(zymbol_intrinsics::bytes::text_of(&bytes)))),
-            Err(e) => Ok(io_err(e)),
-        },
+        Some(Value::String(path)) => {
+            filepart::admit_whole(path.as_str())?;
+            match std::fs::read(path.as_str()) {
+                Ok(bytes) => Ok(Value::String(ZyStr::new(filepart::text_of_bytes(bytes)?))),
+                Err(e) => Ok(io_err(e)),
+            }
+        }
         _ => Err("io::read_bytes: expected String path".into()),
     }
+}
+
+/// The three arguments of a reader by parts: a path, a position, a count.
+fn part_arguments(args: Vec<Value>, function: &str) -> Result<(ZyStr, i64, i64), String> {
+    let mut it = args.into_iter();
+    match (it.next(), it.next(), it.next()) {
+        (Some(Value::String(path)), Some(Value::Int(from)), Some(Value::Int(count))) => Ok((path, from, count)),
+        _ => Err(format!("io::{function}: expected (String, Int, Int)")),
+    }
+}
+
+/// A part read, or why not: the file system's soft `##IO`, or a thrown error.
+fn part(result: Result<Value, Failure>) -> Result<Value, String> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(Failure::Io(m)) => Ok(Value::Error(ZyStr::new(format!("##IO({})", m)))),
+        Err(Failure::Error(m)) => Err(m),
+    }
+}
+
+/// `read_lines(path, from, count)`: up to `count` lines from the byte `from`,
+/// and where the next line starts, -1 at the end of the file (D-36).
+fn io_read_lines(args: Vec<Value>) -> Result<Value, String> {
+    let (path, from, count) = part_arguments(args, "read_lines")?;
+    part(filepart::read_lines(path.as_str(), from, count).map(|(lines, next)| {
+        let lines: Vec<Value> = lines.into_iter().map(|l| Value::String(ZyStr::new(l))).collect();
+        Value::Tuple(Rc::new(Items::from(vec![Value::Array(Rc::new(Items::from(lines))), Value::Int(next)])))
+    }))
+}
+
+/// `read_bytes_at(path, from, count)`: up to `count` bytes from the byte
+/// `from`, one Char each as `read_bytes` (D-36).
+fn io_read_bytes_at(args: Vec<Value>) -> Result<Value, String> {
+    let (path, from, count) = part_arguments(args, "read_bytes_at")?;
+    part(filepart::read_bytes_at(path.as_str(), from, count).and_then(|(bytes, next)| {
+        let text = filepart::text_of_bytes(bytes).map_err(Failure::Error)?;
+        Ok(Value::Tuple(Rc::new(Items::from(vec![Value::String(ZyStr::new(text)), Value::Int(next)]))))
+    }))
 }
 
 /// `write_bytes(path, bytes)`: each Char as one byte; one past 0xFF is a
@@ -983,6 +1030,8 @@ pub fn call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Va
         B::IO_MKDIR      => io_mkdir(args),
         B::IO_READ_BYTES  => io_read_bytes(args),
         B::IO_WRITE_BYTES => io_write_bytes(args),
+        B::IO_READ_LINES    => io_read_lines(args),
+        B::IO_READ_BYTES_AT => io_read_bytes_at(args),
         B::TEXT_UPPER     => text_case(args, "upper"),
         B::TEXT_LOWER     => text_case(args, "lower"),
         B::TEXT_FOLD      => text_case(args, "fold"),

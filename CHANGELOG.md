@@ -82,6 +82,16 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Added
 
+- **A file of any size is read by parts** (D-36, decided by the author on 2026-12-17;
+  GAP-ZET-002). `io::read_lines(path, from, count)` reads up to `count` lines from the byte
+  `from` and answers `(lines, next)`: each line without its `\n` or `\r\n`, and the byte the
+  next one starts at, `-1` once the file has ended. `io::read_bytes_at(path, from, count)` does
+  the same with bytes, one Char each, as `read_bytes`. The position is a number the program
+  keeps: nothing stays open between two calls, and what a call holds is bounded by its count.
+  A column of a 4 GiB CSV was summed inside a cgroup of 256 MiB with a peak of 11 MiB, in both
+  Rust engines, as Python summed it; `io::read` of the same file needs 4 GiB, and cutting it
+  into lines with `$/` 18–20. In all four engines; a position under 0 or a count under 1 is
+  a `##Range`, a line that is not UTF-8 the soft `##IO` of `read`.
 - **A program can no longer take its host down by memory** (D-35, decided by the author on
   2026-12-15; `zymbol-design/MEMORY_LIMITS.md`). A program that grew without end took every
   byte of RAM and swap of the machine — on a Raspberry Pi, `arr = arr$+ i` in `@ { }`
@@ -226,6 +236,23 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 
 ### Fixed
 
+- **`io::read` and `io::read_bytes` of a file larger than the program may have are a
+  `##Memory` that `!?` catches** (GLB-156). Reading asks for the whole file at once, and a
+  request that alone passes the limit could only be refused by ending the process: a file of
+  4 GiB under a limit of 1 GiB stopped with status 1 inside `!?`. The size is now asked first,
+  as `$*` already did. `read_bytes` sizes its text before building it, and keeps the buffer of
+  an ASCII file instead of copying it: ×1.03 of the file where it was ×2.
+- **Inside a cgroup, the kernel no longer kills a program before the memory guard does**
+  (GLB-157). The program's own wall — a cgroup, `--max-memory`, `ulimit` — had a hard margin of
+  0, and the guard reads the system every 16 MiB asked for: between two readings small
+  requests reached `memory.max`, and the kernel's SIGKILL ended the program with no message (the desktop said *"an application was forcibly stopped"*). The
+  margin is now two readings, 32 MiB.
+- **One operation that builds millions of values raises the pending `##Memory` as it goes**
+  (GLB-158). The engines raised one at a call and at the turn of a loop, and `$/` makes
+  neither: 256 MiB of text cut into lines crossed the soft line and went on to the hard one,
+  status 1. `$/`, its fused forms in the VM and `io::read_lines` look every 1024 values, give
+  up, and drop what they built. Other single-step builders are not audited yet
+  (`MEMORY_LIMITS.md` § 4).
 - `zymbol fmt` no longer splits a short array one element a line because it holds negative
   numbers (IDEA-TET-008). `-1` is a unary minus over a literal, and the width estimate
   counted it as a 20-character expression: two of them pushed `[0, 0, -1, 0, 1, 0, 0, -1]`

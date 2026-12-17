@@ -3348,23 +3348,25 @@ impl<W: Write> VM<W> {
                 // ── String ops ──────────────────────────────────────────────
                 &Instruction::StrSplit(dst, str_reg, sep_reg) => {
                     // Borrow both at once — no clone of the full string
-                    let parts: Vec<Value> = {
+                    let parts: Result<Vec<Value>, String> = {
                         let s_val = &self.value_stack[base + str_reg as usize];
                         let sep_val = &self.value_stack[base + sep_reg as usize];
                         match (s_val, sep_val) {
-                            (Value::String(s), Value::Char(c)) => {
-                                let c = *c;
-                                s.split(c).map(|p| Value::String(ZyStr::from_str_ref(p))).collect()
-                            }
+                            // Millions of values from one instruction: it looks for
+                            // the pending `##Memory` as it goes and gives up with it
+                            // (D-35); the call and the loop turn that raise one come
+                            // only after it.
+                            (Value::String(s), Value::Char(_)) => split_values(s, sep_val),
                             // An empty delimiter is refused (GLB-079, decided 2026-10-03).
                             (Value::String(_), Value::String(sep)) if sep.is_empty() => raise!(VmError::IndexMsg("$/ delimiter must not be empty".to_string())),
-                            (Value::String(s), Value::String(sep)) => {
-                                let sep = sep.clone();
-                                s.split(sep.as_str()).map(|p| Value::String(ZyStr::from_str_ref(p))).collect()
-                            }
+                            (Value::String(s), Value::String(_)) => split_values(s, sep_val),
                             (Value::String(_), other) => raise!(VmError::TypeMsg(format!("$/ delimiter must be a char or string, got {}", other.type_label()))),
                             (other, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", other.type_label()))),
                         }
+                    };
+                    let parts = match parts {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
                     };
                     wreg!(dst, Value::Array(Rc::new(Items::from(parts))));
                 }
@@ -3398,10 +3400,9 @@ impl<W: Write> VM<W> {
                             (o, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", o.type_label()))),
                         }
                     };
-                    let parts: Vec<String> = match &sep_owned {
-                        Value::Char(c) => s_owned.split(*c).map(str::to_string).collect(),
-                        Value::String(sep_s) => s_owned.split(sep_s.as_str()).map(str::to_string).collect(),
-                        _ => unreachable!(),
+                    let parts = match split_parts(&s_owned, &sep_owned) {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
                     };
                     // The split first, then the function — the tree-walker's order.
                     if !matches!(callable, Value::Function(..) | Value::Closure(..)) {
@@ -3414,6 +3415,9 @@ impl<W: Write> VM<W> {
                             match self.call_callable(&callable, [v], program) {
                                 Ok(r) => results.push(r),
                                 Err(e) => break 'calls Err(e),
+                            }
+                            if let Err(m) = zymbol_common::memory::within(results.len()) {
+                                break 'calls Err(VmError::Generic(m));
                             }
                         }
                         Ok(())
@@ -3435,10 +3439,9 @@ impl<W: Write> VM<W> {
                             (o, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", o.type_label()))),
                         }
                     };
-                    let parts: Vec<String> = match &sep_owned {
-                        Value::Char(c) => s_owned.split(*c).map(str::to_string).collect(),
-                        Value::String(sep_s) => s_owned.split(sep_s.as_str()).map(str::to_string).collect(),
-                        _ => unreachable!(),
+                    let parts = match split_parts(&s_owned, &sep_owned) {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
                     };
                     // The split first, then the function — the tree-walker's order.
                     if !matches!(callable, Value::Function(..) | Value::Closure(..)) {
@@ -3451,7 +3454,12 @@ impl<W: Write> VM<W> {
                             match self.call_callable(&callable, [v.clone()], program) {
                                 // A predicate answers a Bool, and no truthiness stands
                                 // in for one (GLB-080, as the sort comparator, GLB-024).
-                                Ok(Value::Bool(true)) => results.push(v),
+                                Ok(Value::Bool(true)) => {
+                                    results.push(v);
+                                    if let Err(m) = zymbol_common::memory::within(results.len()) {
+                                        break 'calls Err(VmError::Generic(m));
+                                    }
+                                }
                                 Ok(Value::Bool(false)) => {}
                                 Ok(other) => break 'calls Err(VmError::TypeMsg(format!(
                                     "filter lambda must return boolean, got {}", other.type_label()))),
@@ -3478,10 +3486,9 @@ impl<W: Write> VM<W> {
                             (o, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", o.type_label()))),
                         }
                     };
-                    let parts: Vec<String> = match &sep_owned {
-                        Value::Char(c) => s_owned.split(*c).map(str::to_string).collect(),
-                        Value::String(sep_s) => s_owned.split(sep_s.as_str()).map(str::to_string).collect(),
-                        _ => unreachable!(),
+                    let parts = match split_parts(&s_owned, &sep_owned) {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
                     };
                     // The split first, then the function — the tree-walker's order.
                     if !matches!(callable, Value::Function(..) | Value::Closure(..)) {
@@ -5931,4 +5938,37 @@ fn vm_natural_unordered(items: &[Value]) -> Option<(&Value, &Value)> {
         }
     }
     None
+}
+
+/// The parts of `s` cut by `sep` (a Char or a String, checked by the caller),
+/// for the fused split instructions. It looks for the pending `##Memory` as it
+/// goes and gives up with its message (D-35), as `StrSplit` does.
+fn split_parts(s: &ZyStr, sep: &Value) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut push = |p: &str| -> Result<(), String> {
+        out.push(p.to_string());
+        zymbol_common::memory::within(out.len())
+    };
+    match sep {
+        Value::Char(c) => s.split(*c).try_for_each(&mut push)?,
+        Value::String(sep_s) => s.split(sep_s.as_str()).try_for_each(&mut push)?,
+        _ => unreachable!("the caller checked the delimiter"),
+    }
+    Ok(out)
+}
+
+/// `$/` as values: each part a `ZyStr`, looking for the pending `##Memory` as
+/// it goes, as [`split_parts`] does.
+fn split_values(s: &ZyStr, sep: &Value) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut push = |p: &str| -> Result<(), String> {
+        out.push(Value::String(ZyStr::from_str_ref(p)));
+        zymbol_common::memory::within(out.len())
+    };
+    match sep {
+        Value::Char(c) => s.split(*c).try_for_each(&mut push)?,
+        Value::String(sep_s) => s.split(sep_s.as_str()).try_for_each(&mut push)?,
+        _ => unreachable!("the caller checked the delimiter"),
+    }
+    Ok(out)
 }

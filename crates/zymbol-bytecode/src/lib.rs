@@ -677,6 +677,8 @@ pub mod builtins {
     pub const IO_MKDIR:      u16 = 306;
     pub const IO_READ_BYTES:  u16 = 307;
     pub const IO_WRITE_BYTES: u16 = 308;
+    pub const IO_READ_LINES:    u16 = 309;
+    pub const IO_READ_BYTES_AT: u16 = 310;
     // std/net functions
     pub const NET_GET:       u16 = 400;
     pub const NET_POST:      u16 = 401;
