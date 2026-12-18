@@ -18,7 +18,9 @@
 //!   The process's own wall is the tightest of every cgroup v2 limit between
 //!   its group and the root —
 //!   `memory.max − (memory.current − inactive_file)`, since the kernel reclaims
-//!   inactive page cache before it kills anything — and of `ulimit -v` and
+//!   inactive page cache before it kills anything, crediting no more of that
+//!   cache than `memory.current` holds besides the program's own resident
+//!   memory (GLB-159: `memory.stat` is flushed lazily) — and of `ulimit -v` and
 //!   `ulimit -d` (`RLIMIT_AS` against `VmSize`, `RLIMIT_DATA` against
 //!   `VmData`). A cgroup is the program's box, not the host: the kernel kills
 //!   inside it, never outside, so the host's reserve is not taken out of it.
@@ -349,6 +351,20 @@ mod linux {
         }
     }
 
+    /// A cgroup's room for this program: its limit, less what it holds that the
+    /// kernel cannot reclaim. Inactive page cache is reclaimable; but
+    /// `memory.stat` is flushed lazily, and `inactive_file` read while the
+    /// program grows can still count cache the kernel has already reclaimed to
+    /// make room for it — the guard then saw room that was not there, and the
+    /// kernel killed the program (GLB-159). The credit is never more than what
+    /// `memory.current` holds besides the program's own resident memory: both
+    /// are exact, and the page cache charged to the group fits in that
+    /// difference.
+    pub(super) fn cgroup_room(max: u64, current: u64, inactive_file: u64, resident: u64) -> u64 {
+        let reclaimable = inactive_file.min(current.saturating_sub(resident));
+        max.saturating_sub(current.saturating_sub(reclaimable))
+    }
+
     pub(super) fn read(swap: bool) -> Option<Reading> {
         let mut buf = [0u8; 8192];
         let n = slurp(c"/proc/meminfo", &mut buf)?;
@@ -365,6 +381,15 @@ mod linux {
             available = available.saturating_sub(paid_with_swap(t - f, monotonic_ns()));
         }
 
+        let page = PAGE.get().copied().unwrap_or(4096);
+        let resident = slurp(c"/proc/self/statm", &mut buf)
+            .and_then(|n| {
+                let s = &buf[..n];
+                let sp = s.iter().position(|&b| b == b' ')?;
+                number(&s[sp..])
+            })
+            .map_or(0, |pages| pages.saturating_mul(page));
+
         // The process's own wall: the tightest cgroup, then the rlimits.
         let (mut own_limit, mut own_room) = (0u64, u64::MAX);
         for g in GROUPS.get().map(Vec::as_slice).unwrap_or(&[]) {
@@ -375,21 +400,12 @@ mod linux {
             let Some(max) = number(&buf[..n]) else { continue };
             let current = slurp(&g.current, &mut buf).and_then(|n| number(&buf[..n])).unwrap_or(0);
             let inactive = slurp(&g.stat, &mut buf).and_then(|n| field(&buf[..n], b"inactive_file ")).unwrap_or(0);
-            let room = max.saturating_sub(current.saturating_sub(inactive));
+            let room = cgroup_room(max, current, inactive, resident);
             if room < own_room {
                 own_room = room;
                 own_limit = max;
             }
         }
-
-        let page = PAGE.get().copied().unwrap_or(4096);
-        let resident = slurp(c"/proc/self/statm", &mut buf)
-            .and_then(|n| {
-                let s = &buf[..n];
-                let sp = s.iter().position(|&b| b == b' ')?;
-                number(&s[sp..])
-            })
-            .map_or(0, |pages| pages.saturating_mul(page));
 
         // `ulimit -v` and `ulimit -d`: limits on this process alone.
         let mut status_len = None;
@@ -429,6 +445,22 @@ mod linux {
             assert_eq!(field(t, b"MemTotal:"), Some(15756332));
             assert_eq!(field(t, b"SwapFree:"), None);
             assert_eq!(field(b"anon 5\ninactive_file 4096\n", b"inactive_file "), Some(4096));
+        }
+
+        #[test]
+        fn a_stale_inactive_file_cannot_lend_room_the_group_does_not_hold() {
+            const M: u64 = 1 << 20;
+            // The file read back is still page cache: 256 MiB the kernel can reclaim.
+            assert_eq!(cgroup_room(1024 * M, 900 * M, 256 * M, 644 * M), 380 * M);
+            // The cut has grown the program to 1000 MiB; the kernel reclaimed the
+            // cache to make room for it, but memory.stat still says 256 MiB of it.
+            // Only 24 MiB are left, not 280.
+            assert_eq!(cgroup_room(1024 * M, 1000 * M, 256 * M, 1000 * M), 24 * M);
+            // A program that reads many files, small itself: the cache is credited.
+            assert_eq!(cgroup_room(1024 * M, 1000 * M, 900 * M, 50 * M), 924 * M);
+            // Pages charged elsewhere before it moved in: no credit, never a wrap.
+            assert_eq!(cgroup_room(1024 * M, 100 * M, 80 * M, 300 * M), 924 * M);
+            assert_eq!(cgroup_room(1024 * M, 2048 * M, 0, 0), 0);
         }
 
         #[test]
