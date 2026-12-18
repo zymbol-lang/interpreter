@@ -336,19 +336,20 @@ jobs:
           url=https://github.com/zymbol-lang/zyquality.git
           git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null || git clone --depth 1 "$url" "$DEST"
 
-      # Traced (memory.stat read every 20 ms), p11 was caught 28 times of 28;
-      # in the battery, untraced, the VM's was killed 12 times of 13. An A/B:
-      # the same trace reading memory.current alone, then memory.stat too.
-      - name: Trace, A/B on reading memory.stat
+      # The A/B of 2026-12-18: traced reading memory.current alone, p11 was
+      # killed 10 times of 10 at 0.6–1.0 s; reading memory.stat too, caught 8 of
+      # 8. p11c leaves a mark after each stage: which one was it killed in.
+      - name: The stage p11 is killed in
         env:
           ZYQ_STRESS: 'yes'
           PT: '300'
           ZYQ_STRESS_OUT: ${{ runner.temp }}/trace
         run: |
           t="python3 -u $RUNNER_TEMP/zyquality/stress/trace.py"
-          for i in 1 2 3 4; do
-            ZYQ_TRACE_STAT=0 $t --vm p11_file_lines.zy 1G | grep -E '^── |says:'
-            ZYQ_TRACE_STAT=1 $t --vm p11_file_lines.zy 1G | grep -E '^── |says:|lowest'
+          d="$RUNNER_TEMP/trace"
+          for run in "0 --vm" "0 --vm" "0 --vm" "0 --tw" "1 --vm"; do
+            set -- $run
+            ZYQ_TRACE_STAT=$1 $t "$2" p11c_file_lines_staged.zy 1G
+            echo "   marks: $(cd "$d" && ls stage_* 2>/dev/null | tr '\n' ' ')"
+            rm -f "$d"/stage_* "$d"/lines.txt
           done
-          ZYQ_TRACE_STAT=0 $t --tw p11_file_lines.zy 1G | grep -E '^── |says:'
-          ZYQ_TRACE_STAT=0 $t --vm p11b_file_lines_synced.zy 1G | grep -E '^── |says:'
