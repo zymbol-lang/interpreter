@@ -336,48 +336,19 @@ jobs:
           url=https://github.com/zymbol-lang/zyquality.git
           git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null || git clone --depth 1 "$url" "$DEST"
 
-      - name: Trace
+      # Traced (memory.stat read every 20 ms), p11 was caught 28 times of 28;
+      # in the battery, untraced, the VM's was killed 12 times of 13. An A/B:
+      # the same trace reading memory.current alone, then memory.stat too.
+      - name: Trace, A/B on reading memory.stat
         env:
           ZYQ_STRESS: 'yes'
           PT: '300'
           ZYQ_STRESS_OUT: ${{ runner.temp }}/trace
         run: |
           t="python3 -u $RUNNER_TEMP/zyquality/stress/trace.py"
-          cat /proc/sys/vm/dirty_ratio /proc/sys/vm/dirty_background_ratio /proc/sys/vm/dirty_expire_centisecs
-          for i in 1 2 3; do $t --vm p11_file_lines.zy 1G; done
-          $t --tw p11_file_lines.zy 1G
-          for i in 1 2; do $t --vm p11b_file_lines_synced.zy 1G; done
-          $t --tw p11b_file_lines_synced.zy 1G
-
-      # The battery killed p11 where the trace above did not: there the disk
-      # was still busy with the swap of the groups before it. Here a writer
-      # keeps it busy, so the file's pages wait longer to be written out.
-      - name: Trace, with the disk kept busy
-        env:
-          ZYQ_STRESS: 'yes'
-          PT: '300'
-          ZYQ_STRESS_OUT: ${{ runner.temp }}/trace
-        run: |
-          t="python3 -u $RUNNER_TEMP/zyquality/stress/trace.py"
-          ( while true; do dd if=/dev/zero of="$RUNNER_TEMP/busy" bs=1M count=4000 conv=fsync status=none; done ) & w=$!
-          trap 'kill $w 2>/dev/null; pkill -x dd; rm -f "$RUNNER_TEMP/busy"' EXIT
-          timeout 5 tail -f /dev/null || true
-          for i in 1 2 3; do $t --vm p11_file_lines.zy 1G; done
-          for i in 1 2; do $t --tw p11_file_lines.zy 1G; done
-          for i in 1 2; do $t --vm p11b_file_lines_synced.zy 1G; done
-
-      # Traced alone, p11 is caught every time; in the battery it was killed in
-      # 7 samples of 8. Which group before it does that: the cgroup group alone,
-      # then after `files`, then after `swap`, each in a directory of its own.
-      - name: Which group before p11 gets it killed
-        env:
-          ZYQ_STRESS: 'yes'
-          PT: '300'
-          ZYQ_STRESS_CG: sudo -n systemd-run --scope -q -p MemoryMax=1G -p MemorySwapMax=0
-        run: |
-          r="$RUNNER_TEMP/zyquality/stress/run.sh"
-          for groups in "cgroup" "cgroup" "files cgroup" "swap cgroup" "defaults cgroup"; do
-            echo "════ $groups"
-            ZYQ_STRESS_OUT="$RUNNER_TEMP/bisect-${groups// /-}-$RANDOM" "$r" $groups 2>&1 \
-              | grep -E '^(cg_|swap_|read_huge|split|tw_split|vm_p)|verdict' || true
+          for i in 1 2 3 4; do
+            ZYQ_TRACE_STAT=0 $t --vm p11_file_lines.zy 1G | grep -E '^── |says:'
+            ZYQ_TRACE_STAT=1 $t --vm p11_file_lines.zy 1G | grep -E '^── |says:|lowest'
           done
+          ZYQ_TRACE_STAT=0 $t --tw p11_file_lines.zy 1G | grep -E '^── |says:'
+          ZYQ_TRACE_STAT=0 $t --vm p11b_file_lines_synced.zy 1G | grep -E '^── |says:'
