@@ -1,0 +1,132 @@
+name: Stress
+
+# The memory guard (D-35, zymbol-design/MEMORY_LIMITS.md) against a machine's last
+# byte, on machines nobody works on. zyquality/stress/ grows programs without end,
+# uncapped, and asks whether the guard stops them before the machine stops; it
+# is never part of the gate, because a gate that took the machine running it to
+# the edge of its memory could not run where anybody works. A GitHub runner is a
+# throwaway machine with a kernel of its own: the worst a failed guard can do
+# here is lose the runner.
+#
+# It runs on a push whose message carries `[stress]` — a workflow started by hand
+# must already be on the default branch, and the work happens on version
+# branches — or by hand once it is on `main`. Every other push skips it without
+# taking a runner.
+#
+# Exit status of the battery: 0 no probe failed, 1 one did, 2 could not run.
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: 'Groups of zyquality/stress/run.sh (all = every group but admin)'
+        default: 'all admin'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }} ${{ matrix.libc }}
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[stress]')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc: the binary of the .deb, .rpm and .pkg.tar.zst
+          - { arch: x86_64,  libc: glibc, runner: ubuntu-24.04,     target: x86_64-unknown-linux-gnu }
+          - { arch: aarch64, libc: glibc, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          # musl: the static binary of the release, with mimalloc (GLB-134) under the guard
+          - { arch: x86_64,  libc: musl,  runner: ubuntu-24.04,     target: x86_64-unknown-linux-musl }
+          - { arch: aarch64, libc: musl,  runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: musl-tools
+        if: matrix.libc == 'musl'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build zymbol (${{ matrix.target }})
+        env:
+          RUSTFLAGS: ${{ matrix.libc == 'musl' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          cargo build --release -p zymbol-cli --target ${{ matrix.target }}
+          bin=target/${{ matrix.target }}/release/zymbol
+          file "$bin"
+          "$bin" --version
+          echo "ZYMBOL_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+
+      # THIS branch of zyquality when it has one, its default branch otherwise:
+      # the same rule as the gate.
+      - name: The battery (zyquality/stress)
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DEST: ${{ runner.temp }}/zyquality
+        run: |
+          url=https://github.com/zymbol-lang/zyquality.git
+          if git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null; then
+            echo "  zyquality@$BRANCH"
+          else
+            git clone --depth 1 "$url" "$DEST"
+            echo "  zyquality@(default)"
+          fi
+
+      - name: The machine
+        run: |
+          uname -a
+          nproc
+          free -m
+          cat /proc/swaps
+          echo "cgroup: $(stat -fc %T /sys/fs/cgroup)  $(cat /sys/fs/cgroup/cgroup.controllers)"
+          echo "overcommit: $(cat /proc/sys/vm/overcommit_memory)"
+          df -h "$RUNNER_TEMP" | tail -1
+
+      # PT 600: a runner's core is slower than the workstation's, and the
+      # tree-walker needed 900 on the Pi. Each probe still ends by itself.
+      - name: Run the battery
+        env:
+          ZYQ_STRESS: 'yes'
+          PT: '600'
+          ZYQ_STRESS_OUT: ${{ runner.temp }}/stress
+          ZYQ_STRESS_CG: sudo -n systemd-run --scope -q -p MemoryMax=1G -p MemorySwapMax=0
+          GROUPS_TO_RUN: ${{ inputs.groups || 'all admin' }}
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2086
+          "$RUNNER_TEMP/zyquality/stress/run.sh" $GROUPS_TO_RUN 2>&1 | tee "$RUNNER_TEMP/stress.log"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Stress — Linux ${{ matrix.arch }} ${{ matrix.libc }}"
+            echo '```'
+            sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/stress.log" 2>/dev/null \
+              | grep -E '^(stress:|── |[a-z0-9_]+ +(rc=|ok|FAILED)|  (FAILED|KNOWN|SLOW) |verdict|watchdog:|kernel oom|Mem:|Swap:)' || echo 'no log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stress-linux-${{ matrix.arch }}-${{ matrix.libc }}
+          path: |
+            ${{ runner.temp }}/stress.log
+            ${{ runner.temp }}/stress/*.log
+            ${{ runner.temp }}/stress/results.tsv
+          if-no-files-found: warn
+          retention-days: 30
