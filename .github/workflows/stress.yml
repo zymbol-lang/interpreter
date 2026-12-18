@@ -138,14 +138,22 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # One group a job: on 2026-12-18 the whole battery on one macOS runner lost
+  # the runner after 2 h 07 min with no log at all. Each group on a runner of
+  # its own names the one that takes a machine down.
   macos:
-    name: macOS arm64
+    name: macOS arm64 ${{ matrix.group }}
     if: >-
       github.event_name == 'workflow_dispatch' ||
       contains(github.event.head_commit.message, '[stress]') ||
       contains(github.event.head_commit.message, '[stress:macos]')
     runs-on: macos-15
-    timeout-minutes: 300
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        group: [defaults, engines, deep, swap, reserve0, max, concurrent, doubling, files, admin]
     defaults:
       run:
         shell: bash
@@ -190,9 +198,9 @@ jobs:
       - name: Run the battery
         env:
           ZYQ_STRESS: 'yes'
-          PT: '600'
+          PT: '300'
           ZYQ_STRESS_OUT: ${{ runner.temp }}/stress
-          GROUPS_TO_RUN: ${{ inputs.groups || 'all admin' }}
+          GROUPS_TO_RUN: ${{ matrix.group }}
         run: |
           set -o pipefail
           # shellcheck disable=SC2086
@@ -202,7 +210,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## Stress — macOS arm64"
+            echo "## Stress — macOS arm64 ${{ matrix.group }}"
             echo '```'
             grep -E '^(stress:|  RAM|── |[a-z0-9_]+ +(rc=|ok|FAILED)|  (FAILED|KNOWN|SLOW) |verdict|watchdog:|.*WATCHDOG)' "$RUNNER_TEMP/stress.log" 2>/dev/null || echo 'no log'
             echo '```'
@@ -212,7 +220,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: stress-macos-arm64
+          name: stress-macos-arm64-${{ matrix.group }}
           path: |
             ${{ runner.temp }}/stress.log
             ${{ runner.temp }}/stress/*.log
