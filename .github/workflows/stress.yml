@@ -303,3 +303,48 @@ jobs:
             ${{ runner.temp }}/stress/results.tsv
           if-no-files-found: warn
           retention-days: 30
+
+  # What the kernel and the guard each saw when a probe was killed inside a
+  # cgroup: zyquality/stress/trace.py reads the scope's memory.stat every 20 ms.
+  # Only on its own mark; never with the others.
+  trace:
+    name: trace ${{ matrix.arch }}
+    if: contains(github.event.head_commit.message, '[stress:trace]')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build zymbol
+        run: |
+          cargo build --release -p zymbol-cli
+          echo "ZYMBOL_BIN=$PWD/target/release/zymbol" >> "$GITHUB_ENV"
+
+      - name: The battery (zyquality/stress)
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DEST: ${{ runner.temp }}/zyquality
+        run: |
+          url=https://github.com/zymbol-lang/zyquality.git
+          git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null || git clone --depth 1 "$url" "$DEST"
+
+      - name: Trace
+        env:
+          ZYQ_STRESS: 'yes'
+          PT: '300'
+          ZYQ_STRESS_OUT: ${{ runner.temp }}/trace
+        run: |
+          t="python3 -u $RUNNER_TEMP/zyquality/stress/trace.py"
+          cat /proc/sys/vm/dirty_ratio /proc/sys/vm/dirty_background_ratio /proc/sys/vm/dirty_expire_centisecs
+          for i in 1 2 3; do $t --vm p11_file_lines.zy 1G; done
+          $t --tw p11_file_lines.zy 1G
+          for i in 1 2; do $t --vm p11b_file_lines_synced.zy 1G; done
+          $t --tw p11b_file_lines_synced.zy 1G
