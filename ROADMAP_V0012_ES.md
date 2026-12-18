@@ -125,3 +125,40 @@ Lo comprobado el 2026-11-22 lleva esa fecha. Las filas de `ZyDDT/PENDIENTES.md` 
 | GAP-ZET-002 | Leer un archivo por partes, con la memoria acotada. **Hecho** el 2026-12-17 (D-36), con GLB-156, -157 y -158 | `ZyOpenAI/ZyETL/HALLAZGOS.md` |
 | `web/plan_zywasm32.md` | El playground sobre la VM wasm32 (8–9 días, sin empezar), ahora que `zymbol_vm.js` es el motor por defecto | `web/plan_zywasm32.md` |
 | wasm64 | Las pruebas sobre wasm64, que el autor dejó «para luego» | `ROADMAP_V0011_ES.md` § 3.4 |
+
+### E. De la batería de D-35 en los runners de GitHub (2026-12-18)
+
+La batería `zyquality/stress/` corrió la noche del 2026-12-17 en los runners de GitHub
+(`.github/workflows/stress.yml`): Linux x86_64 y aarch64, con glibc y con musl, dos muestras de
+cada uno, macOS arm64, un grupo por runner, y Windows x86_64, con su Job Object. El archivo del administrador (`admin`) se cumple en
+todos; GLB-159 (la caché sucia de un cgroup contada como espacio) se encontró y se corrigió esa
+noche. Quedan dos preguntas.
+
+**GLB-160 — en macOS, la pared del sistema no detiene a un programa que crece.** p7 creció hasta
+el tope con la swap en +21,8 GB; p5 y p8 los mató el sistema; ninguna de 32 copias concurrentes se
+capturó; ocho programas duplicándose tumbaron el runner. `kern.memorystatus_level` no bajó nunca de
+un tercio de la memoria. La pared propia, las peticiones grandes y el archivo del administrador sí
+funcionan. Las opciones (A: descontar la swap pagada como en Linux; B: leer
+`kern.memorystatus_vm_pressure_level`; **C, recomendada: las dos**; D: límite conocido de la alpha
+y C en la v0.0.13) están en la ficha, `ZyDDT/HALLAZGOS/GLOBAL.md`.
+
+**`swap = true` en Linux (y en Windows).**
+
+Con la swap contada, la RAM llega casi a cero antes de que la swap la alivie. Los runners tienen
+16 GiB de RAM y 3 GiB de swap en disco. Con la swap contada, el vigilante suma la swap libre a lo
+disponible y deja crecer el programa hasta que la RAM sola cae a 50–150 MiB: el kernel saca
+páginas a disco más despacio de lo que el programa crece. De las 16 sondas del grupo `swap`, el
+vigilante de la batería (que mata bajo 150 MiB durante 3 s) mató 12 y 4 terminaron en `##Memory`;
+el kernel no mató ninguna. En la estación de trabajo (16 GiB de swap en NVMe) no pasó; en la Pi la
+swap es zram, que no cuenta. En Windows (la memoria comprometida, con la swap contada) `swap_p8`
+se capturó, pero con la memoria disponible en 5 MiB.
+
+| Opción | Qué es | Contra |
+|---|---|---|
+| A | Dejarlo: `swap = true` lo pide el administrador, y M-4 lo documenta como «la swap libre cuenta» | una máquina con poca swap o un disco lento queda al borde; el kernel no mató, pero el sistema se arrastra |
+| **B** (recomendada) | Con la swap contada, todo sigue igual y **además** hay un `##Memory` cuando la RAM sola quedaría bajo la mitad de la reserva: la swap cuenta mientras el kernel alcance a usarla | un programa que el administrador quería dejar crecer en swap se detiene antes si el kernel no alcanza a sacar páginas |
+| C | Contar sólo la swap que el kernel ya demostró absorber (lo que creció en la racha en curso, como `paid_with_swap` al revés) | más estado en el vigilante; difícil de explicar |
+
+Programa de control: `ZYMBOL_MEMORY_SWAP=true zymbol run zyquality/stress/probes/p7_random_blocks.zy`
+en una máquina con 3 GiB de swap en disco; hoy deja la RAM en 50–150 MiB; con B terminaría en
+`##Memory` antes de que la RAM sola baje de la mitad de la reserva (unos 800 MiB en un runner).

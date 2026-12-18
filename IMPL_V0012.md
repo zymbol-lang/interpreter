@@ -156,6 +156,15 @@ did; the program's own wall keeps a hard margin of two readings) and GLB-158 (`$
 raised a pending `##Memory`; an operation that builds millions of values now checks every
 1 024). The battery is `zyquality/stress/`, with its groups `files` and `cgroup`.
 
+**On GitHub's runners** (2026-12-17 to 18, at the author's request): the battery runs there
+from `.github/workflows/stress.yml` — Linux x86_64 and aarch64 with glibc and musl, macOS arm64,
+Windows x86_64 — on throwaway machines with a kernel of their own, so nothing is held back. The
+administrator's file holds on every one. It found **GLB-159**: inside a cgroup the guard counted
+the dirty page cache of a file just written as room, and the kernel killed the program in every
+Linux sample; only clean cache is credited now (`2e8eea4`), and the cgroup group is clean on all
+four builds. Windows holds everywhere, its Job Object included. On macOS the system's wall does
+not hold (**GLB-160**, open); the program's own wall does.
+
 ### Decided here, built in v0.0.13
 
 - **D-32**, `std/proc` (DIS-ZYE-005): start another program and talk to it while it runs,
@@ -172,7 +181,7 @@ raised a pending `##Memory`; an operation that builds millions of values now che
 | This document | Part I checked against the branch, Verification re-run in a fresh clone | drafted; measured in the working checkouts |
 | To decide | IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2 "…"`), GAP-VMJS-001 (`<<` inside a `$^` comparator, in the browser), IDEA-TET-007 (type symbols of `#?` in an expression) | open; each one the author's |
 | Installers | `packaging/verify/run-local.sh --scope full`, and a rehearsal of the release workflows from the branch against a draft release | not run. The rehearsal is also the first run of the new `upload-artifact@v7` and `download-artifact@v8`, which only the release workflows use |
-| D-35 off Linux | the Windows and macOS readers were compiled, not run; the Pi's `/etc/zymbol/zymbol.toml` needs the author's `sudo` | open |
+| D-35 off Linux | run on GitHub's runners on 2026-12-18: Windows holds, its Job Object and the administrator's file included; **macOS's system wall does not (GLB-160)**; the administrator's file holds on every runner, the Pi's still needs the author's `sudo` | **to decide**: GLB-160 (A–D, C recommended) and `swap = true` (A–C, B recommended), `ROADMAP_V0012_ES.md` § E |
 | The Cloudflare Worker | `Accept: text/markdown` still answers HTML | the author deploys it (`npx wrangler deploy`) |
 | User documents | review markers (`> **Revisado para …`) in 53 documents, and `zymbol.js`'s header log | deferred by the author on 2026-10-31: each is read before it is stamped |
 | Manuals | the 51 languages, from the v0.0.11 ones plus this version's changes | when the author says the version is ready |
