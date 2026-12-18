@@ -48,7 +48,25 @@ pub struct Reading {
     pub own_limit: u64,
     /// What that limit still allows this process.
     pub own_room: u64,
+    /// The RAM alone the system can still give, with no swap added: the same
+    /// as `available` when the swap does not count. With it counted, a program
+    /// is warned before the RAM alone falls under half the reserve: the kernel
+    /// writes pages out more slowly than a program grows, and on GitHub's
+    /// runners the RAM fell to 50–150 MiB with 2 GiB of swap still free
+    /// (2026-12-18).
+    pub ram: u64,
+    /// What the system itself says of its memory, where it says it (macOS's
+    /// pressure level): [`PRESSURE_NONE`], [`PRESSURE_WARN`] or
+    /// [`PRESSURE_CRITICAL`].
+    pub pressure: u8,
 }
+
+/// The system reports no pressure, or has no such report.
+pub const PRESSURE_NONE: u8 = 0;
+/// The system warns of memory pressure: a `##Memory`, whatever the count says.
+pub const PRESSURE_WARN: u8 = 1;
+/// The system reports critical pressure: the program stops.
+pub const PRESSURE_CRITICAL: u8 = 2;
 
 /// Reads the system. `swap`: whether free swap counts as available. Must not
 /// allocate — it runs inside the allocator.
@@ -93,6 +111,21 @@ enum Cause {
     System = 0,
     /// The process's own: the policy's `max`, a cgroup, `ulimit`, a job's limit.
     Max = 1,
+    /// The RAM alone, with the swap counted: under half the reserve.
+    Ram = 2,
+    /// The system's own report of pressure (macOS).
+    Pressure = 3,
+}
+
+impl Cause {
+    fn from_u8(c: u8) -> Cause {
+        match c {
+            1 => Cause::Max,
+            2 => Cause::Ram,
+            3 => Cause::Pressure,
+            _ => Cause::System,
+        }
+    }
 }
 
 /// What a request would do to the lines.
@@ -186,6 +219,35 @@ fn own_wall(r: &Reading, max: u64) -> Option<(u64, u64)> {
 /// margin would be left ([`own_band`]), hard under that margin ([`own_hard`]).
 /// The worse of the two decides.
 fn judge(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
+    let walls = walls(r, reserve, max, bytes);
+    if let Verdict::Hard { .. } = walls {
+        return walls;
+    }
+    // The system's own word, where it gives one (macOS): it kills on it, with
+    // its count of what is available still high (GLB-160).
+    let left = r.available.saturating_sub(bytes);
+    match r.pressure {
+        PRESSURE_CRITICAL => return Verdict::Hard { left, cause: Cause::Pressure, limit: 0 },
+        PRESSURE_WARN if walls == Verdict::Grant => {
+            return Verdict::Soft { left, cause: Cause::Pressure, limit: 0, next: 0 };
+        }
+        _ => {}
+    }
+    // With the swap counted, the RAM alone: a `##Memory` under half the
+    // reserve, never a stop — the swap still counts, as long as the kernel
+    // keeps up with it.
+    if r.ram < r.available && walls == Verdict::Grant {
+        if let Verdict::Soft { left, .. } | Verdict::Hard { left, .. } =
+            band(r.ram, reserve / 2, 0, bytes, Cause::Ram, 0)
+        {
+            return Verdict::Soft { left, cause: Cause::Ram, limit: 0, next: 0 };
+        }
+    }
+    walls
+}
+
+/// The two walls by their counts: the system's and the process's own.
+fn walls(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
     let system = band(r.available, reserve, reserve / 2, bytes, Cause::System, 0);
     let Some((limit, room)) = own_wall(r, max) else { return system };
     let own = band(room, own_band(limit), own_hard(limit), bytes, Cause::Max, limit);
@@ -321,7 +383,7 @@ pub fn take_pending() -> Option<String> {
     if !PENDING.swap(false, Relaxed) {
         return None;
     }
-    let cause = if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 { Cause::Max } else { Cause::System };
+    let cause = Cause::from_u8(PENDING_CAUSE.load(Relaxed));
     let next = PENDING_NEXT.load(Relaxed);
     let requested = if next == 0 { Requested::Nothing } else { Requested::Next(next) };
     Some(message(requested, PENDING_LEFT.load(Relaxed), cause, PENDING_LIMIT.load(Relaxed)))
@@ -429,6 +491,22 @@ fn message(requested: Requested, left: u64, cause: Cause, limit: u64) -> String 
         (Cause::Max, Requested::Nothing) => format!(
             "out of memory: {} of the program's limit of {} is left",
             Size(left), Size(max)),
+        (Cause::Ram, Requested::Now(b)) => format!(
+            "out of memory: {} more would leave the RAM {}, under half the reserve of {}; the swap counts, but the system cannot write out pages that fast",
+            Size(b), Size(left), Size(reserve)),
+        (Cause::Ram, Requested::Next(b)) => format!(
+            "out of memory: the next step, {} more, would leave the RAM {}, under half the reserve of {}; the swap counts, but the system cannot write out pages that fast",
+            Size(b), Size(left), Size(reserve)),
+        (Cause::Ram, Requested::Nothing) => format!(
+            "out of memory: the RAM has {} left, under half the reserve of {}; the swap counts, but the system cannot write out pages that fast",
+            Size(left), Size(reserve)),
+        (Cause::Pressure, Requested::Now(b)) => format!(
+            "out of memory: {} more asked for while the system reports memory pressure",
+            Size(b)),
+        (Cause::Pressure, Requested::Next(b)) => format!(
+            "out of memory: the next step, {} more, asked for while the system reports memory pressure",
+            Size(b)),
+        (Cause::Pressure, Requested::Nothing) => "out of memory: the system reports memory pressure".to_string(),
     }
 }
 
@@ -449,6 +527,10 @@ pub fn refuse(bytes: usize) -> ! {
         fmt::write(&mut buf, format_args!(
             "error: out of memory: {} more would leave {} of the program's limit of {}, under its margin of {} — stopped\n",
             Size(bytes as u64), Size(left), Size(limit), Size(own_hard(limit))))
+    } else if PENDING_CAUSE.load(Relaxed) == Cause::Pressure as u8 {
+        fmt::write(&mut buf, format_args!(
+            "error: out of memory: {} more asked for while the system reports critical memory pressure — stopped\n",
+            Size(bytes as u64)))
     } else {
         fmt::write(&mut buf, format_args!(
             "error: out of memory: {} more would leave the system {}, under half the reserve of {} — stopped\n",
@@ -558,8 +640,41 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
 
+    #[test]
+    fn with_the_swap_counted_the_ram_alone_raises_under_half_the_reserve() {
+        // 10 GiB available with the swap counted, the RAM alone 500 MiB; reserve 800 MiB.
+        let with_swap = |ram| Reading { ram, ..r(10 * GIB, 0) };
+        assert_eq!(judge(&with_swap(500 * MIB), 800 * MIB, 0, 16 * MIB), Verdict::Grant);
+        assert_eq!(judge(&with_swap(300 * MIB), 800 * MIB, 0, 16 * MIB),
+            Verdict::Soft { left: 284 * MIB, cause: Cause::Ram, limit: 0, next: 0 });
+        // Never a stop: a request larger than the RAM alone is a `##Memory`.
+        assert_eq!(judge(&with_swap(300 * MIB), 800 * MIB, 0, GIB),
+            Verdict::Soft { left: 0, cause: Cause::Ram, limit: 0, next: 0 });
+        // The swap not counted: the RAM is what is available, and nothing changes.
+        assert_eq!(judge(&r(300 * MIB, 0), 800 * MIB, 0, 16 * MIB),
+            Verdict::Hard { left: 284 * MIB, cause: Cause::System, limit: 0 });
+        // A wall crossed by its count still decides first.
+        assert_eq!(judge(&Reading { ram: 100 * MIB, ..r(700 * MIB, 0) }, 800 * MIB, 0, 16 * MIB),
+            Verdict::Soft { left: 684 * MIB, cause: Cause::System, limit: 0, next: 0 });
+    }
+
+    #[test]
+    fn the_systems_own_word_on_pressure_is_heard_whatever_the_count() {
+        let pressed = |pressure| Reading { pressure, ..r(5 * GIB, 0) };
+        assert_eq!(judge(&pressed(PRESSURE_NONE), 716 * MIB, 0, 16 * MIB), Verdict::Grant);
+        assert_eq!(judge(&pressed(PRESSURE_WARN), 716 * MIB, 0, 16 * MIB),
+            Verdict::Soft { left: 5 * GIB - 16 * MIB, cause: Cause::Pressure, limit: 0, next: 0 });
+        assert_eq!(judge(&pressed(PRESSURE_CRITICAL), 716 * MIB, 0, 16 * MIB),
+            Verdict::Hard { left: 5 * GIB - 16 * MIB, cause: Cause::Pressure, limit: 0 });
+        // A count already over a hard line is that line's stop, and says why.
+        assert_eq!(judge(&Reading { pressure: PRESSURE_WARN, ..r(200 * MIB, 0) }, 716 * MIB, 0, 16 * MIB),
+            Verdict::Hard { left: 184 * MIB, cause: Cause::System, limit: 0 });
+        assert!(message(Requested::Nothing, 0, Cause::Pressure, 0).starts_with("out of memory"));
+        assert!(message(Requested::Now(MIB), 0, Cause::Ram, 0).starts_with("out of memory"));
+    }
+
     fn r(available: u64, resident: u64) -> Reading {
-        Reading { available, total: 8 * GIB, resident, own_limit: 0, own_room: 0 }
+        Reading { available, total: 8 * GIB, resident, own_limit: 0, own_room: 0, ram: available, pressure: PRESSURE_NONE }
     }
 
     #[test]

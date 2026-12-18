@@ -247,6 +247,16 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   0, and the guard reads the system every 16 MiB asked for: between two readings small
   requests reached `memory.max`, and the kernel's SIGKILL ended the program with no message (the desktop said *"an application was forcibly stopped"*). The
   margin is now two readings, 32 MiB.
+- **With the swap counted, the RAM alone still raises a `##Memory`** (decided by the author on
+  2026-12-18). The swap's free space counted as available, and the kernel writes pages out
+  more slowly than a program grows: the RAM fell to 50–150 MiB on GitHub's runners and to
+  19–27 MiB on a Raspberry Pi before the swap took any of it. A program is now warned when the
+  RAM alone would fall under half the reserve — never stopped for it: the swap still counts.
+- **macOS: the system's wall holds** (GLB-160, the author's option C). Its reader took
+  `kern.memorystatus_level`, which macOS keeps up by compressing pages and growing a swap with
+  no cap: on GitHub's runners a program pushed 21.8 GB into the swap and none of 32 concurrent
+  ones was stopped. The swap the system pays is taken out as on Linux, and the kernel's own
+  pressure level is read: a warning raises `##Memory`, critical pressure stops the program.
 - **Inside a cgroup, the guard no longer counts dirty page cache as room** (GLB-159). A
   cgroup's room was `memory.max − (memory.current − inactive_file)`, the kernel reclaiming
   inactive cache before it kills. A file of 256 MiB written and read straight back was still
