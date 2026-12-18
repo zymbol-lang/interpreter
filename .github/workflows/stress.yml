@@ -365,3 +365,19 @@ jobs:
           for i in 1 2 3; do $t --vm p11_file_lines.zy 1G; done
           for i in 1 2; do $t --tw p11_file_lines.zy 1G; done
           for i in 1 2; do $t --vm p11b_file_lines_synced.zy 1G; done
+
+      # Traced alone, p11 is caught every time; in the battery it was killed in
+      # 7 samples of 8. Which group before it does that: the cgroup group alone,
+      # then after `files`, then after `swap`, each in a directory of its own.
+      - name: Which group before p11 gets it killed
+        env:
+          ZYQ_STRESS: 'yes'
+          PT: '300'
+          ZYQ_STRESS_CG: sudo -n systemd-run --scope -q -p MemoryMax=1G -p MemorySwapMax=0
+        run: |
+          r="$RUNNER_TEMP/zyquality/stress/run.sh"
+          for groups in "cgroup" "cgroup" "files cgroup" "swap cgroup" "defaults cgroup"; do
+            echo "════ $groups"
+            ZYQ_STRESS_OUT="$RUNNER_TEMP/bisect-${groups// /-}-$RANDOM" "$r" $groups 2>&1 \
+              | grep -E '^(cg_|swap_|read_huge|split|tw_split|vm_p)|verdict' || true
+          done
