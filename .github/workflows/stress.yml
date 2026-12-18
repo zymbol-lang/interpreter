@@ -8,10 +8,14 @@ name: Stress
 # throwaway machine with a kernel of its own: the worst a failed guard can do
 # here is lose the runner.
 #
-# It runs on a push whose message carries `[stress]` — a workflow started by hand
-# must already be on the default branch, and the work happens on version
-# branches — or by hand once it is on `main`. Every other push skips it without
-# taking a runner.
+# It runs on a push whose message carries `[stress]` — every system — or
+# `[stress:linux]`, `[stress:macos]`, `[stress:windows]` — one; a workflow
+# started by hand must already be on the default branch, and the work happens on
+# version branches. Or by hand once it is on `main`. Every other push skips it
+# without taking a runner.
+#
+# Linux runs zyquality/stress/run.sh; macOS and Windows run stress/run.py, the
+# same probes and the same verdict where there is no /proc and no systemd-run.
 #
 # Exit status of the battery: 0 no probe failed, 1 one did, 2 could not run.
 
@@ -33,7 +37,10 @@ env:
 jobs:
   linux:
     name: Linux ${{ matrix.arch }} ${{ matrix.libc }}
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[stress]')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.head_commit.message, '[stress]') ||
+      contains(github.event.head_commit.message, '[stress:linux]')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     strategy:
@@ -124,6 +131,172 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: stress-linux-${{ matrix.arch }}-${{ matrix.libc }}
+          path: |
+            ${{ runner.temp }}/stress.log
+            ${{ runner.temp }}/stress/*.log
+            ${{ runner.temp }}/stress/results.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
+  macos:
+    name: macOS arm64
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.head_commit.message, '[stress]') ||
+      contains(github.event.head_commit.message, '[stress:macos]')
+    runs-on: macos-15
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Build zymbol
+        run: |
+          cargo build --release -p zymbol-cli
+          bin=target/release/zymbol
+          "$bin" --version
+          echo "ZYMBOL_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+
+      - name: The battery (zyquality/stress)
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DEST: ${{ runner.temp }}/zyquality
+        run: |
+          url=https://github.com/zymbol-lang/zyquality.git
+          if git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null; then
+            echo "  zyquality@$BRANCH"
+          else
+            git clone --depth 1 "$url" "$DEST"
+            echo "  zyquality@(default)"
+          fi
+
+      - name: The machine
+        run: |
+          uname -a
+          if [ "$RUNNER_OS" = macOS ]; then
+            sysctl hw.memsize hw.ncpu kern.memorystatus_level vm.swapusage
+          else
+            powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,TotalVisibleMemorySize,FreePhysicalMemory,TotalVirtualMemorySize,FreeVirtualMemory | Format-List; Get-CimInstance Win32_PageFileUsage | Format-List"
+          fi
+
+      - name: Run the battery
+        env:
+          ZYQ_STRESS: 'yes'
+          PT: '600'
+          ZYQ_STRESS_OUT: ${{ runner.temp }}/stress
+          GROUPS_TO_RUN: ${{ inputs.groups || 'all admin' }}
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2086
+          python -u "$RUNNER_TEMP/zyquality/stress/run.py" $GROUPS_TO_RUN 2>&1 | tee "$RUNNER_TEMP/stress.log"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Stress — macOS arm64"
+            echo '```'
+            grep -E '^(stress:|  RAM|── |[a-z0-9_]+ +(rc=|ok|FAILED)|  (FAILED|KNOWN|SLOW) |verdict|watchdog:|.*WATCHDOG)' "$RUNNER_TEMP/stress.log" 2>/dev/null || echo 'no log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stress-macos-arm64
+          path: |
+            ${{ runner.temp }}/stress.log
+            ${{ runner.temp }}/stress/*.log
+            ${{ runner.temp }}/stress/results.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
+  windows:
+    name: Windows x86_64
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.head_commit.message, '[stress]') ||
+      contains(github.event.head_commit.message, '[stress:windows]')
+    runs-on: windows-latest
+    timeout-minutes: 300
+    # job: each probe in a Job Object of 1 GiB per process, the cgroup of
+    # Windows; it binds the driver too, so it runs last
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Build zymbol
+        run: |
+          cargo build --release -p zymbol-cli
+          bin=target/release/zymbol.exe
+          "$bin" --version
+          echo "ZYMBOL_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+
+      - name: The battery (zyquality/stress)
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DEST: ${{ runner.temp }}/zyquality
+        run: |
+          url=https://github.com/zymbol-lang/zyquality.git
+          if git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null; then
+            echo "  zyquality@$BRANCH"
+          else
+            git clone --depth 1 "$url" "$DEST"
+            echo "  zyquality@(default)"
+          fi
+
+      - name: The machine
+        run: |
+          uname -a
+          if [ "$RUNNER_OS" = macOS ]; then
+            sysctl hw.memsize hw.ncpu kern.memorystatus_level vm.swapusage
+          else
+            powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,TotalVisibleMemorySize,FreePhysicalMemory,TotalVirtualMemorySize,FreeVirtualMemory | Format-List; Get-CimInstance Win32_PageFileUsage | Format-List"
+          fi
+
+      - name: Run the battery
+        env:
+          ZYQ_STRESS: 'yes'
+          PT: '600'
+          ZYQ_STRESS_OUT: ${{ runner.temp }}/stress
+          GROUPS_TO_RUN: ${{ inputs.groups || 'all admin job' }}
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2086
+          python -u "$RUNNER_TEMP/zyquality/stress/run.py" $GROUPS_TO_RUN 2>&1 | tee "$RUNNER_TEMP/stress.log"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Stress — Windows x86_64"
+            echo '```'
+            grep -E '^(stress:|  RAM|── |[a-z0-9_]+ +(rc=|ok|FAILED)|  (FAILED|KNOWN|SLOW) |verdict|watchdog:|.*WATCHDOG)' "$RUNNER_TEMP/stress.log" 2>/dev/null || echo 'no log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stress-windows-x86_64
           path: |
             ${{ runner.temp }}/stress.log
             ${{ runner.temp }}/stress/*.log
