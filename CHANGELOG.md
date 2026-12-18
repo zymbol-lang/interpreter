@@ -247,12 +247,14 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   0, and the guard reads the system every 16 MiB asked for: between two readings small
   requests reached `memory.max`, and the kernel's SIGKILL ended the program with no message (the desktop said *"an application was forcibly stopped"*). The
   margin is now two readings, 32 MiB.
-- **Inside a cgroup, the guard no longer counts page cache the kernel has already taken back**
-  (GLB-159). A cgroup's room was `memory.max − (memory.current − inactive_file)`, and the
-  kernel aggregates `memory.stat` lazily: while a program cut a file of 256 MiB into lines, the
-  kernel reclaimed the file's cache to make room for it, the guard still read it as there, and
-  the program was killed — on GitHub's runners, x86 and arm, 8 samples of 8. The cache credited
-  is now never more than what `memory.current` holds besides the program's own resident memory.
+- **Inside a cgroup, the guard no longer counts dirty page cache as room** (GLB-159). A
+  cgroup's room was `memory.max − (memory.current − inactive_file)`, the kernel reclaiming
+  inactive cache before it kills. A file of 256 MiB written and read straight back was still
+  dirty: the guard counted it as room, cutting it into lines grew into it, and the kernel,
+  unable to reclaim it before the disk had it, killed the program — on GitHub's runners, x86
+  and arm, glibc and musl, in every sample. Only clean cache is credited now (`inactive_file`
+  less `file_dirty` and `file_writeback`), and never more than `memory.current` holds besides
+  the program's own resident memory.
 - **One operation that builds millions of values raises the pending `##Memory` as it goes**
   (GLB-158). The engines raised one at a call and at the turn of a loop, and `$/` makes
   neither: 256 MiB of text cut into lines crossed the soft line and went on to the hard one,

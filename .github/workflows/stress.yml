@@ -336,16 +336,17 @@ jobs:
           url=https://github.com/zymbol-lang/zyquality.git
           git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null || git clone --depth 1 "$url" "$DEST"
 
-      # GLB-159: the guard credited a cgroup with page cache memory.stat still
-      # counted and the kernel had already reclaimed. Before the fix the cgroup
-      # group killed the VM's p11 5 times of 5 on each architecture, and p11
-      # traced reading memory.current alone was killed 10 times of 10.
+      # GLB-159: the guard credited a cgroup with page cache that was dirty — a
+      # file just written — and the kernel could not reclaim it in time. Before
+      # the fix the cgroup group killed p11 in every round on each architecture,
+      # and p11 traced reading memory.current alone was killed 10 times of 10.
       - name: GLB-159 — p11 in a cgroup, untraced
         env:
           ZYQ_STRESS: 'yes'
           PT: '300'
           ZYQ_STRESS_CG: sudo -n systemd-run --scope -q -p MemoryMax=1G -p MemorySwapMax=0
         run: |
+          set -o pipefail      # the default shell has none: without it a failed round read as passed
           r="$RUNNER_TEMP/zyquality/stress/run.sh"
           t="python3 -u $RUNNER_TEMP/zyquality/stress/trace.py"
           fails=0

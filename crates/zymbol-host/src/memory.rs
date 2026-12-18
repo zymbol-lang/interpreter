@@ -18,9 +18,10 @@
 //!   The process's own wall is the tightest of every cgroup v2 limit between
 //!   its group and the root —
 //!   `memory.max − (memory.current − inactive_file)`, since the kernel reclaims
-//!   inactive page cache before it kills anything, crediting no more of that
-//!   cache than `memory.current` holds besides the program's own resident
-//!   memory (GLB-159: `memory.stat` is flushed lazily) — and of `ulimit -v` and
+//!   inactive page cache before it kills anything — the clean part of it only
+//!   (less `file_dirty` and `file_writeback`), and no more than
+//!   `memory.current` holds besides the program's own resident memory
+//!   (GLB-159) — and of `ulimit -v` and
 //!   `ulimit -d` (`RLIMIT_AS` against `VmSize`, `RLIMIT_DATA` against
 //!   `VmData`). A cgroup is the program's box, not the host: the kernel kills
 //!   inside it, never outside, so the host's reserve is not taken out of it.
@@ -352,16 +353,16 @@ mod linux {
     }
 
     /// A cgroup's room for this program: its limit, less what it holds that the
-    /// kernel cannot reclaim. Inactive page cache is reclaimable; but
-    /// `memory.stat` is flushed lazily, and `inactive_file` read while the
-    /// program grows can still count cache the kernel has already reclaimed to
-    /// make room for it — the guard then saw room that was not there, and the
-    /// kernel killed the program (GLB-159). The credit is never more than what
-    /// `memory.current` holds besides the program's own resident memory: both
-    /// are exact, and the page cache charged to the group fits in that
-    /// difference.
-    pub(super) fn cgroup_room(max: u64, current: u64, inactive_file: u64, resident: u64) -> u64 {
-        let reclaimable = inactive_file.min(current.saturating_sub(resident));
+    /// kernel cannot reclaim. Clean inactive page cache is reclaimable at once;
+    /// a page written and not yet written out (`file_dirty`, `file_writeback`)
+    /// is not, until the disk has it. A file of 256 MiB written and read back
+    /// at once was all dirty: the guard counted it as room, the program grew
+    /// into it, and the kernel, unable to reclaim it in time, killed the
+    /// program (GLB-159). `clean` is `inactive_file − file_dirty −
+    /// file_writeback`, and the credit is never more than what
+    /// `memory.current` holds besides the program's own resident memory.
+    pub(super) fn cgroup_room(max: u64, current: u64, clean: u64, resident: u64) -> u64 {
+        let reclaimable = clean.min(current.saturating_sub(resident));
         max.saturating_sub(current.saturating_sub(reclaimable))
     }
 
@@ -399,8 +400,12 @@ mod linux {
             }
             let Some(max) = number(&buf[..n]) else { continue };
             let current = slurp(&g.current, &mut buf).and_then(|n| number(&buf[..n])).unwrap_or(0);
-            let inactive = slurp(&g.stat, &mut buf).and_then(|n| field(&buf[..n], b"inactive_file ")).unwrap_or(0);
-            let room = cgroup_room(max, current, inactive, resident);
+            let clean = slurp(&g.stat, &mut buf).map_or(0, |n| {
+                let stat = &buf[..n];
+                let of = |key: &[u8]| field(stat, key).unwrap_or(0);
+                of(b"inactive_file ").saturating_sub(of(b"file_dirty ")).saturating_sub(of(b"file_writeback "))
+            });
+            let room = cgroup_room(max, current, clean, resident);
             if room < own_room {
                 own_room = room;
                 own_limit = max;
@@ -448,13 +453,14 @@ mod linux {
         }
 
         #[test]
-        fn a_stale_inactive_file_cannot_lend_room_the_group_does_not_hold() {
+        fn only_clean_cache_the_group_holds_is_room() {
             const M: u64 = 1 << 20;
-            // The file read back is still page cache: 256 MiB the kernel can reclaim.
+            // The file read back is clean page cache: 256 MiB the kernel can reclaim.
             assert_eq!(cgroup_room(1024 * M, 900 * M, 256 * M, 644 * M), 380 * M);
-            // The cut has grown the program to 1000 MiB; the kernel reclaimed the
-            // cache to make room for it, but memory.stat still says 256 MiB of it.
-            // Only 24 MiB are left, not 280.
+            // The same file still dirty: none of it is room yet (the caller passes
+            // inactive_file − file_dirty − file_writeback).
+            assert_eq!(cgroup_room(1024 * M, 900 * M, 0, 644 * M), 124 * M);
+            // A count of cache the group no longer holds lends nothing.
             assert_eq!(cgroup_room(1024 * M, 1000 * M, 256 * M, 1000 * M), 24 * M);
             // A program that reads many files, small itself: the cache is credited.
             assert_eq!(cgroup_room(1024 * M, 1000 * M, 900 * M, 50 * M), 924 * M);
