@@ -348,3 +348,20 @@ jobs:
           $t --tw p11_file_lines.zy 1G
           for i in 1 2; do $t --vm p11b_file_lines_synced.zy 1G; done
           $t --tw p11b_file_lines_synced.zy 1G
+
+      # The battery killed p11 where the trace above did not: there the disk
+      # was still busy with the swap of the groups before it. Here a writer
+      # keeps it busy, so the file's pages wait longer to be written out.
+      - name: Trace, with the disk kept busy
+        env:
+          ZYQ_STRESS: 'yes'
+          PT: '300'
+          ZYQ_STRESS_OUT: ${{ runner.temp }}/trace
+        run: |
+          t="python3 -u $RUNNER_TEMP/zyquality/stress/trace.py"
+          ( while true; do dd if=/dev/zero of="$RUNNER_TEMP/busy" bs=1M count=4000 conv=fsync status=none; done ) & w=$!
+          trap 'kill $w 2>/dev/null; pkill -x dd; rm -f "$RUNNER_TEMP/busy"' EXIT
+          timeout 5 tail -f /dev/null || true
+          for i in 1 2 3; do $t --vm p11_file_lines.zy 1G; done
+          for i in 1 2; do $t --tw p11_file_lines.zy 1G; done
+          for i in 1 2; do $t --vm p11b_file_lines_synced.zy 1G; done
