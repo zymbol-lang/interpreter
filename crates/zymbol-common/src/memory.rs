@@ -59,6 +59,14 @@ pub struct Reading {
     /// pressure level): [`PRESSURE_NONE`], [`PRESSURE_WARN`] or
     /// [`PRESSURE_CRITICAL`].
     pub pressure: u8,
+    /// What the system's memory compressor can still take before the kernel
+    /// counts it exhausted, in bytes of the pages it would hold; `None` where
+    /// there is no such cap. macOS keeps its count of what is available high
+    /// by compressing, and kills once the compressor holds 98 % of the pages
+    /// it may: on GitHub's runners a program of one-letter blocks was killed
+    /// with 44.9 GB compressed, the level at 76 % and no pressure reported
+    /// (GLB-160, 2026-12-18).
+    pub compressor: Option<u64>,
 }
 
 /// The system reports no pressure, or has no such report.
@@ -115,6 +123,8 @@ enum Cause {
     Ram = 2,
     /// The system's own report of pressure (macOS).
     Pressure = 3,
+    /// The room left in the system's memory compressor (macOS).
+    Compressor = 4,
 }
 
 impl Cause {
@@ -123,6 +133,7 @@ impl Cause {
             1 => Cause::Max,
             2 => Cause::Ram,
             3 => Cause::Pressure,
+            4 => Cause::Compressor,
             _ => Cause::System,
         }
     }
@@ -223,6 +234,13 @@ fn judge(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
     if let Verdict::Hard { .. } = walls {
         return walls;
     }
+    // The compressor's room, where the system caps it (macOS): a wall with
+    // the system's own band — soft under the reserve, hard under half of it —
+    // because the kernel kills when it fills, whatever else it counts.
+    let compressor = r.compressor.map(|room| band(room, reserve, reserve / 2, bytes, Cause::Compressor, 0));
+    if let Some(v @ Verdict::Hard { .. }) = compressor {
+        return v;
+    }
     // The system's own word, where it gives one (macOS): it kills on it, with
     // its count of what is available still high (GLB-160).
     let left = r.available.saturating_sub(bytes);
@@ -232,6 +250,9 @@ fn judge(r: &Reading, reserve: u64, max: u64, bytes: u64) -> Verdict {
             return Verdict::Soft { left, cause: Cause::Pressure, limit: 0, next: 0 };
         }
         _ => {}
+    }
+    if let (Some(v @ Verdict::Soft { .. }), Verdict::Grant) = (compressor, walls) {
+        return v;
     }
     // With the swap counted, the RAM alone: a `##Memory` under half the
     // reserve, never a stop — the swap still counts, as long as the kernel
@@ -441,7 +462,7 @@ pub fn std_call(name: &str) -> Option<Result<i64, String>> {
             .ok_or_else(|| format!("mem::{}: the memory of the system cannot be read here", name))
     };
     Some(match name {
-        "available" => read_or(|r| r.available),
+        "available" => read_or(|r| r.compressor.map_or(r.available, |c| r.available.min(c))),
         "total" => read_or(|r| r.total),
         "used" => read_or(|r| r.resident),
         "reserve" => Ok(clamp(if ARMED.load(Relaxed) { RESERVE.load(Relaxed) } else { 0 })),
@@ -507,6 +528,15 @@ fn message(requested: Requested, left: u64, cause: Cause, limit: u64) -> String 
             "out of memory: the next step, {} more, asked for while the system reports memory pressure",
             Size(b)),
         (Cause::Pressure, Requested::Nothing) => "out of memory: the system reports memory pressure".to_string(),
+        (Cause::Compressor, Requested::Now(b)) => format!(
+            "out of memory: {} more would leave the memory compressor room for {}, under the reserve of {}",
+            Size(b), Size(left), Size(reserve)),
+        (Cause::Compressor, Requested::Next(b)) => format!(
+            "out of memory: the next step, {} more, would leave the memory compressor room for {}, under the reserve of {}",
+            Size(b), Size(left), Size(reserve)),
+        (Cause::Compressor, Requested::Nothing) => format!(
+            "out of memory: the memory compressor has room for {} left, under the reserve of {}",
+            Size(left), Size(reserve)),
     }
 }
 
@@ -531,6 +561,10 @@ pub fn refuse(bytes: usize) -> ! {
         fmt::write(&mut buf, format_args!(
             "error: out of memory: {} more asked for while the system reports critical memory pressure — stopped\n",
             Size(bytes as u64)))
+    } else if PENDING_CAUSE.load(Relaxed) == Cause::Compressor as u8 {
+        fmt::write(&mut buf, format_args!(
+            "error: out of memory: {} more would leave the memory compressor room for {}, under half the reserve of {} — stopped\n",
+            Size(bytes as u64), Size(left), Size(RESERVE.load(Relaxed))))
     } else {
         fmt::write(&mut buf, format_args!(
             "error: out of memory: {} more would leave the system {}, under half the reserve of {} — stopped\n",
@@ -659,6 +693,22 @@ mod tests {
     }
 
     #[test]
+    fn the_compressors_room_is_a_wall_of_its_own() {
+        // macOS at 76 %: 5 GiB available by its count, the compressor nearly full.
+        let room = |c| Reading { compressor: Some(c), ..r(5 * GIB, 0) };
+        assert_eq!(judge(&room(40 * GIB), 716 * MIB, 0, 16 * MIB), Verdict::Grant);
+        assert_eq!(judge(&room(700 * MIB), 716 * MIB, 0, 16 * MIB),
+            Verdict::Soft { left: 684 * MIB, cause: Cause::Compressor, limit: 0, next: 0 });
+        assert_eq!(judge(&room(300 * MIB), 716 * MIB, 0, 16 * MIB),
+            Verdict::Hard { left: 284 * MIB, cause: Cause::Compressor, limit: 0 });
+        // A system wall crossed by its count still decides first.
+        assert_eq!(judge(&Reading { compressor: Some(700 * MIB), ..r(300 * MIB, 0) }, 716 * MIB, 0, 16 * MIB),
+            Verdict::Hard { left: 284 * MIB, cause: Cause::System, limit: 0 });
+        assert!(message(Requested::Now(MIB), 0, Cause::Compressor, 0).starts_with("out of memory"));
+        assert_eq!(Cause::from_u8(Cause::Compressor as u8), Cause::Compressor);
+    }
+
+    #[test]
     fn the_systems_own_word_on_pressure_is_heard_whatever_the_count() {
         let pressed = |pressure| Reading { pressure, ..r(5 * GIB, 0) };
         assert_eq!(judge(&pressed(PRESSURE_NONE), 716 * MIB, 0, 16 * MIB), Verdict::Grant);
@@ -674,7 +724,7 @@ mod tests {
     }
 
     fn r(available: u64, resident: u64) -> Reading {
-        Reading { available, total: 8 * GIB, resident, own_limit: 0, own_room: 0, ram: available, pressure: PRESSURE_NONE }
+        Reading { available, total: 8 * GIB, resident, own_limit: 0, own_room: 0, ram: available, pressure: PRESSURE_NONE, compressor: None }
     }
 
     #[test]

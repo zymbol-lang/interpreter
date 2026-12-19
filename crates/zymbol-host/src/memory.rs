@@ -28,7 +28,8 @@
 //! * Windows: `GlobalMemoryStatusEx` — the available physical memory, never
 //!   more than the commit still available; with the swap, the commit alone —
 //!   and, as the process's own wall, a Job Object's per-process limit.
-//! * macOS: `kern.memorystatus_level` × `hw.memsize` (+ `vm.swapusage`).
+//! * macOS: `kern.memorystatus_level` × `hw.memsize` (+ `vm.swapusage`),
+//!   the kernel's pressure level, and the room left in the memory compressor.
 //! * Anything else: `None`, and nothing is watched.
 
 use zymbol_common::memory::Reading;
@@ -478,7 +479,7 @@ mod linux {
         }
 
         let ram = if swap { mem_available } else { available };
-        Some(Reading { available, total, resident, own_limit, own_room, ram, pressure: memory::PRESSURE_NONE })
+        Some(Reading { available, total, resident, own_limit, own_room, ram, pressure: memory::PRESSURE_NONE, compressor: None })
     }
 
     #[cfg(test)]
@@ -584,7 +585,7 @@ mod windows {
             }
 
             let ram = st.ullAvailPhys.min(st.ullAvailPageFile);
-            Some(Reading { available, total, resident, own_limit, own_room, ram, pressure: memory::PRESSURE_NONE })
+            Some(Reading { available, total, resident, own_limit, own_room, ram, pressure: memory::PRESSURE_NONE, compressor: None })
         }
     }
 }
@@ -612,6 +613,38 @@ mod macos {
             );
             (rc == 0 && size == std::mem::size_of::<T>()).then_some(value)
         }
+    }
+
+    /// One sysctl that is a count, whether the kernel keeps it in 32 bits or
+    /// in 64: both targets are little-endian, so 4 bytes written into a zeroed
+    /// `u64` read as the same number.
+    fn sysctl_count(name: &CStr) -> Option<u64> {
+        // SAFETY: a buffer of 8 bytes, of which the kernel says how many it wrote.
+        unsafe {
+            let mut value: u64 = 0;
+            let mut size = std::mem::size_of::<u64>();
+            let rc = libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut value as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            );
+            (rc == 0 && (size == 4 || size == 8)).then_some(value)
+        }
+    }
+
+    /// What the compressor can still take, in bytes of the pages it would
+    /// hold. XNU counts it exhausted — and jetsam kills the process with the
+    /// most memory compressed — at 98 % of the pages it may hold
+    /// (`c_segment_pages_compressed_nearing_limit`): on GitHub's runners the
+    /// last two readings before the kill were 44 855 and 44 703 MiB of a
+    /// limit of 45 806 (GLB-160, 2026-12-18). `None` when it cannot be read.
+    fn compressor_room() -> Option<u64> {
+        let limit = sysctl_count(c"vm.compressor_segment_pages_compressed_limit")?;
+        let held = sysctl_count(c"vm.compressor_segment_pages_compressed")?;
+        let page = sysctl_count(c"hw.pagesize")?;
+        (limit != 0).then(|| (limit * 98 / 100).saturating_sub(held).saturating_mul(page))
     }
 
     pub(super) fn read(swap: bool) -> Option<Reading> {
@@ -657,6 +690,10 @@ mod macos {
             );
             if n == size { info.pti_resident_size } else { 0 }
         };
-        Some(Reading { available, total, resident, own_limit: 0, own_room: 0, ram: mem, pressure })
+        // And the compressor's room: it fills on pages that compress well (a
+        // text of one letter, a buffer of zeros) with the level and the
+        // pressure both quiet.
+        let compressor = compressor_room();
+        Some(Reading { available, total, resident, own_limit: 0, own_room: 0, ram: mem, pressure, compressor })
     }
 }

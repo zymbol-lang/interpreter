@@ -257,6 +257,12 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   no cap: on GitHub's runners a program pushed 21.8 GB into the swap and none of 32 concurrent
   ones was stopped. The swap the system pays is taken out as on Linux, and the kernel's own
   pressure level is read: a warning raises `##Memory`, critical pressure stops the program.
+  A third signal came from tracing what was still killed: the memory compressor. Pages that
+  compress well — a text of one letter, a buffer of zeros — fill it with the level at 76 % and
+  no pressure reported, and the kernel kills the process with the most memory compressed once
+  it holds 98 % of the pages it may (44.9 GB on those runners). Its room is now a wall of its
+  own, with the system's band: `##Memory` under the reserve, a stop under half of it; and
+  `mem::available()` is never more than that room.
 - **Inside a cgroup, the guard no longer counts dirty page cache as room** (GLB-159). A
   cgroup's room was `memory.max − (memory.current − inactive_file)`, the kernel reclaiming
   inactive cache before it kills. A file of 256 MiB written and read straight back was still
