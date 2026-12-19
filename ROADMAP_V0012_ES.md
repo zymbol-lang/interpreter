@@ -142,7 +142,9 @@ capturó; ocho programas duplicándose tumbaron el runner. `kern.memorystatus_le
 un tercio de la memoria. La pared propia, las peticiones grandes y el archivo del administrador sí
 funcionan. Las opciones (A: descontar la swap pagada como en Linux; B: leer
 `kern.memorystatus_vm_pressure_level`; **C, recomendada: las dos**; D: límite conocido de la alpha
-y C en la v0.0.13) están en la ficha, `ZyDDT/HALLAZGOS/GLOBAL.md`.
+y C en la v0.0.13) están en la ficha, `ZyDDT/HALLAZGOS/GLOBAL.md`. **Corregido el 2026-12-19**
+con la C, completada con el hueco del compresor: los diez grupos de macOS sin ningún proceso
+matado por el sistema (corrida 50481947979).
 
 **`swap = true` en Linux (y en Windows).**
 

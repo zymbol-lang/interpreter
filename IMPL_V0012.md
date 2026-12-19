@@ -162,8 +162,10 @@ Windows x86_64 — on throwaway machines with a kernel of their own, so nothing 
 administrator's file holds on every one. It found **GLB-159**: inside a cgroup the guard counted
 the dirty page cache of a file just written as room, and the kernel killed the program in every
 Linux sample; only clean cache is credited now (`2e8eea4`), and the cgroup group is clean on all
-four builds. Windows holds everywhere, its Job Object included. On macOS the system's wall does
-not hold (**GLB-160**, open); the program's own wall does.
+four builds. Windows holds everywhere, its Job Object included. On macOS the system's wall did
+not hold (**GLB-160**): the reader now takes out the swap the system pays, hears the kernel's
+pressure level and counts the memory compressor's room (D-38), and on 2026-12-19 every macOS
+group held with no process killed by the system (run 50481947979).
 
 ### Decided here, built in v0.0.13
 
@@ -181,7 +183,7 @@ not hold (**GLB-160**, open); the program's own wall does.
 | This document | Part I checked against the branch, Verification re-run in a fresh clone | drafted; measured in the working checkouts |
 | To decide | IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2 "…"`), GAP-VMJS-001 (`<<` inside a `$^` comparator, in the browser), IDEA-TET-007 (type symbols of `#?` in an expression) | open; each one the author's |
 | Installers | `packaging/verify/run-local.sh --scope full`, and a rehearsal of the release workflows from the branch against a draft release | not run. The rehearsal is also the first run of the new `upload-artifact@v7` and `download-artifact@v8`, which only the release workflows use |
-| D-35 off Linux | run on GitHub's runners on 2026-12-18: Windows holds, its Job Object and the administrator's file included; **macOS's system wall does not (GLB-160)**; the administrator's file holds on every runner, the Pi's still needs the author's `sudo` | **decided 2026-12-18**: GLB-160 option C (D-38) and `swap = true` option B (D-37), both built; C completed the same day with the memory compressor's room, after the macOS trace showed jetsam killing for `vm-compressor-space-shortage`; B checked on the Raspberry Pi, C to be checked on the macOS runner |
+| D-35 off Linux | run on GitHub's runners on 2026-12-18: Windows holds, its Job Object and the administrator's file included; **macOS's system wall does not (GLB-160)**; the administrator's file holds on every runner, the Pi's still needs the author's `sudo` | **decided 2026-12-18**: GLB-160 option C (D-38) and `swap = true` option B (D-37), both built; C completed the same day with the memory compressor's room, after the macOS trace showed jetsam killing for `vm-compressor-space-shortage`; B checked on the Raspberry Pi; C checked on the macOS runners on 2026-12-19, every group with no process killed by the system — **GLB-160 corrected** |
 | The Cloudflare Worker | `Accept: text/markdown` still answers HTML | the author deploys it (`npx wrangler deploy`) |
 | User documents | review markers (`> **Revisado para …`) in 53 documents, and `zymbol.js`'s header log | deferred by the author on 2026-10-31: each is read before it is stamped |
 | Manuals | the 51 languages, from the v0.0.11 ones plus this version's changes | when the author says the version is ready |
