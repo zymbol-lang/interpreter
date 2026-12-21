@@ -545,33 +545,53 @@ fn message(requested: Requested, left: u64, cause: Cause, limit: u64) -> String 
 #[cold]
 pub fn refuse(bytes: usize) -> ! {
     use std::io::Write;
-    let left = PENDING_LEFT.load(Relaxed);
     let mut buf = StackLine::default();
-    let limit = PENDING_LIMIT.load(Relaxed);
-    let _ = if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 && left == 0 {
-        fmt::write(&mut buf, format_args!(
-            "error: out of memory: {} more would pass the program's limit of {} — stopped\n",
-            Size(bytes as u64), Size(limit)))
-    } else if PENDING_CAUSE.load(Relaxed) == Cause::Max as u8 {
-        // Short of the wall, inside the margin the kernel does not wait for.
-        fmt::write(&mut buf, format_args!(
-            "error: out of memory: {} more would leave {} of the program's limit of {}, under its margin of {} — stopped\n",
-            Size(bytes as u64), Size(left), Size(limit), Size(own_hard(limit))))
-    } else if PENDING_CAUSE.load(Relaxed) == Cause::Pressure as u8 {
-        fmt::write(&mut buf, format_args!(
-            "error: out of memory: {} more asked for while the system reports critical memory pressure — stopped\n",
-            Size(bytes as u64)))
-    } else if PENDING_CAUSE.load(Relaxed) == Cause::Compressor as u8 {
-        fmt::write(&mut buf, format_args!(
-            "error: out of memory: {} more would leave the memory compressor room for {}, under half the reserve of {} — stopped\n",
-            Size(bytes as u64), Size(left), Size(RESERVE.load(Relaxed))))
-    } else {
-        fmt::write(&mut buf, format_args!(
-            "error: out of memory: {} more would leave the system {}, under half the reserve of {} — stopped\n",
-            Size(bytes as u64), Size(left), Size(RESERVE.load(Relaxed))))
-    };
+    let _ = stop_line(
+        &mut buf,
+        bytes as u64,
+        PENDING_LEFT.load(Relaxed),
+        Cause::from_u8(PENDING_CAUSE.load(Relaxed)),
+        PENDING_LIMIT.load(Relaxed),
+        RESERVE.load(Relaxed),
+    );
     let _ = std::io::stderr().write_all(buf.as_bytes());
     std::process::exit(1)
+}
+
+/// The line of a stop. `left` is 0 when what was asked for is more than there is.
+fn stop_line(buf: &mut StackLine, bytes: u64, left: u64, cause: Cause, limit: u64, reserve: u64) -> fmt::Result {
+    if cause == Cause::Max && left == 0 {
+        fmt::write(buf, format_args!(
+            "error: out of memory: {} more would pass the program's limit of {} — stopped\n",
+            Size(bytes), Size(limit)))
+    } else if cause == Cause::Max {
+        // Short of the wall, inside the margin the kernel does not wait for.
+        fmt::write(buf, format_args!(
+            "error: out of memory: {} more would leave {} of the program's limit of {}, under its margin of {} — stopped\n",
+            Size(bytes), Size(left), Size(limit), Size(own_hard(limit))))
+    } else if cause == Cause::Pressure {
+        fmt::write(buf, format_args!(
+            "error: out of memory: {} more asked for while the system reports critical memory pressure — stopped\n",
+            Size(bytes)))
+    } else if cause == Cause::Compressor && left == 0 {
+        // More than there is: naming the reserve would say "0 B, under half
+        // the reserve of 0 B" to whoever set none.
+        fmt::write(buf, format_args!(
+            "error: out of memory: {} more does not fit in what the memory compressor has left — stopped\n",
+            Size(bytes)))
+    } else if cause == Cause::System && left == 0 {
+        fmt::write(buf, format_args!(
+            "error: out of memory: {} more does not fit in what the system has left — stopped\n",
+            Size(bytes)))
+    } else if cause == Cause::Compressor {
+        fmt::write(buf, format_args!(
+            "error: out of memory: {} more would leave the memory compressor room for {}, under half the reserve of {} — stopped\n",
+            Size(bytes), Size(left), Size(reserve)))
+    } else {
+        fmt::write(buf, format_args!(
+            "error: out of memory: {} more would leave the system {}, under half the reserve of {} — stopped\n",
+            Size(bytes), Size(left), Size(reserve)))
+    }
 }
 
 /// A line of at most 256 bytes, on the stack.
@@ -690,6 +710,22 @@ mod tests {
         // A wall crossed by its count still decides first.
         assert_eq!(judge(&Reading { ram: 100 * MIB, ..r(700 * MIB, 0) }, 800 * MIB, 0, 16 * MIB),
             Verdict::Soft { left: 684 * MIB, cause: Cause::System, limit: 0, next: 0 });
+    }
+
+    #[test]
+    fn a_stop_with_nothing_left_does_not_name_the_reserve() {
+        let line = |left, cause, reserve| {
+            let mut buf = StackLine::default();
+            stop_line(&mut buf, 15 * MIB, left, cause, 0, reserve).unwrap();
+            String::from_utf8(buf.as_bytes().to_vec()).unwrap()
+        };
+        assert_eq!(line(0, Cause::Compressor, 0),
+            "error: out of memory: 15 MiB more does not fit in what the memory compressor has left — stopped\n");
+        assert_eq!(line(0, Cause::System, 0),
+            "error: out of memory: 15 MiB more does not fit in what the system has left — stopped\n");
+        // With something left, the reserve is the reason and is named.
+        assert_eq!(line(300 * MIB, Cause::System, 716 * MIB),
+            "error: out of memory: 15 MiB more would leave the system 300 MiB, under half the reserve of 716 MiB — stopped\n");
     }
 
     #[test]

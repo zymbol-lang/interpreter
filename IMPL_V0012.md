@@ -5,15 +5,15 @@
 > Part II what remains before the tag. When the tag exists, this block says so and names it.
 >
 > **The plan is `ROADMAP_V0012_ES.md`** (in Spanish, the author's working language for it):
-> the theme, the author's decisions D-01…D-36 with what each one turned down, and what is
+> the theme, the author's decisions D-01…D-38 with what each one turned down, and what is
 > left to decide. This document is the account of what came of it, with the same skeleton as
 > `IMPL_V0011.md`. Where the two disagree about what was decided, the plan is right; about
 > what the branch holds, the branch is.
 >
-> **The gate figures below were measured on 2026-12-17** in the working checkouts of the
-> `v0.0.12` branch (`interpreter` at `7292db2`), against a release build with
-> `--features db`. GitHub's Gate passed on the same commit that day. Before the tag, they are
-> measured again in a fresh clone, as the v0.0.11 figures were.
+> **The gate figures below were measured on 2026-12-21** in a fresh clone of the `v0.0.12`
+> branch of every repository, taken from GitHub (`interpreter` at `68c5883`) with that day's
+> last changes applied before they were committed — the wording of a stop with nothing left,
+> its two lines in the message inventory — against a release build with `--features db`.
 
 ---
 
@@ -177,23 +177,23 @@ group held with no process killed by the system (run 50481947979).
 
 ## Part II — What remains before the tag
 
-| | What | State on 2026-12-17 |
+| | What | State on 2026-12-21 |
 |---|---|---|
 | CHANGELOG | `[0.0.12]` completed and dated | written as the branch went; still `Unreleased` |
-| This document | Part I checked against the branch, Verification re-run in a fresh clone | drafted; measured in the working checkouts |
-| To decide | IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2 "…"`), GAP-VMJS-001 (`<<` inside a `$^` comparator, in the browser), IDEA-TET-007 (type symbols of `#?` in an expression) | open; each one the author's |
-| Installers | `packaging/verify/run-local.sh --scope full`, and a rehearsal of the release workflows from the branch against a draft release | not run. The rehearsal is also the first run of the new `upload-artifact@v7` and `download-artifact@v8`, which only the release workflows use |
-| D-35 off Linux | run on GitHub's runners on 2026-12-18: Windows holds, its Job Object and the administrator's file included; **macOS's system wall does not (GLB-160)**; the administrator's file holds on every runner, the Pi's still needs the author's `sudo` | **decided 2026-12-18**: GLB-160 option C (D-38) and `swap = true` option B (D-37), both built; C completed the same day with the memory compressor's room, after the macOS trace showed jetsam killing for `vm-compressor-space-shortage`; B checked on the Raspberry Pi; C checked on the macOS runners on 2026-12-19, every group with no process killed by the system — **GLB-160 corrected** |
+| This document | Part I checked against the branch, Verification re-run in a fresh clone | Verification **done 2026-12-21**, in a fresh clone; Part I still to be read against the branch before the tag |
+| Moved to v0.0.13, undecided | IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2 "…"`), GAP-VMJS-001 (`<<` inside a `$^` comparator, in the browser), IDEA-TET-007 (type symbols of `#?` in an expression) | **deferred by the author on 2026-12-21**: none of them blocks this release |
+| Installers | `packaging/verify/run-local.sh --scope full`, and a rehearsal of the release workflows from the branch against a draft release | the first **done 2026-12-21** in a fresh clone: 44 of 44 checks. It was red first, for its own question: it expected `zymbol lsp` to end with 0 at the end of its input, and since GLB-155 that is 1 without a `shutdown`; it now asks a whole handshake. The rehearsal is not run; it is also the first run of `upload-artifact@v7` and `download-artifact@v8`, which only the release workflows use |
+| D-35 off Linux | run on GitHub's runners: Windows holds, its Job Object and the administrator's file included; macOS's system wall holds since GLB-160 was corrected (D-38); the administrator's file holds on every runner | **done 2026-12-19**, every macOS group with no process killed by the system. Left: the administrator's file on the Raspberry Pi, which needs the author's `sudo` |
 | The Cloudflare Worker | `Accept: text/markdown` still answers HTML | the author deploys it (`npx wrangler deploy`) |
 | User documents | review markers (`> **Revisado para …`) in 53 documents, and `zymbol.js`'s header log | deferred by the author on 2026-10-31: each is read before it is stamped |
-| Manuals | the 51 languages, from the v0.0.11 ones plus this version's changes | when the author says the version is ready |
+| Manuals | the 51 languages, from the v0.0.11 ones plus this version's changes | **unblocked**: the author declared the version ready on 2026-12-19. Not started; the list of changes goes to the author first |
 | Sister repositories | merged before publishing — the release reads its workflows from the default branch, and the `.deb` gate clones `zyquality`'s | order: the siblings, then the interpreter, then `web` once the release exists (`agents/release_merge.md`) |
 
 ## Verification
 
 ```bash
 cargo build --release --features db
-cargo test --release --features db              # 1206 passed, 0 failed, 5 ignored
+cargo test --release --features db              # 1211 passed, 0 failed, 5 ignored
 cd ../vscode && npm ci                          # the Gate does it: ZyDDT's tmgrammar surface needs it
 cd ../zyquality && ./zyq suite                  # all gates pass
 ```
@@ -213,16 +213,16 @@ cd ../zyquality && ./zyq suite                  # all gates pass
 | `lsp` | 753 files · 14 disagreements, **0 outside the baseline** |
 | `project` | 10 LDV applications: **every golden holds**, `zytw` and `zyvm` agree on every one |
 | `addressing` | 24 cells: **24 hold**, 0 do not |
-| `messages` | Rust 1 020 · zyjs 611 · nothing new on the shared surface (baseline 227 of 455) |
+| `messages` | Rust 1 033 · zyjs 611 · nothing new on the shared surface (baseline 240 of 468) |
 | `reach` | 708 diagnostics defined in the gated layers: 545 provoked, 163 not — nothing new unprovoked |
 | `bench` | 16 PASS, 0 FAIL, 0 NEW |
 | `bigbench` | 16 of 16 programs agree with Python; geometric mean Zymbol/Python 0.61 over the 13 that take ≥ 50 cpu-ms in Python |
-| `zyddt` | 47 axes, **1 797 cells, all agree, none known**, 198 checked against an oracle that is not ours · 12 pins, all agree · findings: **0 open**, 291 closed |
+| `zyddt` | 47 axes, **1 797 cells, all agree, none known**, 198 checked against an oracle that is not ours · 12 pins, all agree · findings: **0 open**, 293 closed |
 | `zyddt premises` | 29 declared · 0 with no cell · 7 by review · 1 held elsewhere |
 | `cost` | 29 cases: **every ratio within its declared limit**, none KNOWN |
 | `course` | the course imports the playground's highlighter; no copy |
 | `web` | 23 suites pass · example pool 332 files: 216 agree, **0 diverge** |
-| `cargo test` | 1 206 passed, 0 failed, 5 ignored, with `--features db` |
+| `cargo test` | 1 211 passed, 0 failed, 5 ignored, with `--features db` |
 
 Against the figures v0.0.11 was released with: 31 more corpus files, 7 more refused forms, one
 more ZyDDT axis and 29 more cells, 4 more TUI cases.

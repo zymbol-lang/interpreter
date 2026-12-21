@@ -263,13 +263,46 @@ check_contains "--version reports ${EXPECTED_VERSION}" "${VERSION_OUT}" "${EXPEC
 
 # The package ships the default features, not the compact build of 3.2
 # (`--no-default-features`), which has no REPL, no language server and no
-# std/net. Each of the three answers at end of input with exit 0 when present.
+# std/net. The REPL answers at end of input with exit 0 when present. The
+# language server ends with 0 only after `shutdown`, as the protocol asks, and
+# with 1 if its input just ends (GLB-155): it is asked the whole handshake.
 "${ZYMBOL_BIN}" repl < /dev/null > /dev/null 2>&1 \
     && ok "zymbol repl is in the binary" \
     || bad "zymbol repl is missing — built --no-default-features?"
-timeout 10 "${ZYMBOL_BIN}" lsp < /dev/null > /dev/null 2>&1 \
-    && ok "zymbol lsp is in the binary" \
-    || bad "zymbol lsp is missing — built --no-default-features?"
+# A client waits for the answer to `initialize` before it asks anything else, and
+# for the answer to `shutdown` before it sends `exit`.
+lsp_send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1" >&8; }
+lsp_answer() {   # reads messages until the one that answers request $1, into LSP_BODY
+    local line len=0
+    while IFS= read -r -t 10 line <&9; do
+        line="${line%$'\r'}"
+        case "${line}" in
+            Content-Length:*) len="${line#*: }" ;;
+            '') LC_ALL=C IFS= read -r -t 10 -N "${len}" LSP_BODY <&9 || return 1
+                [[ "${LSP_BODY}" =~ \"id\":$1[,}] ]] && return 0 ;;
+        esac
+    done
+    return 1
+}
+lsp_handshake() (   # exit status: the server's own, or 90/91 for an answer that never came
+    trap '' PIPE
+    dir="$(mktemp -d)"; trap 'rm -rf "${dir}"' EXIT
+    mkfifo "${dir}/in" "${dir}/out"
+    timeout 20 "$1" lsp < "${dir}/in" > "${dir}/out" 2>/dev/null &
+    exec 8> "${dir}/in" 9< "${dir}/out"
+    lsp_send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null,"rootUri":null}}'
+    lsp_answer 1 && [[ "${LSP_BODY}" == *'"name":"zymbol-lsp"'* ]] || exit 90
+    lsp_send '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+    lsp_send '{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
+    lsp_answer 2 || exit 91
+    lsp_send '{"jsonrpc":"2.0","method":"exit"}'
+    wait $!
+)
+LSP_RC=0
+lsp_handshake "${ZYMBOL_BIN}" 2>/dev/null || LSP_RC=$?
+[[ "${LSP_RC}" -eq 0 ]] \
+    && ok "zymbol lsp answers a handshake and ends with 0" \
+    || bad "zymbol lsp did not complete a handshake (${LSP_RC}) — built --no-default-features?"
 NET_PROBE="$(mktemp --suffix=.zy)"
 printf '<# std/net => net\n>> "net" ¶\n' > "${NET_PROBE}"
 NET_OUT="$("${ZYMBOL_BIN}" run "${NET_PROBE}" 2>&1)"

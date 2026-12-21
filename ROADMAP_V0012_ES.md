@@ -97,9 +97,9 @@ Lo comprobado el 2026-11-22 lleva esa fecha. Las filas de `ZyDDT/PENDIENTES.md` 
 | DIS-ZYE-004 | El cursor del terminal, oculto dentro de `>>\|`. **Hecho** el 2026-11-23 (D-16) | `ZyEdit/HALLAZGOS.md` |
 | DIS-ZYE-005 | Arrancar otro programa en un terminal, escribirle y leer lo que dibuja. **Decidido** el 2026-12-08 (D-32): `std/proc`, para la v0.0.13 | `ZyEdit/HALLAZGOS.md` |
 | GAP-ZYE-012 | Enterarse del cambio de tamaño de la ventana sin sondear. **Hecho** el 2026-11-23 (D-17) | `ZyEdit/HALLAZGOS.md` |
-| GAP-VMJS-001 | `<<` dentro del comparador de `$^`, en el navegador | `web/zymbol_vm/HALLAZGOS.md` |
-| IDEA-001 | Un módulo `std/ansi` con nombres para los colores | `serpiente/HALLAZGOS_ES.md` |
-| IDEA-Z004 | Lectura con tipo y longitud: `<< :###2 "…"` | `Zofia/HALLAZGOS.md` |
+| GAP-VMJS-001 | `<<` dentro del comparador de `$^`, en el navegador. **Aplazado a la v0.0.13** por el autor el 2026-12-21, sin decidir | `web/zymbol_vm/HALLAZGOS.md` |
+| IDEA-001 | Un módulo `std/ansi` con nombres para los colores. **Aplazado a la v0.0.13** por el autor el 2026-12-21, sin decidir | `serpiente/HALLAZGOS_ES.md` |
+| IDEA-Z004 | Lectura con tipo y longitud: `<< :###2 "…"`. **Aplazado a la v0.0.13** por el autor el 2026-12-21, sin decidir | `Zofia/HALLAZGOS.md` |
 
 ### C. Del tema: texto
 
@@ -121,7 +121,7 @@ Lo comprobado el 2026-11-22 lleva esa fecha. Las filas de `ZyDDT/PENDIENTES.md` 
 | BUG-ZYE-014 | `a$+[i] v` y `a$-[i..j]` cuestan el arreglo entero. **Hecho** el 2026-12-07, en los cuatro motores | `ZyEdit/HALLAZGOS.md` |
 | GAP-ZYE-008 (resto) | Que el error de `###"42"` diga que la forma es `#\|texto\|`. **Hecho** el 2026-12-08 (D-34) | `ZyEdit/HALLAZGOS.md` |
 | BUG-ZYE-009 | `@ i:r1 + 1..r2 - 1`: los motores Rust lo rechazan y los de JavaScript lo ejecutan. **Hecho** el 2026-12-07 (D-31) | `ZyEdit/HALLAZGOS.md` |
-| IDEA-TET-007 | Escribir los símbolos de tipo de `#?` en una expresión | `ZyTetris/HALLAZGOS.md` |
+| IDEA-TET-007 | Escribir los símbolos de tipo de `#?` en una expresión. **Aplazado a la v0.0.13** por el autor el 2026-12-21, sin decidir | `ZyTetris/HALLAZGOS.md` |
 | IDEA-TET-008 | `zymbol fmt` con un arreglo de números negativos. **Hecho** el 2026-12-17: `-1` cuenta su ancho, no 20 | `ZyTetris/HALLAZGOS.md` |
 | GoL | `αριθμός` en lugar de `#\|texto\|`. **Hecho** el 2026-12-17: GoL lee sus dos argumentos numéricos con `#\|texto\|` | `ZyTetris/HALLAZGOS.md` § GAP-TET-006 |
 | GAP-ZET-002 | Leer un archivo por partes, con la memoria acotada. **Hecho** el 2026-12-17 (D-36), con GLB-156, -157 y -158 | `ZyOpenAI/ZyETL/HALLAZGOS.md` |
