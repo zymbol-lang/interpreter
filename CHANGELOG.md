@@ -9,8 +9,31 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 
 ## [0.0.12] — 2026-12-24
 
-The first release announced as a **public alpha**. Its theme is the terminal and text
-(`ROADMAP_V0012_ES.md`).
+The first release announced as a **public alpha**: the language is in use in the applications
+its author writes with it, and its syntax and its library can still change between versions.
+"Alpha" is a label and not part of the version, which is `0.0.12`. Its theme is **the terminal
+and text**: whole frames inside `>>|`, the modifiers and the keys that never arrived, the
+cursor, a resized window; `std/text`, bytes as Chars, and one form per direction between a
+character, its code and its digits. Outside the theme, a program can no longer take its host
+down by memory.
+
+**What can break a program from v0.0.11** (each run in both versions): `##'n` and `##!` on a
+Char are refused; `#|'7'|` is `55` and not `7`; `0x|'A'|` is `0x41` and not `0x0041`, and
+`0d|'A'|` `0d65` and not `0d0065`; an unknown escape in a String is an error; `$^+` and `$^-`
+refuse elements with no order between them instead of returning them untouched; and a numeric
+cast of what is known to be a text, `###"hello"`, is refused before the program runs. Each is
+below, with the form that replaces it.
+
+Each entry names what it comes from: `D-…` is a decision of `ROADMAP_V0012_ES.md`; `GLB-…`,
+`ZYTW-…`, `ZYVM-…` and `ZYJS-…` are findings in `ZyDDT/HALLAZGOS/`; the others are in the
+`HALLAZGOS.md` of the application that found them. `IMPL_V0012.md` is the account of the
+release.
+
+### Known issues
+
+What is still open at this tag is listed in one place,
+[`ZyDDT/PENDIENTES.md`](https://github.com/zymbol-lang/ZyDDT/blob/v0.0.12/PENDIENTES.md)
+(in Spanish), each row pointing at the record it comes from.
 
 ### Changed
 
@@ -70,6 +93,21 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 - `$^+`/`$^-` do not read a numeric text as a number: `["10", "9", "100"]$^+` is
   `[10, 100, 9]`. The numeric reading of `<` is not a total order mixed with other texts
   (`"2" < "10"`, `"10" < "1a"`, `"1a" < "2"`). Convert first to sort numbers (D-07).
+- **One set of escapes for a String and a Char, and any other is an error** (D-30, C-1 of
+  `zymbol-design/CHARACTERS.md`): `\n \t \r \0 \\ \' \" \{ \}`, in both. A String used to
+  drop the backslash of an escape it did not know without a word — `"\s"` was `"s"` — and
+  of the eleven such escapes in the workspace's sources, nine meant to keep it for another
+  program: ZyAudit's `grep -c '^\s*//'` reached grep as `^s*//` and missed every comment
+  with indentation (`ZyAudit/HALLAZGOS_ES.md` BUG-005), and ZyDDT's `expr 6 \* 7` reached
+  the shell as an unquoted `*`. Now `invalid escape sequence: '\s'`, with a help that says a
+  backslash is written `\\`. `"\0"` is the character of code 0, as `'\0'` always was — it
+  was the text `"0"`, and nothing wrote it. A Char takes `\"`, `\{` and `\}` too. There is
+  still no `\u{…}`, on purpose: an escape is never a way to write a character, which is
+  typed as it is or written by its code. `zymbol fmt` writes the character of code 0 back
+  as `\0`. **Breaking** for a program with an unknown escape in a String; none in the corpus.
+  `zyquality/corpus/i18n/matematicas/db.zy` is corrected by hand: its shell `'\''` lost the
+  backslash too, and `\'` *is* an escape, so `test_database.zy` inserted no row while
+  printing that it had inserted three.
 
 ### Removed
 
@@ -79,6 +117,8 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   character its code with `#|c|`*. `##!` keeps truncating a Float, and `<< ##' "…" c` still
   reads one character. Every use in the corpus, ZyDDT, ZyBF, ZyEdit, ZyTetris, ZyBank, GoL,
   GO and Zofía was moved to `|n|` and `#|c|` (D-25).
+- The `.zyb` bytecode file is dismissed (D-06): it would save 1–15 ms over `zymbol run`,
+  and `zymbol build --release` already ships the bytecode. See `ROADMAP.md`.
 
 ### Added
 
@@ -134,7 +174,7 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   was. `read_bytes(path)` gives a String with one Char per byte, `0x00`–`0xFF`, and
   `write_bytes(path, bytes)` writes each back as that byte; a Char past `0xFF` is a
   `##Range` and the file is not touched. No bytes type: a byte is the Char of its code, as
-  `0x01` and `##'n` already write one — the way ZyBF's tape was settled (GLB-109). `read`
+  `0x01` and `|n|` write one — the way ZyBF's tape was settled (GLB-109). `read`
   still fails closed on bytes that are not UTF-8. In the playground the per-run file system
   holds either a text or bytes, and `read` of bytes that are not UTF-8 fails as in Rust.
 - **The editor warns about two names that look the same** (D-21; GAP-TET-004). The Latin
@@ -166,21 +206,6 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   `web/tools/gen_width.mjs` reads out of the `unicode-width` of `Cargo.lock` (0.2.2, Unicode 17).
   `web/tests/test_width.mjs`, in the gate, holds it to the binary on all 1 112 064 code points and
   4 000 texts. The playground's canvas measures with the same function.
-- **One set of escapes for a String and a Char, and any other is an error** (D-30, C-1 of
-  `zymbol-design/CHARACTERS.md`): `\n \t \r \0 \\ \' \" \{ \}`, in both. A String used to
-  drop the backslash of an escape it did not know without a word — `"\s"` was `"s"` — and
-  of the eleven such escapes in the workspace's sources, nine meant to keep it for another
-  program: ZyAudit's `grep -c '^\s*//'` reached grep as `^s*//` and missed every comment
-  with indentation (`ZyAudit/HALLAZGOS_ES.md` BUG-005), and ZyDDT's `expr 6 \* 7` reached
-  the shell as an unquoted `*`. Now `invalid escape sequence: '\s'`, with a help that says a
-  backslash is written `\\`. `"\0"` is the character of code 0, as `'\0'` always was — it
-  was the text `"0"`, and nothing wrote it. A Char takes `\"`, `\{` and `\}` too. There is
-  still no `\u{…}`, on purpose: an escape is never a way to write a character, which is
-  typed as it is or written by its code. `zymbol fmt` writes the character of code 0 back
-  as `\0`. **Breaking** for a program with an unknown escape in a String; none in the corpus.
-  `zyquality/corpus/i18n/matematicas/db.zy` is corrected by hand: its shell `'\''` lost the
-  backslash too, and `\'` *is* an escape, so `test_database.zy` inserted no row while
-  printing that it had inserted three.
 - **`std/text`: `utf8(s)` and `from_utf8(b)`** — a text and the bytes UTF-8 writes it with,
   both ways, in memory (C-2 of `zymbol-design/CHARACTERS.md`). The bytes are a String of
   Chars `0x00`–`0xFF`, as `io::read_bytes` gives them. Bytes that are not UTF-8 are a soft
@@ -206,7 +231,6 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   Unicode version Rust uses (`web/src/zymbol/casemap.js`), because a browser's own
   `toUpperCase` follows the Unicode it shipped with: Node 24 and Rust 1.100 differed on 41
   letters (D-18; GAP-ZYE-010, GAP-TET-005).
-
 - **`<<| k, m` reads the modifiers held with a key** (and `<<|? k, m`): `m` is an Int, Shift
   = 1, Alt = 2, Ctrl = 4, added together, so Shift+→ and Ctrl+→ are no longer both `→`.
   `<<| k` alone is unchanged. Shift is not reported on text, because `'A'` already says it,
@@ -350,6 +374,11 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   (`0d9`, `0d127`, the control character). They arrived as `'\0'`, `'\0'` and the letter:
   the browser never received the v0.0.9 fix (BUG-ZYB-006). A modifier pressed on its own is
   no longer queued as a `'\0'` key ahead of the key it belongs to (ZYJS-074).
+- In the playground, `>>|` draws a text by grapheme cluster, in the columns `std/term` gives it.
+  It stepped by code point: Chaturanga's Devanagari came out as loose signs and pushed the
+  frame's right border off its column. On the light theme, a color a program asks for without a
+  background is given enough contrast to be read — Serpiente's white menu was invisible
+  (`web/src/playground/canvas-text.js`).
 - `zymbol fmt` writes `>>| {` with one space; it wrote two in every program with a TUI block
   (GLB-153).
 - In the VM, an output argument that is a script variable some function reaches — by
@@ -366,7 +395,6 @@ The first release announced as a **public alpha**. Its theme is the terminal and
   out of it later copied all of it. A parameter named like a script variable no longer gives
   that variable a second owner, which made every call that lent it through `<~` copy it
   (BUG-ZYE-011).
-
 - `zymbol package` warns about a `zyp.toml` key the manifest does not define (`W012`)
   instead of dropping it in silence. Chaturanga and ZyBank wrote `description`; the key is
   `desc`, and their description never reached `zyp.json` (D-12).
@@ -376,11 +404,6 @@ The first release announced as a **public alpha**. Its theme is the terminal and
 - Without the SignPath secrets, the Windows release workflow builds the `.msi`, keeps it as
   an artifact and **skips** its signing job, with the manual steps in the run summary,
   instead of failing (D-11). Nothing unsigned is uploaded, as before.
-
-### Removed
-
-- The `.zyb` bytecode file is dismissed (D-06): it would save 1–15 ms over `zymbol run`,
-  and `zymbol build --release` already ships the bytecode. See `ROADMAP.md`.
 
 ---
 
