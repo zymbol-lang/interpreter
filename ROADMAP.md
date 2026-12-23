@@ -1,16 +1,26 @@
 # Zymbol-Lang — Roadmap
 
-> Current status: **v0.0.11 (released 2026-11-01)** — an *optimization* release: the register
+> Current status: **v0.0.12 (2026-12-24)** — the first release announced as a **public
+> alpha**; its theme is the terminal and text: whole frames inside `>>|`, the modifiers and the
+> keys that never arrived, the cursor, `std/text`, bytes as Chars, and one form per direction
+> between a character, its code and its digits. Outside the theme, a program can no longer take
+> its host down by memory. The plan is `ROADMAP_V0012_ES.md`, the account `IMPL_V0012.md`.
+> Validation (measured 2026-12-23 in a fresh clone of the `v0.0.12` branches, `776edd9`):
+> **753 corpus files, 747 agreeing, 0 diverging** across all four engines; **1211 unit
+> tests**, 0 failed; **1 797 ZyDDT cells**, all agreeing, none KNOWN; **293 findings closed,
+> none open**; `zyq suite` reports **all gates pass**. What is still open is listed in
+> `ZyDDT/PENDIENTES.md`; `std/proc` (D-32) is decided, to be built in v0.0.13.
+>
+> Previously: **v0.0.11 (released 2026-11-01)** — an *optimization* release: the register
 > VM is the default engine, in the CLI and in the playground through a JavaScript port of it,
 > and what each operation costs is measured and brought down — time and memory, against
 > Python as the reference and without changing the language. The plan and its progress are
 > in `ROADMAP_V0011_ES.md`, the account in `IMPL_V0011.md`.
-> Validation (measured 2026-10-31 in a fresh clone of the `v0.0.11` branches, `5a95444`):
+> At its release (measured 2026-10-31 in a fresh clone of the `v0.0.11` branches, `5a95444`):
 > **722 corpus files, 716 agreeing, 0 diverging** across all four engines; **1111 unit
 > tests**, 0 failed; **1 768 ZyDDT cells**, all agreeing, none KNOWN; **277 findings closed,
 > none open** — the most recent, GLB-151, found by rehearsing the release workflows on
-> 2026-10-31; `zyq suite` reports **all gates pass**, with no `cost` case KNOWN. What is
-> still open is listed in `ZyDDT/PENDIENTES.md`.
+> 2026-10-31; `zyq suite` reports **all gates pass**, with no `cost` case KNOWN.
 >
 > Previously: **v0.0.10 (released 2026-10-12)** — a *measurement* release: nothing in it was
 > planned as a feature, it is what a systematic question finds when it is asked some 1 700

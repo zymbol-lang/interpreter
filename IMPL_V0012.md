@@ -1,6 +1,6 @@
 # Implementation Plan — v0.0.12: public alpha — the terminal and text
 
-> **Status: open, not released.** Drafted on 2026-12-17 from the `v0.0.12` branch at
+> **Status: ready, not released.** The author set the release for 2026-12-24. Drafted on 2026-12-17 from the `v0.0.12` branch at
 > `7292db2`, the day the last decision of the plan (D-36) landed. Part I is what has landed,
 > Part II what remains before the tag. When the tag exists, this block says so and names it.
 >
@@ -10,10 +10,10 @@
 > `IMPL_V0011.md`. Where the two disagree about what was decided, the plan is right; about
 > what the branch holds, the branch is.
 >
-> **The gate figures below were measured on 2026-12-21** in a fresh clone of the `v0.0.12`
-> branch of every repository, taken from GitHub (`interpreter` at `68c5883`) with that day's
-> last changes applied before they were committed — the wording of a stop with nothing left,
-> its two lines in the message inventory — against a release build with `--features db`.
+> **The gate figures below were measured on 2026-12-23** in a fresh clone of the `v0.0.12`
+> branch of all 23 repositories — the siblings from GitHub, `interpreter` at `776edd9` from the
+> local checkout, before it was pushed — against a release build with `--features db`. What
+> `interpreter` has after that commit is documents only.
 
 ---
 
@@ -177,17 +177,18 @@ group held with no process killed by the system (run 50481947979).
 
 ## Part II — What remains before the tag
 
-| | What | State on 2026-12-21 |
+| | What | State on 2026-12-23 |
 |---|---|---|
-| CHANGELOG | `[0.0.12]` completed and dated | written as the branch went; still `Unreleased` |
-| This document | Part I checked against the branch, Verification re-run in a fresh clone | Verification **done 2026-12-21**, in a fresh clone; Part I still to be read against the branch before the tag |
+| CHANGELOG | `[0.0.12]` completed and dated | **done 2026-12-23**: dated 2026-12-24, and what can break a program run in both versions |
+| This document | Part I checked against the branch, Verification re-run in a fresh clone | Verification **done 2026-12-23**, in a fresh clone; Part I still to be read against the branch before the tag |
 | Moved to v0.0.13, undecided | IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2 "…"`), GAP-VMJS-001 (`<<` inside a `$^` comparator, in the browser), IDEA-TET-007 (type symbols of `#?` in an expression) | **deferred by the author on 2026-12-21**: none of them blocks this release |
-| Installers | `packaging/verify/run-local.sh --scope full`, and a rehearsal of the release workflows from the branch against a draft release | the first **done 2026-12-21** in a fresh clone: 44 of 44 checks. It was red first, for its own question: it expected `zymbol lsp` to end with 0 at the end of its input, and since GLB-155 that is 1 without a `shutdown`; it now asks a whole handshake. The rehearsal is not run; it is also the first run of `upload-artifact@v7` and `download-artifact@v8`, which only the release workflows use |
+| Installers | `packaging/verify/run-local.sh --scope full`, and a rehearsal of the release workflows from the branch against a draft release | the first **done 2026-12-21** in a fresh clone: 44 of 44 checks. It was red first, for its own question: it expected `zymbol lsp` to end with 0 at the end of its input, and since GLB-155 that is 1 without a `shutdown`; it now asks a whole handshake. The rehearsal was **run 2026-12-22** against a draft, since deleted: the Linux and macOS binaries and the unsigned `.msi` built, their checksums right. Its `.deb` check failed for the order alone — it clones `zyquality` from `main`, where `zyq` is not yet in Python — so `zyquality` is merged before the interpreter; the same `.deb` passed 44 of 44 against the branch |
 | D-35 off Linux | run on GitHub's runners: Windows holds, its Job Object and the administrator's file included; macOS's system wall holds since GLB-160 was corrected (D-38); the administrator's file holds on every runner | **done 2026-12-19**, every macOS group with no process killed by the system. Left: the administrator's file on the Raspberry Pi, which needs the author's `sudo` |
 | The Cloudflare Worker | `Accept: text/markdown` still answers HTML | the author deploys it (`npx wrangler deploy`) |
 | User documents | review markers (`> **Revisado para …`) in 53 documents, and `zymbol.js`'s header log | deferred by the author on 2026-10-31: each is read before it is stamped |
-| Manuals | the 51 languages, from the v0.0.11 ones plus this version's changes | **unblocked**: the author declared the version ready on 2026-12-19. Not started; the list of changes goes to the author first |
-| Sister repositories | merged before publishing — the release reads its workflows from the default branch, and the `.deb` gate clones `zyquality`'s | order: the siblings, then the interpreter, then `web` once the release exists (`agents/release_merge.md`) |
+| Manuals | the 51 languages, from the v0.0.11 ones plus this version's changes | **done 2026-12-21**, 18 changes approved by the author; no speaker has reviewed them |
+| Sister repositories | merged before publishing — the release reads its workflows from the default branch, and the `.deb` gate clones `zyquality`'s | on the day: the siblings, `zyquality` among them, then the interpreter, then `web` once the release exists (`agents/release_merge.md`) |
+| The site | the install page's links and checksums | on the day: they are the final binaries' |
 
 ## Verification
 
@@ -216,12 +217,12 @@ cd ../zyquality && ./zyq suite                  # all gates pass
 | `messages` | Rust 1 033 · zyjs 611 · nothing new on the shared surface (baseline 240 of 468) |
 | `reach` | 708 diagnostics defined in the gated layers: 545 provoked, 163 not — nothing new unprovoked |
 | `bench` | 16 PASS, 0 FAIL, 0 NEW |
-| `bigbench` | 16 of 16 programs agree with Python; geometric mean Zymbol/Python 0.61 over the 13 that take ≥ 50 cpu-ms in Python |
+| `bigbench` | 16 of 16 programs agree with Python; geometric mean Zymbol/Python 0.58 over the 13 that take ≥ 50 cpu-ms in Python |
 | `zyddt` | 47 axes, **1 797 cells, all agree, none known**, 198 checked against an oracle that is not ours · 12 pins, all agree · findings: **0 open**, 293 closed |
 | `zyddt premises` | 29 declared · 0 with no cell · 7 by review · 1 held elsewhere |
 | `cost` | 29 cases: **every ratio within its declared limit**, none KNOWN |
 | `course` | the course imports the playground's highlighter; no copy |
-| `web` | 23 suites pass · example pool 332 files: 216 agree, **0 diverge** |
+| `web` | 25 suites pass · example pool 337 files: 220 agree, **0 diverge** |
 | `cargo test` | 1 211 passed, 0 failed, 5 ignored, with `--features db` |
 
 Against the figures v0.0.11 was released with: 31 more corpus files, 7 more refused forms, one
