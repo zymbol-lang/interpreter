@@ -7,7 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 
 ---
 
-## [0.0.12] — Unreleased
+## [0.0.12] — 2026-12-24
 
 The first release announced as a **public alpha**. Its theme is the terminal and text
 (`ROADMAP_V0012_ES.md`).
