@@ -1,0 +1,125 @@
+# Mapa de ruta — v0.0.13: números y servicios
+
+> **Estado: abierta el 2026-12-24.** Rama `v0.0.13`, de momento sólo en `interpreter`. Es un plan, no un registro: lo
+> hecho, con su verificación, irá a `IMPL_V0013.md`; los hallazgos, a su origen (`ZyDDT/HALLAZGOS/`, el `HALLAZGOS.md`
+> de cada aplicación), y lo que quede abierto, a `ZyDDT/PENDIENTES.md`.
+>
+> **Cómo se decide.** Como en la v0.0.12: el autor decide, cada decisión lleva un id `D-NN` correlativo en esta versión,
+> y nada se construye sin ella (`zymbol-design/HOW_TO_CHANGE_ZYMBOL.md` § 1).
+
+---
+
+## Decisiones tomadas
+
+El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). Todo está **sin construir**.
+
+| Id | La pregunta | Decisión | Descartado |
+|---|---|---|---|
+| D-01 | `10 / 3` da `3`: ¿qué da la división? | **`/` da siempre un Float**, también entre dos Int y también si es exacta: `10 / 3` es `3.3333333333333335`, y `6 / 2` es un Float que se escribe `3` | Int si es exacta y Float si no: el tipo dependería de los datos, y `a[n / 2]` funcionaría con 10 y fallaría con 11. Un tipo decimal exacto: fuera de esta versión |
+| D-02 | ¿Cómo se escribe la división entera? | **`/!`**: `10 /! 3` es `3`. Trunca hacia cero, como hacía `/`, y `%` sigue siendo su resto | `##!(a / b)`: pasa por Float, y con 64 bits no es exacta. `//` es un comentario |
+| D-03 | ¿Hasta dónde llega un Int? | **±(2⁶³ − 1)**, simétrico, para que `-x` no falle nunca. Salirse sigue siendo `##Range`. En el navegador, `Number` mientras quepa en ±(2⁵³ − 1) y `BigInt` fuera | `BigInt` siempre en el navegador: ×12 en un bucle de cuentas |
+| D-04 | ¿Cómo publica Zymbol un servicio web? | **Un módulo, `std/web`**: `listen`, `next`, `reply`. El programa pide la siguiente petición con un límite de espera; el servidor se nombra, como en `std/db` y `std/proc` | Símbolos nuevos: es una operación con nombre sobre un recurso. Rutas con funciones manejadoras: `PROCESSES.md` § 2 excluye que el anfitrión llame al programa |
+| D-05 | `std/net` no hace PUT ni DELETE, ni da el estado o las cabeceras de la respuesta | **`net::request`**, que devuelve los tres: estado, cabeceras y cuerpo | Una función por método |
+| D-06 | ¿Cómo redondea `#.N`? | **Lo que se ve escrito**, con la mitad alejándose del cero: `#.2\|1.005\|` es `1.01` | El valor binario exacto, como Python: `1.0` para `1.005` y `2.67` para `2.675` |
+| D-07 | Si `:>` falla cuando ya salía otro error, ¿cuál sale? | **El primero**, que es la causa | El segundo, como hoy en los cuatro motores |
+
+`std/proc` ya estaba decidido el 2026-12-08 (D-32 de la v0.0.12, `zymbol-design/PROCESSES.md`).
+
+## Orden de trabajo
+
+### 1. Los fallos que encontró ZEBOL
+
+Sus oráculos (`~/github/ZEBOL/pruebas/oraculos.py`) comparan los dos lenguajes. Vueltos a ejecutar aquí el 2026-12-24 con
+el binario v0.0.12. Falta darles ficha en `ZyDDT/HALLAZGOS/`.
+
+| Qué | Medido |
+|---|---|
+| En la VM, `t$+ "ab"` sobre un texto lo copia entero cada vez | 20 000 añadidos piden 1 203 MB; en el tree-walker, 1,5 MB. `--count` dice `copied=0` |
+| Un `>>` sin `¶` seguido de una línea que empieza por `!?` no se analiza | `expected expression, found '!?'`, en los cuatro motores |
+| `#.N` no sigue una regla (D-06) | `1.005` → `1`, `2.675` → `2.68`, `0.285` → `0.28`. Y divergen: `zymbol.js` da `2.67` para `2.675` |
+| Un error en `:>` tapa la causa (D-07) | en los cuatro motores |
+
+### 2. `/` y `/!` (D-01, D-02)
+
+`/!` se deriva: `!` ya trunca en `##!` y en `#!N`. Está libre: hoy `a /! b` se lee `a / (!b)`, que siempre falla.
+
+Lo que cambia, medido el 2026-12-24 con el tree-walker instrumentado, sobre el corpus y nueve suites de aplicaciones:
+
+| | Archivos | Cambian |
+|---|---|---|
+| Corpus | 753 | 17 |
+| Aplicaciones (sin ZyBank, que necesita `std/db`) | 70 | 22: 21 paran con un error y 1, de `serpiente`, cambia sin parar |
+
+La medida sólo ve lo que las pruebas ejecutan. Por eso se migra leyendo cada `/` entre enteros, no sólo lo que falle:
+hay unas 370 divisiones en el corpus, 690 en los ejemplos de la web, 115 en las aplicaciones y 26 en el curso.
+
+- **El verificador** dice `/!` cuando un Float llega a una posición, un rango o una cuenta.
+- **`/=`** sigue a `/`: `a /= 2` deja un Float.
+- **Los paquetes**: un `.zyp` con `engine = ">=0.0.9"` arrancaría en la 0.0.13 y calcularía otra cosa. Los que dividen
+  enteros se regeneran con `/!` y piden `>=0.0.13`.
+
+### 3. Enteros de 64 bits (D-03)
+
+Va después de `/!`, porque sin división entera propia no hay forma exacta de dividir por encima de 2⁵³.
+
+- La regla vive en `zymbol_common::num` y en sus copias de `zymbol.js` y `zymbol_vm.js`.
+- **`std/json`**: `1234567890123456789` se lee hoy `1234567890123456800`, sin aviso. Pasa a ser exacto.
+- **`std/db`**: un `BIGINT` grande llega hoy como String. Pasa a ser Int.
+- **Comparar un Int con un Float** por encima de 2⁵³ tiene que ser exacto: convertir el Int a Float lo redondea.
+- En el navegador, medido en un bucle aislado y no en el motor: `Number` con salida a `BigInt` no fue más lento que hoy
+  con números pequeños. Falta medirlo en `zymbol_vm.js`.
+
+### 4. `std/proc`, fase 1
+
+Según `PROCESSES.md`: con tuberías, sin terminal. Deja hecha la base que necesita `std/web`: el recurso con nombre, los
+hilos del anfitrión que llenan una cola, y la lectura con límite de espera.
+
+### 5. `std/web` y `net::request` (D-04, D-05)
+
+La forma, comprobada el 2026-12-24 en los dos motores Rust con un módulo simulado en Zymbol:
+
+```text
+<# std/web => w
+
+atender(p) {
+    partes = p.path $/ '/'
+    ? p.method == "GET" && partes$# == 3 && partes[2] == "clientes" {
+        <~ (200, "cliente " partes[3])
+    }
+    <~ (404, "no existe")
+}
+
+w::listen("api", "127.0.0.1", 8080)
+@ {
+    p = w::next("api", 1000)
+    ? p == ##_ { @> }
+    (estado, cuerpo) = atender(p)
+    w::reply("api", p, estado, cuerpo)
+}
+```
+
+- Las peticiones se atienden de una en una. Efecto `net` para `--effects` y `--deny`.
+- Sin HTTPS propio: va detrás de un proxy. En el navegador, el módulo se rechaza, como `std/db`.
+- Antes de construirlo, su documento en `zymbol-design/`, como tuvo `std/proc`.
+
+### 6. Las cuatro ideas aplazadas de la v0.0.12
+
+Sin decidir: IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2`), GAP-VMJS-001 (`<<` dentro del comparador de `$^`, en el
+navegador) e IDEA-TET-007 (los símbolos de tipo en una expresión). Están en `ZyDDT/PENDIENTES.md`.
+
+---
+
+## Detalles por decidir
+
+Salieron al escribir el plan y **no** están aprobados. Cada uno lleva su recomendación.
+
+| Qué | Recomendación |
+|---|---|
+| `7.5 /! 2`: ¿`/!` acepta un Float? | No, `##Type`: para truncar un Float ya está `##!`. Así `/!` da siempre un Int exacto |
+| Lo que el servidor contesta sin que el programa se entere: petición mal escrita, cuerpo demasiado grande, sin memoria | 400, 413 y 503, como ZEBOL (su regla R11-51) |
+| ¿Cómo se para un servidor? | `w::close(nombre)`, y siempre al acabar el programa, como en `std/proc` (P-7) |
+
+## ZEBOL usa la v0.0.12
+
+Sus oráculos leían `interpreter/target/release/zymbol`, que cambia con cada compilación de esta rama. Desde el 2026-12-24
+usan una copia fija del binario v0.0.12, `ZEBOL/.trabajo/zymbol-0.0.12`.
