@@ -48,7 +48,7 @@ which entered the release cycle (D-02) — and pushed the same day (D-03).
 | D-33 | Ctrl+/ arriving as `7` is the terminal's doing: closed, not asked of the terminal in this version | DIS-ZYE-003 |
 
 The `--keys` script names every new key (`HOME`, `END`, `PGUP`, `PGDN`, `DEL`, `BACKTAB`,
-`F1`…`F12`, `SHIFT+`, `ALT+`, `RESIZE rows cols`) and the cursor (`[cursor r,c]`). Two
+`F1`…`F12`, `SHIFT+`, `ALT+`, `CTRL+`, `RESIZE rows cols`) and the cursor (`[cursor r,c]`). Two
 instructions were added for it, `ReadKeyMods` and `ShowCursor`. The frame uncovered
 ZYVM-033 (`¶` written as LF inside `>>|` by the VM, a staircase since v0.0.11); the
 playground's keys, BUG-ZYB-006 and ZYJS-074; the formatter, GLB-153. All fixed.
@@ -110,8 +110,10 @@ v0.0.11 manuals with them.
 
 - **D-06**: `.zyb`, deferred twice in v0.0.11, is **dismissed**, with its reason written in
   `ROADMAP.md` § Bytecode File Format: it would save 1–15 ms over `zymbol run`.
-- **D-10**: `engine = ">=0.0.9"` in GO, serpiente, klingon and Chaturanga stays — measured
-  against the v0.0.9 release binary, it is true.
+- **D-10**: `engine = ">=0.0.9"` in serpiente, klingon and Chaturanga stays — measured
+  against the v0.0.9 release binary when it was decided, and against v0.0.11's on 2026-12-23,
+  it is true. It stopped being true for GO, which since D-25 writes characters with `|n|` and
+  `#|c|`: GO, ZyBank and ZyTetris ask for `>=0.0.12`.
 - **D-11**: without the SignPath secrets, the Windows release workflow builds the `.msi`
   and the signing job is *skipped*, not red.
 - `gate.yml`'s unit-test job takes `zyquality`'s branch, and `verify-deb.sh` runs the
@@ -120,7 +122,15 @@ v0.0.11 manuals with them.
   `setup-node@v7`, `setup-python@v7`, `upload-artifact@v7`, `download-artifact@v8`, in the
   interpreter's five workflows and `vscode`'s release. `web` was already there.
 
-### Memory (2026-12-15 to 2026-12-17)
+### The playground (2026-12-23)
+
+Every example was opened and run in a browser, in both engines. `>>|` now draws a text by
+grapheme cluster in `std/term`'s columns, and on the light theme a color asked for without a
+background keeps enough contrast to be read. The published `zytetris.zyp` used `##!` on a Char
+and no longer started: it and `go.zyp` are rebuilt from their repositories, and the gate now
+compiles every program inside a `.zyp`. New: the game Farero and a tour of text and bytes.
+
+### Memory (2026-12-15 to 2026-12-19)
 
 **D-35, a limit read live, not written.** The design is `zymbol-design/MEMORY_LIMITS.md`
 (M-1…M-5). Before it, the two Rust engines aborted with Rust's own message (exit 134),
@@ -177,10 +187,10 @@ group held with no process killed by the system (run 50481947979).
 
 ## Part II — What remains before the tag
 
-| | What | State on 2026-12-23 |
+| | What | State on 2026-12-24 |
 |---|---|---|
 | CHANGELOG | `[0.0.12]` completed and dated | **done 2026-12-23**: dated 2026-12-24, and what can break a program run in both versions |
-| This document | Part I checked against the branch, Verification re-run in a fresh clone | Verification **done 2026-12-23**, in a fresh clone; Part I still to be read against the branch before the tag |
+| This document | Part I checked against the branch, Verification re-run in a fresh clone | Verification **done 2026-12-23**, in a fresh clone; Part I **read 2026-12-24** against the branch |
 | Moved to v0.0.13, undecided | IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2 "…"`), GAP-VMJS-001 (`<<` inside a `$^` comparator, in the browser), IDEA-TET-007 (type symbols of `#?` in an expression) | **deferred by the author on 2026-12-21**: none of them blocks this release |
 | Installers | `packaging/verify/run-local.sh --scope full`, and a rehearsal of the release workflows from the branch against a draft release | the first **done 2026-12-21** in a fresh clone: 44 of 44 checks. It was red first, for its own question: it expected `zymbol lsp` to end with 0 at the end of its input, and since GLB-155 that is 1 without a `shutdown`; it now asks a whole handshake. The rehearsal was **run 2026-12-22** against a draft, since deleted: the Linux and macOS binaries and the unsigned `.msi` built, their checksums right. Its `.deb` check failed for the order alone — it clones `zyquality` from `main`, where `zyq` is not yet in Python — so `zyquality` is merged before the interpreter; the same `.deb` passed 44 of 44 against the branch |
 | D-35 off Linux | run on GitHub's runners: Windows holds, its Job Object and the administrator's file included; macOS's system wall holds since GLB-160 was corrected (D-38); the administrator's file holds on every runner | **done 2026-12-19**, every macOS group with no process killed by the system. Left: the administrator's file on the Raspberry Pi, which needs the author's `sudo` |
