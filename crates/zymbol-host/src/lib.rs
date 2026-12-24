@@ -20,6 +20,9 @@ use zymbol_vm::Value;
 #[cfg(feature = "db")]
 mod db;
 
+pub mod memory;
+pub mod memory_config;
+
 // ── The terminal ─────────────────────────────────────────────────────────────
 
 /// Restores the terminal on drop, regardless of control-flow path.
@@ -41,37 +44,73 @@ pub struct NativeTerminal {
     /// live as long as the TUI they opened — across every nested run of the
     /// VM's loop.
     tui_stack: Vec<TuiGuard>,
+    /// What the open `>>|` has drawn since the program last waited
+    /// (GAP-ZYE-015): shown by `zymbol_common::screen::show` at `<<|`, `<<|?`,
+    /// `@~`, `<<` and the end of the block. Always empty outside `>>|`.
+    frame: Vec<u8>,
+    /// Where `>>~ (row, col)` showed the cursor in the open `>>|` (D-16);
+    /// `None` while it is hidden, which is how `>>|` begins.
+    caret: Option<(u16, u16)>,
+    /// The cursor of each `>>|` that encloses the open one, given back when
+    /// the inner one ends.
+    outer_carets: Vec<Option<(u16, u16)>>,
 }
 
 impl NativeTerminal {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn in_tui(&self) -> bool {
+        !self.tui_stack.is_empty()
+    }
+
+    /// Inside `>>|`, into the frame; outside it, straight to the terminal.
+    fn draw(&mut self, bytes: &[u8]) {
+        if self.in_tui() {
+            zymbol_common::screen::put(&mut self.frame, bytes, self.caret);
+        } else {
+            let mut out = std::io::stdout();
+            out.write_all(bytes).ok();
+            out.flush().ok();
+        }
+    }
+
+    /// The program waits: the terminal gets the frame.
+    fn show(&mut self) {
+        zymbol_common::screen::show(&mut self.frame, self.caret);
+    }
 }
 
 impl Terminal for NativeTerminal {
     fn sleep(&mut self, ms: u64) {
+        self.show();
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 
     fn clear(&mut self) {
-        crossterm::execute!(std::io::stdout(),
+        let mut buf: Vec<u8> = Vec::new();
+        crossterm::queue!(buf,
             crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
             crossterm::cursor::MoveTo(0, 0)).ok();
+        self.draw(&buf);
     }
 
     fn size(&mut self) -> (u16, u16) {
         crossterm::terminal::size().unwrap_or((80, 24))
     }
 
-    fn read_key(&mut self, blocking: bool, _out: &mut dyn Write) -> Result<char, TerminalError> {
+    fn read_key(&mut self, blocking: bool, _out: &mut dyn Write) -> Result<(char, i64), TerminalError> {
         use crossterm::event::{self, Event};
+        self.show();
         if blocking {
             loop {
                 match event::read() {
                     Ok(Event::Key(key)) if is_key_press(&key) => {
                         return Ok(map_key_code(&key))
                     }
+                    // The window changed size: `⤢` (D-17, GAP-ZYE-012).
+                    Ok(Event::Resize(..)) => return Ok(resized()),
                     Ok(_) => continue,
                     Err(e) => return Err(TerminalError::Abort(e.to_string())),
                 }
@@ -81,11 +120,15 @@ impl Terminal for NativeTerminal {
         // that is not one — see the tree-walker's execute_key_input for why a
         // single read per call makes a game loop fall a fixed number of ticks
         // behind on Windows.
-        let mut found = '\0';
+        let mut found = ('\0', 0);
         while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
             match event::read() {
                 Ok(Event::Key(key)) if is_key_press(&key) => {
                     found = map_key_code(&key);
+                    break;
+                }
+                Ok(Event::Resize(..)) => {
+                    found = resized();
                     break;
                 }
                 Ok(_) => continue,
@@ -96,7 +139,8 @@ impl Terminal for NativeTerminal {
     }
 
     fn read_line(&mut self, prompt: Option<&str>) -> Result<String, String> {
-        let in_tui = !self.tui_stack.is_empty();
+        let in_tui = self.in_tui();
+        self.show();
         if let Some(p) = prompt {
             print!("{}", p);
             std::io::stdout().flush().ok();
@@ -108,7 +152,10 @@ impl Terminal for NativeTerminal {
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line).ok();
         if in_tui {
-            crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide).ok();
+            // Back where the program left it: hidden, or at its `>>~ (row, col)`.
+            let mut out = std::io::stdout();
+            out.write_all(&zymbol_common::screen::caret_bytes(self.caret)).ok();
+            out.flush().ok();
             if let Err(e) = crossterm::terminal::enable_raw_mode() {
                 return Err(format!("input: failed to restore raw mode: {}", e));
             }
@@ -120,11 +167,18 @@ impl Terminal for NativeTerminal {
         host::stdout_hint(hint);
     }
 
-    /// One `>>~`: the move, the style, the text and the reset are queued into one buffer
-    /// and reach the terminal in a single write. Each used to be an `execute!` of its own,
-    /// and every `execute!` flushes, so the terminal was free to show every state in
+    /// One `>>~`: the move, the style, the text and the reset, as one piece. Inside `>>|`
+    /// it joins the frame; outside, it is one write. Each used to be an `execute!` of its
+    /// own, and every `execute!` flushes, so the terminal was free to show every state in
     /// between (GAP-ZYE-015, ZyEdit/HALLAZGOS.md). The tree-walker's `emit_positioned`
     /// writes the same bytes the same way; the two must stay alike.
+    /// The tree-walker's `execute_caret` sends the same bytes the same way.
+    fn set_caret(&mut self, caret: Option<(u16, u16)>) {
+        self.caret = caret;
+        let bytes = zymbol_common::screen::caret_bytes(caret);
+        self.draw(&bytes);
+    }
+
     fn print_at(&mut self, at: Option<(u16, u16)>, style: Style, text: &str) {
         use crossterm::{cursor, queue, style as st};
         let mut buf: Vec<u8> = Vec::new();
@@ -138,11 +192,11 @@ impl Terminal for NativeTerminal {
         if style.bold || style.italic || style.underline || style.fg.is_some() || style.bg.is_some() {
             queue!(buf, st::SetAttribute(st::Attribute::Reset)).ok();
         }
-        let mut out = std::io::stdout();
-        out.write_all(&buf).ok();
-        out.flush().ok();
+        self.draw(&buf);
     }
 
+    /// `Ok(true)`: a `>>` inside the block comes to [`Terminal::write`], so that it
+    /// joins the frame in the order it was written.
     fn enter_tui(&mut self) -> Result<bool, String> {
         // The language's words when there is no terminal, as in the
         // tree-walker and zyjs (P4-3 E5, 2026-09-26).
@@ -152,6 +206,8 @@ impl Terminal for NativeTerminal {
                 return Err("failed to enable raw mode: not a terminal".to_string());
             }
         }
+        // A `>>|` inside another: what the outer one drew is shown first.
+        self.show();
         if let Err(e) = crossterm::terminal::enable_raw_mode() {
             return Err(format!("failed to enable raw mode: {}", e));
         }
@@ -165,21 +221,42 @@ impl Terminal for NativeTerminal {
         }
         self.tui_stack.push(TuiGuard);
         zymbol_common::screen::opened();
-        Ok(false)
+        self.outer_carets.push(self.caret.take());
+        Ok(true)
     }
 
     /// Pop the guard — its Drop performs cleanup. If the VM's `ExitTui` is
     /// skipped (`@:label!`, an error), the guard is dropped by `release`.
     fn exit_tui(&mut self, _out: &mut dyn Write) -> std::io::Result<()> {
+        self.show();
         self.tui_stack.pop();
+        self.caret = self.outer_carets.pop().flatten();
         Ok(())
     }
 
-    fn write(&mut self, _text: &str) {}
+    fn write(&mut self, text: &str) {
+        self.draw(text.as_bytes());
+    }
+
+    /// `¶` in raw mode: `\n` alone moves down without going back to the first
+    /// column, so the tree-walker has always written `\r\n` here. The VM wrote
+    /// `\n` and drew `>> … ¶` as a staircase (ZYVM-033).
+    fn newline(&mut self) {
+        self.draw(b"\r\n");
+    }
 
     fn release(&mut self) {
+        self.show();
         self.tui_stack.clear();
+        self.caret = None;
+        self.outer_carets.clear();
     }
+}
+
+/// `⤢`: the window changed size (D-17); the tree-walker's `resized`.
+fn resized() -> (char, i64) {
+    use zymbol_common::keys::{self, Code, Mods};
+    keys::key(Code::Resize, Mods::default())
 }
 
 /// Is this a key going *down*, as opposed to coming back up?
@@ -197,46 +274,37 @@ fn is_key_press(key: &crossterm::event::KeyEvent) -> bool {
 ///
 /// Mirrors the tree-walker's `map_key_code`; the two must agree or the engines
 /// diverge on the keyboard, which only the pty harness can catch.
-fn map_key_code(key: &crossterm::event::KeyEvent) -> char {
-    use crossterm::event::{KeyCode::*, KeyModifiers};
-
-    // Ctrl+letter is a control character, and that is what the terminal puts on
-    // the wire: Ctrl+A is 0x01, Ctrl+S is 0x13. crossterm hands it over
-    // decoded — `Char('a')` with CONTROL set — and this function used to read
-    // the code and drop the modifiers, so Ctrl+A arrived as the letter `a`
-    // (BUG-ZYB-006). Not "the combination never arrived": it arrived wearing
-    // another key's clothes, which is worse — a Ctrl+X shortcut fired when the
-    // user typed an x into a text field, and no full-screen program could offer
-    // Ctrl+S, Ctrl+Q or Ctrl+C at all.
-    //
-    // Handing back the control character adds nothing to the language: `0d1`
-    // already writes it, and `##!t < 32` already asks the question.
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        if let Char(c) = key.code {
-            let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_lowercase() {
-                return (lower as u8 - b'a' + 1) as char;
-            }
-        }
-    }
-
-    match key.code {
-        Char(c) => c,
-        Up      => '\u{2191}',
-        Down    => '\u{2193}',
-        Left    => '\u{2190}',
-        Right   => '\u{2192}',
-        Enter   => '\n',
-        Esc     => '\x1B',
-        // Tab and Backspace used to fall through to `'\0'` together, so a
-        // program could not tell them apart — harmless in a numeric field,
-        // which is why ZyBank treated both as "delete", and impossible in a
-        // form where Tab moves between fields: every jump would erase a
-        // character. Both now carry what the terminal sends for them.
-        Tab       => '\t',      // 0d9
-        Backspace => '\x7F',    // 0d127 — DEL, which is what a terminal sends
-        _         => '\0',
-    }
+fn map_key_code(key: &crossterm::event::KeyEvent) -> (char, i64) {
+    use crossterm::event::{KeyCode as K, KeyModifiers as M};
+    use zymbol_common::keys::{self, Code, Mods};
+    // What each key is, and which modifiers `m` reports, is decided once in
+    // `zymbol_common::keys` (D-13, D-14, D-15): this only names crossterm's
+    // event in its terms.
+    let code = match key.code {
+        K::Char(c) => Code::Char(c),
+        K::Up => Code::Up,
+        K::Down => Code::Down,
+        K::Left => Code::Left,
+        K::Right => Code::Right,
+        K::Enter => Code::Enter,
+        K::Esc => Code::Esc,
+        K::Tab => Code::Tab,
+        K::BackTab => Code::BackTab,
+        K::Backspace => Code::Backspace,
+        K::Home => Code::Home,
+        K::End => Code::End,
+        K::PageUp => Code::PageUp,
+        K::PageDown => Code::PageDown,
+        K::Delete => Code::Delete,
+        K::F(n) => Code::F(n),
+        _ => Code::Other,
+    };
+    let mods = Mods {
+        shift: key.modifiers.contains(M::SHIFT),
+        alt: key.modifiers.contains(M::ALT),
+        ctrl: key.modifiers.contains(M::CONTROL),
+    };
+    keys::key(code, mods)
 }
 
 // ── The rest of the system ───────────────────────────────────────────────────

@@ -38,13 +38,13 @@ jobs:
     name: Rust — tests, formatting, build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -96,9 +96,22 @@ jobs:
       # through. A clone of this repository alone therefore cannot run its own
       # test suite, which is worth knowing and is not something this workflow
       # should paper over.
+      # The same rule as the gate job below: THIS branch when zyquality has it,
+      # its default branch otherwise. Until v0.0.12 this step always took the
+      # default branch, so on a version branch the analyzer's fixtures were
+      # last release's corpus.
       - name: The corpus, for the analyzer's fixtures
-        run: git clone --depth 1 https://github.com/zymbol-lang/zyquality.git
-          "${{ runner.temp }}/zyquality"
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DEST: ${{ runner.temp }}/zyquality
+        run: |
+          url=https://github.com/zymbol-lang/zyquality.git
+          if git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null; then
+            echo "  zyquality@$BRANCH"
+          else
+            git clone --depth 1 "$url" "$DEST"
+            echo "  zyquality@(default)"
+          fi
 
       - name: Unit and integration tests
         env:
@@ -114,7 +127,7 @@ jobs:
       # zyquality reaches ../interpreter and ../web, ZyDDT reaches ../web and
       # ../vscode, zyquality/project/apps.toml names ../GO/試験 and its kin.
       - name: Interpreter
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: interpreter
 
@@ -205,7 +218,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -213,14 +226,14 @@ jobs:
       # `tomllib`, which is 3.11 and up, and ubuntu-22.04 ships 3.10. The first
       # run of this workflow died there. Pinning it here means the gate does not
       # depend on which Python a runner image happens to carry that month.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
-      - name: OCaml for zyq, and the SQLite driver ZyBank keeps its money in
-        # `zyq` is written in OCaml with no dune and no opam switch — ocamlopt
-        # and the unix library that ships with it. It is not committed
-        # (zyquality/.gitignore), so it is built here.
+      - name: The SQLite driver ZyBank keeps its money in
+        # `zyq` needs nothing here: it is Python, and the step above already put
+        # a Python on the runner. Until 2026-12-15 it was an OCaml binary built
+        # from source in this job, and this step installed ocaml-nox for it.
         #
         # ZyBank is a ledger and it stores the ledger in SQLite through std/db,
         # which reaches it through unixODBC. Without the driver its suite does
@@ -231,7 +244,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            ocaml-nox unixodbc libsqliteodbc
+            unixodbc libsqliteodbc
           odbcinst -q -d
 
           # The three std/db tests connect through a data source named
@@ -245,7 +258,7 @@ jobs:
           printf '\n[zymbol_sqlite]\nDriver = SQLite3\nDatabase =\n' >> ~/.odbc.ini
           odbcinst -q -s
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -270,10 +283,6 @@ jobs:
         run: |
           echo "ZYMBOL_BIN=$GITHUB_WORKSPACE/interpreter/target/release/zymbol" >> "$GITHUB_ENV"
           echo "$GITHUB_WORKSPACE/interpreter/target/release" >> "$GITHUB_PATH"
-
-      - name: Build zyq
-        working-directory: zyquality
-        run: make
 
       # One command, one verdict. `zyq suite` runs the differential questions it
       # asks itself and every suite registered in suites.toml — which now

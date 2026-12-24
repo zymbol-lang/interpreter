@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use zymbol_common::{Items, Nest};
 use thiserror::Error;
 use zymbol_ast::{
     Block, Expr, Program, Statement, TryStmt, CatchClause,
@@ -292,6 +293,11 @@ impl ErrorValue {
     pub fn depth(message: impl Into<String>) -> Self {
         Self::new("Depth", message)
     }
+
+    /// Create a Memory error — the system would be left under its reserve (D-35).
+    pub fn memory(message: impl Into<String>) -> Self {
+        Self::new("Memory", message)
+    }
 }
 
 /// The type symbol a value carries, before any refinement.
@@ -365,8 +371,8 @@ pub enum Value {
     Float(f64),
     Char(char),
     Bool(bool),
-    Array(Rc<Vec<Value>>),
-    Tuple(Rc<Vec<Value>>),
+    Array(Rc<Items<Value>>),
+    Tuple(Rc<Items<Value>>),
     /// The dictionary, `#(…)`: keys in insertion order, found by hash (GLB-132).
     NamedTuple(Rc<zymbol_common::Dict<Value>>),
     /// Boxed, as `Error` is: inline, a `FunctionValue` (120 bytes) made every
@@ -376,6 +382,34 @@ pub enum Value {
     /// Error value for try-catch error handling
     Error(Box<ErrorValue>),
     Unit,
+}
+
+/// Releasing a collection never recurses (GLB-154): see `zymbol_common::nest`.
+impl Nest for Value {
+    #[inline]
+    fn owns_nest(&self) -> bool {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            Value::NamedTuple(rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            _ => false,
+        }
+    }
+
+    fn take_nested(&mut self, pending: &mut Vec<Value>) {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) => {
+                if let Some(items) = Rc::get_mut(rc) {
+                    items.drain_nested_into(pending);
+                }
+            }
+            Value::NamedTuple(rc) => {
+                if let Some(fields) = Rc::get_mut(rc) {
+                    fields.drain_nested_into(pending);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Value {
@@ -499,8 +533,8 @@ impl PartialEq for FunctionValue {
 /// `$>` mapping over it, `json::encode` walking it — wants owned values, and
 /// this hands them over without a copy whenever the value was a temporary.
 #[inline]
-pub(crate) fn own_elements(rc: Rc<Vec<Value>>) -> Vec<Value> {
-    Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone())
+pub(crate) fn own_elements(rc: Rc<Items<Value>>) -> Vec<Value> {
+    Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone()).into_vec()
 }
 
 /// `own_elements` for a dictionary's `(key, value)` pairs.
@@ -514,13 +548,13 @@ impl Value {
     /// SHARED, so nothing outside this module should have to spell it.
     #[inline]
     pub fn array(elements: Vec<Value>) -> Value {
-        Value::Array(Rc::new(elements))
+        Value::Array(Rc::new(Items::from(elements)))
     }
 
     /// Build a positional tuple.
     #[inline]
     pub fn tuple(elements: Vec<Value>) -> Value {
-        Value::Tuple(Rc::new(elements))
+        Value::Tuple(Rc::new(Items::from(elements)))
     }
 
     /// Build a dictionary (named tuple), from its `(key, value)` pairs in order.
@@ -858,6 +892,13 @@ pub struct Interpreter<W: Write> {
     /// `zymbol run --keys` (D11): the screen `>>|` draws on and the keys `<<|`
     /// reads, when there is no terminal to take over. `None` is the ordinary run.
     pub(crate) headless: Option<zymbol_common::vscreen::Headless>,
+    /// What the open `>>|` has drawn on the real terminal since the program last
+    /// waited (GAP-ZYE-015): shown by `zymbol_common::screen::show` at `<<|`,
+    /// `<<|?`, `@~`, `<<` and the end of the block. Always empty outside `>>|`.
+    pub(crate) frame: Vec<u8>,
+    /// Where `>>~ (row, col)` showed the terminal's cursor in the open `>>|`
+    /// (D-16); `None` while it is hidden, which is how `>>|` begins.
+    pub(crate) caret: Option<(u16, u16)>,
     /// TCO support: name of the currently executing function (None = not in a function).
     /// Used to detect `<~ f(same_args)` tail-call patterns.
     pub(crate) current_function: Option<String>,
@@ -1471,6 +1512,8 @@ impl Interpreter<std::io::Stdout> {
             try_depth: 0,
             tui_depth: 0,
             headless: None,
+            frame: Vec::new(),
+            caret: None,
             current_function: None,
             tco_pending: false,
             tco_args: Vec::new(),
@@ -1531,6 +1574,8 @@ impl<W: Write> Interpreter<W> {
             try_depth: 0,
             tui_depth: 0,
             headless: None,
+            frame: Vec::new(),
+            caret: None,
             current_function: None,
             tco_pending: false,
             tco_args: Vec::new(),
@@ -2185,7 +2230,7 @@ impl<W: Write> Interpreter<W> {
             // A mismatch is an error rather than a silent reinterpretation (REFERENCE.md L32).
             DestructurePattern::Array(items) => {
                 let elements: Vec<Value> = match &rhs {
-                    Value::Array(arr) => (**arr).clone(),
+                    Value::Array(arr) => arr.to_vec(),
                     _ => return Err(RuntimeError::Generic {
                         message: format!(
                             "array pattern '[ … ]' requires an array, got {}",
@@ -2198,7 +2243,7 @@ impl<W: Write> Interpreter<W> {
             }
             DestructurePattern::Positional(items) => {
                 let elements: Vec<Value> = match &rhs {
-                    Value::Tuple(tup) => (**tup).clone(),
+                    Value::Tuple(tup) => tup.to_vec(),
                     _ => return Err(RuntimeError::Generic {
                         message: format!(
                             "tuple pattern '( … )' requires a tuple, got {}",
@@ -2516,6 +2561,7 @@ impl<W: Write> Interpreter<W> {
                     "Parse" => ErrorValue::parse(m),
                     // A subscript that is not there (GLB-099).
                     "IO" => ErrorValue::io(m),
+                    "Memory" => ErrorValue::memory(m),
                     _ => ErrorValue::generic(m),
                 })
             }
@@ -2539,6 +2585,7 @@ impl<W: Write> Interpreter<W> {
                     "Div" => ErrorValue::div(m),
                     "Parse" => ErrorValue::parse(m),
                     "Depth" => ErrorValue::depth(m),
+                    "Memory" => ErrorValue::memory(m),
                     _ => ErrorValue::generic(m),
                 })
             }

@@ -1,16 +1,26 @@
 # Zymbol-Lang — Roadmap
 
-> Current status: **v0.0.11 (released 2026-11-01)** — an *optimization* release: the register
+> Current status: **v0.0.12 (2026-12-24)** — the first release announced as a **public
+> alpha**; its theme is the terminal and text: whole frames inside `>>|`, the modifiers and the
+> keys that never arrived, the cursor, `std/text`, bytes as Chars, and one form per direction
+> between a character, its code and its digits. Outside the theme, a program can no longer take
+> its host down by memory. The plan is `ROADMAP_V0012_ES.md`, the account `IMPL_V0012.md`.
+> Validation (measured 2026-12-23 in a fresh clone of the `v0.0.12` branches, `776edd9`):
+> **753 corpus files, 747 agreeing, 0 diverging** across all four engines; **1211 unit
+> tests**, 0 failed; **1 797 ZyDDT cells**, all agreeing, none KNOWN; **293 findings closed,
+> none open**; `zyq suite` reports **all gates pass**. What is still open is listed in
+> `ZyDDT/PENDIENTES.md`; `std/proc` (D-32) is decided, to be built in v0.0.13.
+>
+> Previously: **v0.0.11 (released 2026-11-01)** — an *optimization* release: the register
 > VM is the default engine, in the CLI and in the playground through a JavaScript port of it,
 > and what each operation costs is measured and brought down — time and memory, against
 > Python as the reference and without changing the language. The plan and its progress are
 > in `ROADMAP_V0011_ES.md`, the account in `IMPL_V0011.md`.
-> Validation (measured 2026-10-31 in a fresh clone of the `v0.0.11` branches, `5a95444`):
+> At its release (measured 2026-10-31 in a fresh clone of the `v0.0.11` branches, `5a95444`):
 > **722 corpus files, 716 agreeing, 0 diverging** across all four engines; **1111 unit
 > tests**, 0 failed; **1 768 ZyDDT cells**, all agreeing, none KNOWN; **277 findings closed,
 > none open** — the most recent, GLB-151, found by rehearsing the release workflows on
-> 2026-10-31; `zyq suite` reports **all gates pass**, with no `cost` case KNOWN. What is
-> still open is listed in `ZyDDT/PENDIENTES.md`.
+> 2026-10-31; `zyq suite` reports **all gates pass**, with no `cost` case KNOWN.
 >
 > Previously: **v0.0.10 (released 2026-10-12)** — a *measurement* release: nothing in it was
 > planned as a feature, it is what a systematic question finds when it is asked some 1 700
@@ -91,7 +101,7 @@
 | A named function sees only its parameters; a lambda inherits its enclosing scope (MEM-2, MEM-6) | ✅ v0.0.10 |
 | A condition of `?` / `_?` is a Bool and nothing else (static where the type is known, `##Type` at run time) | ✅ v0.0.10 |
 | `##Kind("message")` builds an error; `##Kind(m) =>` reads its message back | ✅ v0.0.10 |
-| `##'expr` — an Int code point to its Char, a sibling of `###` and `##.` | ✅ v0.0.10 |
+| `##'expr` — an Int code point to its Char, a sibling of `###` and `##.` | ✅ v0.0.10 — removed in v0.0.12 for `\|n\|` (D-24, D-25) |
 | A command's exit status is a soft `##IO` that carries it | ✅ v0.0.10 |
 | A subscript takes its own arguments: `</ app.zy -L es --list />` | ✅ v0.0.10 |
 | A slice written high-to-low builds backwards: `a$[3..1]` → `[30, 20, 10]` | ✅ v0.0.10 |
@@ -295,6 +305,15 @@ tree-walker on 2026-10-11) — was fixed on 2026-10-19 and is held by `autofree/
 ### Medium Term
 
 #### Bytecode File Format (`.zyb`)
+
+> **Dismissed by the author on 2026-11-22** (v0.0.12, decision D-06; it had been deferred
+> twice, from v0.0.11 stage 3.3). Measured on 2026-10-20 (`ROADMAP_V0011_ES.md` § 3.3): the
+> most a `.zyb` can save is what separates `zymbol run x.zy` from the executable of
+> `zymbol build --release`, which already carries the bytecode and starts without the front
+> end — 1 to 15 ms on GO's and Chaturanga's tests. As the oracle of the browser VM it is not
+> needed either: `web/zymbol_vm/tests/compile_diff.mjs` already proves `zymbol_vm.js`'s
+> bytecode identical to Rust's. Reopen it if an engine that only executes, with no front end,
+> is ever asked for. The text below is the proposal as it stood, kept as the reason.
 
 Introduce a first-class bytecode format so compiled programs can be distributed and
 executed independently of the source code and compilation pipeline.

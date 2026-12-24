@@ -2,6 +2,7 @@
 //!
 //! Supports interpreter (debug) and native compilation (release)
 
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -23,10 +24,16 @@ use zymbol_package::{
     Manifest, PackageError, PackageMeta, ScriptEntry,
 };
 
+// `--version` prints the release's public stage after the version: "(alpha)".
+// A label, never part of the semver version (decision D-01, v0.0.12): with
+// `0.0.12-alpha` as the crate version every existing `.zyp` would stop running,
+// because a pre-release only satisfies a requirement that names the same
+// `0.0.12-…` — `engine = ">=0.0.11"` evaluates to false. Scripts that read
+// `--version` look for the version as a substring, so the suffix is safe.
 #[derive(Parser)]
 #[command(name = "zymbol")]
 #[command(about = "Zymbol-Lang compiler and interpreter", long_about = None)]
-#[command(version)]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (alpha)"))]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -79,7 +86,7 @@ enum Commands {
         count: bool,
 
         /// Refuse the program, before any of it runs, if anything it can reach uses one of
-        /// these effects: io, net, db, time, random (the `std/` modules), shell (`<\ \>`),
+        /// these effects: io, net, db, time, random, mem (the `std/` modules), shell (`<\ \>`),
         /// sub (`</ />`), stdin (`<<`, `<<|`) and argv (`><`). Comma-separated, or the flag
         /// repeated. Every file the entry imports or runs is read first, so an effect hidden
         /// in a module or a sub-script is refused too; a file that cannot be read is refused,
@@ -94,6 +101,16 @@ enum Commands {
         /// runs it. Without it nothing is limited.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<f64>,
+
+        /// No more memory than this for the program — a number of bytes, or one
+        /// with KiB, MiB, GiB or TiB. Near it the program meets a `##Memory`
+        /// error that `!?` catches; it is never let past it. Without it, the
+        /// limit is what the system can still give, less a reserve (by default
+        /// the larger of 256 MiB and 10 % of the RAM). An administrator's
+        /// /etc/zymbol/zymbol.toml (%ProgramData%\Zymbol\zymbol.toml) can
+        /// only be tightened by this flag, the user's file or ZYMBOL_MEMORY_*.
+        #[arg(long, value_name = "SIZE")]
+        max_memory: Option<String>,
 
         /// Arguments to pass to the script
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -149,7 +166,7 @@ enum Commands {
         /// Path to the .z file to check
         file: PathBuf,
 
-        /// Also list the program's effect surface: every use of io, net, db, time, random,
+        /// Also list the program's effect surface: every use of io, net, db, time, random, mem,
         /// shell, sub, stdin and argv in every file it can reach, with file and line —
         /// what `zymbol run --deny` decides on.
         #[arg(long)]
@@ -193,9 +210,13 @@ static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// interpreter does most — growing and freeing blocks of every size — and it
 /// made `s = s "x"` 2.1 times slower than glibc's, interpolation 1.5 (GLB-134).
 #[cfg(target_env = "musl")]
-static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+type InnerAlloc = mimalloc::MiMalloc;
+#[cfg(target_env = "musl")]
+const INNER: InnerAlloc = mimalloc::MiMalloc;
 #[cfg(not(target_env = "musl"))]
-static INNER: std::alloc::System = std::alloc::System;
+type InnerAlloc = std::alloc::System;
+#[cfg(not(target_env = "musl"))]
+const INNER: InnerAlloc = std::alloc::System;
 
 /// mimalloc as it comes keeps memory: it commits a whole arena up front and
 /// gives freed pages back a second later, and a program that grows a text
@@ -221,35 +242,11 @@ fn tune_allocator() {
     }
 }
 
-/// The allocator, counting what it is asked for (`zymbol run --count`).
-///
-/// Two thread-local increments per request and nothing else: the counters have
-/// constant initializers and no destructors, so reading them here cannot
-/// allocate and cannot recurse.
-struct CountingAllocator;
-
-unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        zymbol_common::count::alloc(layout.size());
-        unsafe { std::alloc::GlobalAlloc::alloc(&INNER, layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        zymbol_common::count::alloc(layout.size());
-        unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&INNER, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        // A growth is a request for the new size: that is what a `Vec` that
-        // doubles costs, whether or not the block could be extended in place.
-        zymbol_common::count::alloc(new_size);
-        unsafe { std::alloc::GlobalAlloc::realloc(&INNER, ptr, layout, new_size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        unsafe { std::alloc::GlobalAlloc::dealloc(&INNER, ptr, layout) }
-    }
-}
-
+/// The allocator: the guard and the counters of D-35 over `INNER`
+/// (`zymbol_host::memory::Guarded`, which the executables `zymbol build`
+/// writes install too).
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: zymbol_host::memory::Guarded<InnerAlloc> = zymbol_host::memory::Guarded(INNER);
 
 fn main() -> Result<()> {
     #[cfg(target_env = "musl")]
@@ -257,7 +254,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Run { file, vm, tw, script, keep_temp, keys, count, deny, timeout, args } => {
+        Commands::Run { file, vm, tw, script, keep_temp, keys, count, deny, timeout, max_memory, args } => {
+            arm_memory_guard(max_memory);
             COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
             if let Some(secs) = timeout {
                 if !(secs.is_finite() && secs > 0.0) {
@@ -288,8 +286,21 @@ fn main() -> Result<()> {
         Commands::Fmt { file, write, check, indent } => format_file(file, write, check, indent),
         // On the program's stack too: the REPL runs the tree-walker, whose
         // 10 000 calls the depth limit allows do not fit in 8 MiB (GLB-133).
-        Commands::Repl => on_program_stack(start_repl),
+        Commands::Repl => {
+            arm_memory_guard(None);
+            on_program_stack(start_repl)
+        }
         Commands::Lsp { .. } => start_lsp(),
+    }
+}
+
+/// Watch the memory a program takes (D-35): install the system's reader, read
+/// every layer of configuration, and arm the guard. A configuration that cannot
+/// be read stops `zymbol` here, with status 2, before anything runs.
+fn arm_memory_guard(cli_max: Option<String>) {
+    if let Err(e) = zymbol_host::memory::arm(cli_max) {
+        eprintln!("error: memory configuration: {}", e);
+        std::process::exit(2);
     }
 }
 
@@ -332,10 +343,10 @@ fn start_repl() -> Result<()> {
 
 #[cfg(feature = "lsp")]
 fn start_lsp() -> Result<()> {
+    // `run` ends the process itself: see its doc for why it cannot return.
     tokio::runtime::Runtime::new()
         .map_err(|e| anyhow::anyhow!("failed to create tokio runtime: {}", e))?
-        .block_on(zymbol_lsp::run());
-    Ok(())
+        .block_on(zymbol_lsp::run())
 }
 
 #[cfg(not(feature = "lsp"))]
@@ -1245,8 +1256,13 @@ fn package_cmd(
                     path.display(),
                 );
             }
-            Manifest::from_toml(&toml_src)
-                .with_context(|| format!("invalid manifest at {}", path.display()))?
+            let manifest = Manifest::from_toml(&toml_src)
+                .with_context(|| format!("invalid manifest at {}", path.display()))?;
+            // W012 (D-12): a key the manifest does not define used to vanish in silence.
+            for w in Manifest::unknown_keys(&toml_src) {
+                eprintln!("warning: {w}");
+            }
+            manifest
         }
         None => {
             if scripts.is_empty() {

@@ -80,7 +80,7 @@ fn an_unknown_effect_is_a_usage_error_that_names_the_known_ones() {
     run_denied(d.path(), "nett", false)
         .code(2)
         .stderr(contains("unknown effect 'nett'"))
-        .stderr(contains("io, net, db, time, random, shell, sub, stdin, argv"));
+        .stderr(contains("io, net, db, time, random, mem, shell, sub, stdin, argv"));
     assert!(!d.path().join("MARCA").exists());
 }
 

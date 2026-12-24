@@ -1,10 +1,10 @@
-# Zymbol for LLMs — v0.0.11
+# Zymbol for LLMs — v0.0.12
 
 Dense, executable-verified brief. Every rule of § 1 and every bullet of § 12 stands
 behind a probe that runs in all three engines, and so do most sentences in between:
 `zyquality/docs/llm_verify.py` (`zyq suite --only llm`) runs them against the binary and
 fails when one stops holding, when a quoted sentence is edited away, or when a rule is
-added with nothing that runs. Last green against `zymbol 0.0.11`. Canonical sources: `GUIDE.md` (tutorial), `REFERENCE.md` (limits + full
+added with nothing that runs. Last green against `zymbol 0.0.12`. Canonical sources: `GUIDE.md` (tutorial), `REFERENCE.md` (limits + full
 symbol table), `SYMBOLS.md` (why each mark has its shape), `AGENTIC.md` (what
 holds, and what does not, when the code is generated rather than written).
 
@@ -50,8 +50,8 @@ retired on 2026-08-17; it appears in this document only as history.
 | --- | --- | --- | --- |
 | Int | `42` | `###` | safe integer ±(2⁵³−1); `/` on two Ints is integer division |
 | Float | `3.14`, `1.0e10` | `##.` | IEEE-754 double; overflow → `inf` (a value, not an error); `==` exact; NaN false in every direction; prints as digits, never exponent |
-| String | `"hi"`, `"Hi {name}"` | `##"` | interpolation works everywhere; `\{`/`\}` escape braces |
-| Char | `'A'`, `'↑'`, `0x41`, `0b1010`, `0o17`, `0d99` | `##'` | a base-prefixed literal is a character code, in any range: `0x41` is `'A'`, `0xFF` is `'ÿ'`; its Int is `##!0x41` |
+| String | `"hi"`, `"Hi {name}"` | `##"` | interpolation works everywhere; escapes `\n \t \r \0 \\ \' \" \{ \}` (a Char takes the same), any other is an error — a backslash for grep or the shell is `\\`; no `\u{…}`: type the character, or `0x…` |
+| Char | `'A'`, `'↑'`, `0x41`, `0b1010`, `0o17`, `0d99` | `##'` | a base-prefixed literal is a character code, in any range: `0x41` is `'A'`, `0xFF` is `'ÿ'`; its Int is `#|0x41|` |
 | Bool | `#1` / `#0` | `##?` | `#0 < #1` |
 | Array | `[1,2,3]` | `##]` | homogeneous by design |
 | List | `#[1,"dos"]` | `##[` | an array holding >1 type. NOT a second type — `#?` reads it from the contents, so `json::decode` answers `##[` with no mark written |
@@ -64,8 +64,9 @@ retired on 2026-08-17; it appears in this document only as history.
 Not values: ranges (`1..5`, loop headers only) and module aliases.
 `x#?` → `(type_symbol, count, display)`. `#|"४२"|` → `42` (69 digit scripts, fail-safe:
 returns the input unchanged on failure). Casts: `##.x` Float, `###x` Int (round),
-`##!x` Int (truncate; `Char`→code point), `##'x` Char (an Int code point → its character;
-a Float or a code with no character is an error). Format: `#.2|x|` round, `#!2|x|` truncate,
+`##!x` Int (truncate). Three doors, one per result: `0x|v|`, `0d|v|`, `0o|v|`, `0b|v|` give the
+text in that base (`0d|'A'|` is `"0d65"`), the bare bars `|v|` the character (`|65|` and `|"0x41"|`
+are `'A'`), and `#|v|` the number (`#|'A'|` is `65`); a code with no character is an error. Format: `#.2|x|` round, `#!2|x|` truncate,
 `#,|x|` commas, `#^|x|` scientific.
 
 ---
@@ -109,8 +110,15 @@ frames. Auto-free releases a value right after its last use — invisible, never
 
 TUI: `@~ 500` sleep ms · `>>!` clear · `(H,W) = >>?` size (`(24,80)` with no tty) ·
 `>>~ (row,col,BKS,fg,bg) > "text"` positioned/styled (any slot omissible: `>>~ (,,,196) > "red"`) ·
-`<<| k` blocking key · `<<|? k` polling (`'\0'` if none) · `>>| { }` alternate screen + raw
-mode (errors without a tty; `<<|` needs it). Arrows arrive as `'↑' '↓' '←' '→'`.
+`>>~ (row,col)` with no `>` shows the terminal's cursor there until moved, `>>~ (0,0)` hides it ·
+`<<| k` blocking key · `<<|? k` polling (`'\0'` if none) · `<<| k, m` also gives the modifiers
+as an Int (Shift 1, Alt 2, Ctrl 4; never Shift on text: `'A'` has `m = 0`) · `>>| { }` alternate
+screen + raw mode (errors without a tty; `<<|` needs it). Arrows arrive as `'↑' '↓' '←' '→'`;
+Home End PgUp PgDn Del Shift+Tab as `'⇱' '⇲' '⇞' '⇟' '⌦' '⇤'`; F1–F12 as `'①'`–`'⑫'`;
+Ctrl+letter as its control character (Ctrl+S is `0d19`); a window resize wakes `<<|` with `'⤢'`
+(ask `>>?` again and redraw). Inside `>>|`
+what is drawn shows at the next wait (`<<|`, `<<|?`, `<<`, `@~`) as one frame: write `@~ 0`
+after drawing and before a long computation, or the screen appears only once it ends.
 
 Shell: `out = <\ "ls {dir}" \>` (stdout+stderr, trailing `\n` stripped).
 Sub-script: `out = </ ./sub.zy />`.
@@ -290,11 +298,19 @@ layer (`_j::decode => decodificar`).
 Stdlib (same module system, native): `std/math` (`sqrt exp ln log pow abs ceil floor round
 min max sin cos tan asin acos atan atan2 sinh cosh tanh sigmoid`, `PI` `E`) · `std/random`
 (`entero rango peso_f64 semilla`) · `std/json` (`decode decode_map encode`) · `std/io` (`read write
-append exists delete list mkdir`) · `std/net` (`get post post_json head timeout`) · `std/db`
+append exists delete list mkdir read_bytes write_bytes read_lines read_bytes_at` — bytes are a String of Chars `0x00`–`0xFF`; a file of any size goes by parts, `(lines, next) = io::read_lines(path, next, n)` until `next` is `-1`) · `std/net` (`get post post_json head timeout`) · `std/db`
 (`connect exec query query_one query_value tx begin commit rollback …`) · `std/term`
 (`width pad_left pad_right center truncate` — **display columns**, not graphemes: CJK and
 most emoji are 2 columns, so lay TUI out with `t::width`, never `$#`) · `std/time`
-(`now today parts of format add diff`).
+(`now today parts of format add diff`) · `std/text` (`upper lower fold` — Unicode case with no
+locale; `upper`/`lower` may change the length, `ß` → `SS`; `fold` keeps it, for comparing ·
+`graphemes(s)` — an Array of the grapheme clusters: `$#` counts code points, not letters ·
+`utf8(s)` — the UTF-8 bytes, a String of Chars `0x00`–`0xFF`; `from_utf8(b)` back, a soft `##IO`
+when they are not UTF-8) ·
+`std/bits` (`and or xor shl shr not to_le to_be from_le from_be signed` — the bits of a
+non-negative Int up to 2⁵³ − 1, a Char taken as its code; `not(n, w)` and `signed(n, w)` take
+a width; `to_le(n, k)` writes `k` bytes, 1 to 6). `std/mem` (`available reserve used total` —
+bytes, read live; a soft `##IO` in the browser).
 
 `std/time`: an instant is **milliseconds** since the epoch, always UTC; a date is a
 *reading* of one, so every function takes an optional trailing zone — `"UTC"` (default),
@@ -335,7 +351,7 @@ are still open: `AGENTIC.md`.
   and there is **no `eval`**. Read the entry file, follow `<#`, and you have read
   everything that can run.
 - **The effect surface is a closed lexical list**: `std/io` `std/net` `std/db`
-  `std/time` `std/random`, `<\ \>`, `</ />`, `<<`, `><`. Nothing else reaches
+  `std/time` `std/random` `std/mem`, `<\ \>`, `</ />`, `<<`, `><`. Nothing else reaches
   outside the process.
 - **Mutation is declared twice.** `<~` at the signature *and* at every call site,
   each an error without the other — so a call says what it changes without
@@ -370,7 +386,9 @@ Not guaranteed — do not assume these:
 - **No termination bound unless asked.** A tail recursion and `@ { }` run until
   something stops them — `zymbol run --timeout 10` does, after 10 s of wall-clock time,
   with status 124 that `!?` cannot catch. **A recursion that is not a tail call stops at
-  10 000 active calls** with a `##Depth` error that `!?` catches (v0.0.11).
+  10 000 active calls** with a `##Depth` error that `!?` catches (v0.0.11). **Memory is
+  always watched** (v0.0.12): a program that would leave the system without its reserve
+  meets a `##Memory` that `!?` catches; `--max-memory 2GiB` sets a limit of its own.
 - **`check` does not catch everything it looks like it should**: a non-exhaustive `??`
   is runtime-only, and a use after `\` is an error only when it runs — `check` warns where
   every path to the read goes through the `\` (v0.0.11), and says nothing where the `\`

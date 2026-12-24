@@ -7,6 +7,406 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 
 ---
 
+## [0.0.12] — 2026-12-24
+
+The first release announced as a **public alpha**: the language is in use in the applications
+its author writes with it, and its syntax and its library can still change between versions.
+"Alpha" is a label and not part of the version, which is `0.0.12`. Its theme is **the terminal
+and text**: whole frames inside `>>|`, the modifiers and the keys that never arrived, the
+cursor, a resized window; `std/text`, bytes as Chars, and one form per direction between a
+character, its code and its digits. Outside the theme, a program can no longer take its host
+down by memory.
+
+**What can break a program from v0.0.11** (each run in both versions): `##'n` and `##!` on a
+Char are refused; `#|'7'|` is `55` and not `7`; `0x|'A'|` is `0x41` and not `0x0041`, and
+`0d|'A'|` `0d65` and not `0d0065`; an unknown escape in a String is an error; `$^+` and `$^-`
+refuse elements with no order between them instead of returning them untouched; and a numeric
+cast of what is known to be a text, `###"hello"`, is refused before the program runs. Each is
+below, with the form that replaces it.
+
+Each entry names what it comes from: `D-…` is a decision of `ROADMAP_V0012_ES.md`; `GLB-…`,
+`ZYTW-…`, `ZYVM-…` and `ZYJS-…` are findings in `ZyDDT/HALLAZGOS/`; the others are in the
+`HALLAZGOS.md` of the application that found them. `IMPL_V0012.md` is the account of the
+release.
+
+### Known issues
+
+What is still open at this tag is listed in one place,
+[`ZyDDT/PENDIENTES.md`](https://github.com/zymbol-lang/ZyDDT/blob/v0.0.12/PENDIENTES.md)
+(in Spanish), each row pointing at the record it comes from.
+
+### Changed
+
+- **`..` binds looser than arithmetic.** Each end of a range, and its step, is a whole
+  addition: `@ i:r1 + 1..r2 - 1 { … }` runs from `r1 + 1` to `r2 - 1`. The two Rust engines
+  read it as `r1 + (1..r2) - 1` and refused it — inside a for-each loop — with *"ranges can
+  only be used in for-each loops"*, while the browser engines read it as written. `..` still
+  binds tighter than comparison, and a range is still only an iterable (BUG-ZYE-009, decided
+  by the author on 2026-12-07).
+- `zymbol --version` names the release stage: `zymbol 0.0.12 (alpha)`. The stage is a
+  label, not part of the version: as `0.0.12-alpha`, no existing `.zyp` would run, since a
+  pre-release satisfies no `engine = ">=…"` requirement that does not name it (D-01).
+- **Texts and characters sort by code point in every engine**, on every machine. The
+  browser's tree-walker (`zymbol.js`) sorted `$^+`/`$^-` by the browser's language —
+  `["b", "A", "a", "B"]` was `[a, A, b, B]` there and `[A, B, a, b]` everywhere else — and
+  compared texts with `<` by UTF-16 code unit, so `"😀" < "～"` was `#1` (D-05; BUG-TET-001,
+  ZYJS-073).
+- **Inside `>>|`, the screen shows whole frames.** What a program draws (`>>`, `¶`, `>>!`,
+  `>>~`) is kept, and reaches the screen when the program waits (`<<|`, `<<|?`, `<<`, `@~`)
+  or leaves the block, in one write wrapped in synchronized update (`ESC[?2026h` …
+  `ESC[?2026l`). A redraw is no longer seen while it is drawn. `@~ 0` shows the frame now,
+  for a program that draws and then computes without waiting. GO and Chaturanga write it
+  before their engines think. In all four engines: the playground draws on an offscreen
+  canvas, because the browser painted the visible one every 16 ms while a program was still
+  computing (D-09; GAP-ZYE-015).
+- **Writing a byte of a buffer is linear in the Rust engines** (D-26, B-2). `b[i]$~ v` on a
+  String copied the whole text for each byte — 16 000 bytes took 0.6 s and allocated 2.59 GB.
+  When nothing else holds the text and the new character has the old one's width in UTF-8,
+  both engines now write it where it is: 25 ms and 46 ms. A write that changes the width
+  still copies. The browser engines copied every time too, and are linear since the same
+  day (ZYJS-076): zyjs writes the characters its variable owns, and the browser VM keeps a
+  text being written as a tree of pieces whose root is the text — 1 000 000 bytes written
+  and read in 0.86 s; reading `b[i]` there walked the text from the start, and no longer
+  does. Building the buffer a character at a time, `b = b 0x80`, was quadratic in the VM
+  (ZYVM-034: appending a `Char` copied the text) and in zyjs (ZYJS-077: juxtaposition
+  joined its parts with a copy of the whole text).
+- **Three doors, one per result** (D-25). The four base prefixes give the text in that base,
+  `0d` like its siblings: `0d|'A'|` is `"0d65"`. The bare bars give the character:
+  `|65|`, `|"0d65"|` and `|"0x41"|` are `'A'`. `#|…|` gives the number, and a character is
+  its code: `#|'A'|` is `65`, `#|"0x41"|` is `65`. Each takes a Char, an Int, or a text in any
+  base — the text may carry a sign and any of the four prefixes, so `0d|"0b01000001"|` is
+  `"0d65"`. A code with no character is `##Range`, a text past the integer range `##Range`,
+  digits not of the base `##Parse`, a Float `##Type`. They replace `##'n` and `##!c`, which
+  did the same job and looked nothing like the base forms beside them, and D-24, which had
+  made `0d` alone give a number. **`#|c|` on a digit changed meaning**: `#|'7'|` was `7`
+  (GAP-ZYB-012) and is `55`; the digit's value is the text's, `#|"{c}"|`. A base door also
+  reads a text with another base's prefix right, where it used to strip it and read the
+  digits in its own: `0x|"0d65"|` was `'e'`.
+- **`0x|…|`, `0o|…|` and `0b|…|` never write fewer digits than a byte** (D-23). A byte is
+  a Char from `0x00` to `0xFF`, and its literal already takes that form in every base; the
+  conversion back now takes it too: `0x|'A'|` is `0x41`, `0o|'A'|` `0o101`, `0b|'A'|`
+  `0b01000001`, so the 256 bytes line up in a column; `0d|'A'|` writes `0d65`, unpadded. A larger value takes the digits it
+  needs (`0x|'€'|` is `0x20AC`). It was `0x0041` and `0d0065`, the width of a code point,
+  with `0b1000001` and `0o101` not padded at all — and the bytes of `é` printed as
+  `0x00C3 0x00A9`. The same for a Char and an Int, and the sign stays in front:
+  `0x|(0 - 1)|` is `-0x01`.
+- `$^+`/`$^-` do not read a numeric text as a number: `["10", "9", "100"]$^+` is
+  `[10, 100, 9]`. The numeric reading of `<` is not a total order mixed with other texts
+  (`"2" < "10"`, `"10" < "1a"`, `"1a" < "2"`). Convert first to sort numbers (D-07).
+- **One set of escapes for a String and a Char, and any other is an error** (D-30, C-1 of
+  `zymbol-design/CHARACTERS.md`): `\n \t \r \0 \\ \' \" \{ \}`, in both. A String used to
+  drop the backslash of an escape it did not know without a word — `"\s"` was `"s"` — and
+  of the eleven such escapes in the workspace's sources, nine meant to keep it for another
+  program: ZyAudit's `grep -c '^\s*//'` reached grep as `^s*//` and missed every comment
+  with indentation (`ZyAudit/HALLAZGOS_ES.md` BUG-005), and ZyDDT's `expr 6 \* 7` reached
+  the shell as an unquoted `*`. Now `invalid escape sequence: '\s'`, with a help that says a
+  backslash is written `\\`. `"\0"` is the character of code 0, as `'\0'` always was — it
+  was the text `"0"`, and nothing wrote it. A Char takes `\"`, `\{` and `\}` too. There is
+  still no `\u{…}`, on purpose: an escape is never a way to write a character, which is
+  typed as it is or written by its code. `zymbol fmt` writes the character of code 0 back
+  as `\0`. **Breaking** for a program with an unknown escape in a String; none in the corpus.
+  `zyquality/corpus/i18n/matematicas/db.zy` is corrected by hand: its shell `'\''` lost the
+  backslash too, and `\'` *is* an escape, so `test_database.zy` inserted no row while
+  printing that it had inserted three.
+
+### Removed
+
+- **`##'n` and `##!` on a `Char`** (D-24). The cast from a code to its character (GLB-109,
+  v0.0.10) and the code of a character through the truncating cast (v0.0.8) are refused
+  before a program runs, with a help line: *a code becomes its character with `|n|`, and a
+  character its code with `#|c|`*. `##!` keeps truncating a Float, and `<< ##' "…" c` still
+  reads one character. Every use in the corpus, ZyDDT, ZyBF, ZyEdit, ZyTetris, ZyBank, GoL,
+  GO and Zofía was moved to `|n|` and `#|c|` (D-25).
+- The `.zyb` bytecode file is dismissed (D-06): it would save 1–15 ms over `zymbol run`,
+  and `zymbol build --release` already ships the bytecode. See `ROADMAP.md`.
+
+### Added
+
+- **A file of any size is read by parts** (D-36, decided by the author on 2026-12-17;
+  GAP-ZET-002). `io::read_lines(path, from, count)` reads up to `count` lines from the byte
+  `from` and answers `(lines, next)`: each line without its `\n` or `\r\n`, and the byte the
+  next one starts at, `-1` once the file has ended. `io::read_bytes_at(path, from, count)` does
+  the same with bytes, one Char each, as `read_bytes`. The position is a number the program
+  keeps: nothing stays open between two calls, and what a call holds is bounded by its count.
+  A column of a 4 GiB CSV was summed inside a cgroup of 256 MiB with a peak of 11 MiB, in both
+  Rust engines, as Python summed it; `io::read` of the same file needs 4 GiB, and cutting it
+  into lines with `$/` 18–20. In all four engines; a position under 0 or a count under 1 is
+  a `##Range`, a line that is not UTF-8 the soft `##IO` of `read`.
+- **A program can no longer take its host down by memory** (D-35, decided by the author on
+  2026-12-15; `zymbol-design/MEMORY_LIMITS.md`). A program that grew without end took every
+  byte of RAM and swap of the machine — on a Raspberry Pi, `arr = arr$+ i` in `@ { }`
+  rebooted it within two minutes — and a failed allocation aborted with Rust's words and
+  status 134, which `!?` could not catch. Now the allocator reads what the system can still
+  give (`MemAvailable` on Linux, `GlobalMemoryStatusEx` on Windows,
+  `kern.memorystatus_level` on macOS, and a cgroup v2, `ulimit -v`/`-d` and a Windows job as
+  the process's own wall) every 16 MiB asked for and before any larger request. A growth that would leave
+  the system under its **reserve** — by default max(256 MiB, 10 % of the RAM) — raises
+  **`##Memory`**, which `!?` catches; a large request is taken as a step of a doubling
+  growth, so the error comes while there is room to handle it, and `$*` is refused before
+  anything is built. What cannot be foreseen stops with `error: out of memory: … — stopped`
+  and status 1. Measured: the four probes that aborted (or rebooted the Pi) now end in a
+  caught `##Memory` in both Rust engines; the browser engines report their own engine's
+  refusal (`RangeError`) as `##Memory` too — `zymbol_vm.js` used to crash the whole run.
+  Cost, in instructions counted by callgrind: within ±0.5 % in the VM and +0.7–0.8 % in the
+  tree-walker on `zyquality/bench/`.
+- **`--max-memory SIZE`** and **`/etc/zymbol/zymbol.toml`** (`%ProgramData%\Zymbol\zymbol.toml`):
+  the administrator decides the `reserve`, `reserve_min`, whether `swap` counts and a `max`;
+  the user's file, `ZYMBOL_MEMORY_*` and the flag can only tighten them. A file that cannot
+  be read stops `zymbol` with status 2 before anything runs. Only swap on disk counts: zram
+  is compressed RAM, and counting it let a Raspberry Pi fall to 31 MiB of RAM while the guard
+  still saw 700 MiB free. The executables `zymbol build` writes install the same guard.
+- **`std/mem`** — `available`, `reserve`, `used`, `total`: bytes, read live, the numbers the
+  guard decides with, so a program can wait, free or end something else before it is
+  stopped. A new effect, `mem` (`check --effects`, `--deny mem`). In the browser each is a
+  soft `##IO`: a page cannot read the system's memory.
+- **`std/bits`** (D-28; BYTES.md B-4 and B-5). `and`, `or`, `xor`, `shl`, `shr` and
+  `not(n, width)` on the bits of a non-negative Int up to 2⁵³ − 1 — a Char is its code — and
+  words of 1 to 6 bytes: `to_le(n, k)` and `to_be(n, k)` write a String of `k` Chars
+  `0x00`–`0xFF`, `from_le(s)` and `from_be(s)` read it back, and `signed(n, width)` reads two's
+  complement. A `shl` past the range is an overflow; every other refusal is `##Range`, or
+  `##Type` for an argument of the wrong type. Python's `int` is the oracle, in ZyDDT.
+- **`Char $* n`** in every engine (D-27; B-3): a Char repeats as the one-character text it
+  is, so `0x00 $* n` is a buffer of `n` bytes. zyjs refused it; the other three took it. The
+  refusal of anything else says `$* requires a string or char` and is a `##Type` in every
+  engine — the tree-walker answered `##_`.
+- **`std/io`: `read_bytes` and `write_bytes`** (D-22; GAP-ZYE-006). A file that is not UTF-8
+  — a Latin-1 text, a binary, a log with a broken line — can be read and written back as it
+  was. `read_bytes(path)` gives a String with one Char per byte, `0x00`–`0xFF`, and
+  `write_bytes(path, bytes)` writes each back as that byte; a Char past `0xFF` is a
+  `##Range` and the file is not touched. No bytes type: a byte is the Char of its code, as
+  `0x01` and `|n|` write one — the way ZyBF's tape was settled (GLB-109). `read`
+  still fails closed on bytes that are not UTF-8. In the playground the per-run file system
+  holds either a text or bytes, and `read` of bytes that are not UTF-8 fails as in Rust.
+- **The editor warns about two names that look the same** (D-21; GAP-TET-004). The Latin
+  `a` and the Cyrillic `а` are two valid names and two variables; when two names of one
+  file have the same confusable skeleton (UTS #39) and are not the same name, the language
+  server and the playground's problems panel name the later one with the earlier:
+  `'а' looks like 'a' (line 1), a different name: it has U+0430 where 'a' has U+0061`. A
+  name after `::` or `.` is left out. `zymbol check` and `run` say nothing, as decided for
+  look-alike characters on 2026-09-25. The server uses the `unicode-security` crate
+  (Unicode 18); the playground a table generated from the same `confusables.txt`
+  (`web/src/zymbol/skeleton.js`), held to the server on 3000 names by
+  `web/tests/test_lookalike.mjs`. Both hints now place their warning on a name typed
+  decomposed — since D-20 the server lost it.
+- **Names are read in NFC** (D-20; GAP-TET-003). A name typed composed and the same name
+  typed decomposed — `й` as U+0439 and as U+0438 U+0306 — are one name in all four
+  engines, in every place a name is read: identifiers, hot names, labels, `{…}` inside a
+  string, error kinds, module aliases. `zymbol check` used to report the first as unused
+  and the second as undefined. Canonical equivalence only: `ﬁ` and `fi` stay different.
+  Strings and module paths keep what was written. `zymbol fmt` writes each name the way
+  the source spells it. Rust uses the `unicode-normalization` crate (Unicode 18); the
+  browser engines a table generated from the same version (`web/src/zymbol/normalize.js`),
+  which passes all of `NormalizationTest.txt` and is held to the Rust lexer on 4 000 names
+  by `web/tests/test_normalize.mjs`.
+- **zyjs, zymbol_vm.js: `std/term` measures with `unicode-width`'s own rule** (ZYJS-075). The browser
+  engines summed a hand-made subset of ranges code point by code point: a family joined by ZWJ
+  measured 6 columns where the Rust engines say 2, a skin tone 4, a syllable of jamo 4, CR LF 0,
+  a control character inside a text 0 instead of 1, a soft hyphen 1 instead of 0. Now
+  `web/src/zymbol/width.js` ports the crate's `width_in_str` state machine over its tables, which
+  `web/tools/gen_width.mjs` reads out of the `unicode-width` of `Cargo.lock` (0.2.2, Unicode 17).
+  `web/tests/test_width.mjs`, in the gate, holds it to the binary on all 1 112 064 code points and
+  4 000 texts. The playground's canvas measures with the same function.
+- **`std/text`: `utf8(s)` and `from_utf8(b)`** — a text and the bytes UTF-8 writes it with,
+  both ways, in memory (C-2 of `zymbol-design/CHARACTERS.md`). The bytes are a String of
+  Chars `0x00`–`0xFF`, as `io::read_bytes` gives them. Bytes that are not UTF-8 are a soft
+  `##IO` that counts the ones that were — `not UTF-8 after 2 valid bytes` — as Python's
+  `UnicodeDecodeError.start` does (a ZyDDT cell holds the four engines to Python on 14
+  invalid sequences); a Char past `0xFF` is a `##Range`. Before, the only way to the bytes
+  was a file round trip. The browser validates by hand, since `TextDecoder` does not say
+  where the bytes stopped being UTF-8.
+- **zyjs: the bare bars after a value inside `(…)` and `[…]`.** `f("ab" |0x41|)` and
+  `["x" |0x41|]` were a parse error in both browser engines while both Rust engines ran
+  them: D-25's juxtaposition rule reached statements only (found writing C-2's probes).
+- **`std/text`: `graphemes(s)`** cuts a text into its extended grapheme clusters (UAX #29)
+  and gives an Array of Strings, one each: what a reader takes for one letter, `e` + U+0301,
+  a flag, a family joined by U+200D. A Char stays one code point. The browser engines use
+  a table generated from Unicode 17, the version of the Rust engines' `unicode-segmentation`,
+  which passes that version's `GraphemeBreakTest.txt`; zyjs's `std/term` cuts by it too,
+  instead of the browser's `Intl.Segmenter` (D-19; GAP-ZYE-007).
+- **`std/text`: `upper`, `lower` and `fold`** — upper case, lower case and case folding, by
+  Unicode's rules with no locale. `upper` and `lower` are the full mappings (`ß` → `SS`,
+  with the final sigma), take a String or a Char and give a String. `fold` keeps the length,
+  one code point for one, so a position found in folded text serves in the original; it
+  gives back the type it was given. The browser engines carry a table generated from the
+  Unicode version Rust uses (`web/src/zymbol/casemap.js`), because a browser's own
+  `toUpperCase` follows the Unicode it shipped with: Node 24 and Rust 1.100 differed on 41
+  letters (D-18; GAP-ZYE-010, GAP-TET-005).
+- **`<<| k, m` reads the modifiers held with a key** (and `<<|? k, m`): `m` is an Int, Shift
+  = 1, Alt = 2, Ctrl = 4, added together, so Shift+→ and Ctrl+→ are no longer both `→`.
+  `<<| k` alone is unchanged. Shift is not reported on text, because `'A'` already says it,
+  whatever the platform or Caps Lock, and Ctrl+Alt on a printable character is AltGr, with
+  `m = 0`. In all four engines, with a new VM instruction `ReadKeyMods` (D-14, D-15;
+  DIS-ZYE-002, DIS-ZYE-003).
+- **Home, End, Page Up, Page Down, Delete, Shift+Tab and F1–F12 arrive as glyphs** —
+  `⇱ ⇲ ⇞ ⇟ ⌦ ⇤`, `①`–`⑫` — the way the arrows do. They all arrived as `'\0'`, the value
+  `<<|?` gives when no key was pressed (D-13; DIS-ZYE-001).
+- **`>>~ (row, col)` with nothing to print shows the terminal's cursor there**, and
+  `>>~ (0, 0)` hides it. `>>|` still begins with it hidden. It stays where it was put while
+  the program draws elsewhere and clears the screen: every frame ends with it back there.
+  It is the terminal's own cursor, so it blinks, keeps the shape the user chose, and a
+  screen reader follows it. A place outside the screen's numbering is a `##Range`, and the
+  form is refused outside `>>|`. Under `--keys` a frame with the cursor shown ends with a
+  line `[cursor row,col]`. In all four engines, with a new VM instruction `ShowCursor`; the
+  playground draws a blinking block over the cell (D-16; DIS-ZYE-004).
+- **A change of the window's size wakes `<<|` with `'⤢'`** (U+2922, `m = 0`), and `<<|?`
+  returns it too, so a program asks `>>?` again and redraws. It learned nothing until the
+  next key, and an editor had to poll. The playground sends it when its panel changes
+  size, keeping what was drawn, and `--keys` gains the step `RESIZE rows cols` (D-17;
+  GAP-ZYE-012).
+- The `--keys` script names those keys (`HOME`, `END`, `PGUP`, `PGDN`, `DEL`, `BACKTAB`,
+  `F1`…`F12`) and takes `SHIFT+`, `ALT+` and `CTRL+` in any order before any key:
+  `CTRL+ALT+DEL`, `SHIFT+RIGHT`. A key script and a real keyboard go through one rule,
+  `zymbol_common::keys`.
+
+### Fixed
+
+- **`io::read` and `io::read_bytes` of a file larger than the program may have are a
+  `##Memory` that `!?` catches** (GLB-156). Reading asks for the whole file at once, and a
+  request that alone passes the limit could only be refused by ending the process: a file of
+  4 GiB under a limit of 1 GiB stopped with status 1 inside `!?`. The size is now asked first,
+  as `$*` already did. `read_bytes` sizes its text before building it, and keeps the buffer of
+  an ASCII file instead of copying it: ×1.03 of the file where it was ×2.
+- **Inside a cgroup, the kernel no longer kills a program before the memory guard does**
+  (GLB-157). The program's own wall — a cgroup, `--max-memory`, `ulimit` — had a hard margin of
+  0, and the guard reads the system every 16 MiB asked for: between two readings small
+  requests reached `memory.max`, and the kernel's SIGKILL ended the program with no message (the desktop said *"an application was forcibly stopped"*). The
+  margin is now two readings, 32 MiB.
+- **With the swap counted, the RAM alone still raises a `##Memory`** (decided by the author on
+  2026-12-18). The swap's free space counted as available, and the kernel writes pages out
+  more slowly than a program grows: the RAM fell to 50–150 MiB on GitHub's runners and to
+  19–27 MiB on a Raspberry Pi before the swap took any of it. A program is now warned when the
+  RAM alone would fall under half the reserve — never stopped for it: the swap still counts.
+- **macOS: the system's wall holds** (GLB-160, the author's option C). Its reader took
+  `kern.memorystatus_level`, which macOS keeps up by compressing pages and growing a swap with
+  no cap: on GitHub's runners a program pushed 21.8 GB into the swap and none of 32 concurrent
+  ones was stopped. The swap the system pays is taken out as on Linux, and the kernel's own
+  pressure level is read: a warning raises `##Memory`, critical pressure stops the program.
+  A third signal came from tracing what was still killed: the memory compressor. Pages that
+  compress well — a text of one letter, a buffer of zeros — fill it with the level at 76 % and
+  no pressure reported, and the kernel kills the process with the most memory compressed once
+  it holds 98 % of the pages it may (44.9 GB on those runners). Its room is now a wall of its
+  own, with the system's band: `##Memory` under the reserve, a stop under half of it; and
+  `mem::available()` is never more than that room.
+- **Inside a cgroup, the guard no longer counts dirty page cache as room** (GLB-159). A
+  cgroup's room was `memory.max − (memory.current − inactive_file)`, the kernel reclaiming
+  inactive cache before it kills. A file of 256 MiB written and read straight back was still
+  dirty: the guard counted it as room, cutting it into lines grew into it, and the kernel,
+  unable to reclaim it before the disk had it, killed the program — on GitHub's runners, x86
+  and arm, glibc and musl, in every sample. Only clean cache is credited now (`inactive_file`
+  less `file_dirty` and `file_writeback`), and never more than `memory.current` holds besides
+  the program's own resident memory.
+- **One operation that builds millions of values raises the pending `##Memory` as it goes**
+  (GLB-158). The engines raised one at a call and at the turn of a loop, and `$/` makes
+  neither: 256 MiB of text cut into lines crossed the soft line and went on to the hard one,
+  status 1. `$/`, its fused forms in the VM and `io::read_lines` look every 1024 values, give
+  up, and drop what they built. Other single-step builders are not audited yet
+  (`MEMORY_LIMITS.md` § 4).
+- `zymbol fmt` no longer splits a short array one element a line because it holds negative
+  numbers (IDEA-TET-008). `-1` is a unary minus over a literal, and the width estimate
+  counted it as a 20-character expression: two of them pushed `[0, 0, -1, 0, 1, 0, 0, -1]`
+  past the 60-character inline limit, and a table of piece shapes grew from 28 lines to 150.
+  A unary now counts its operator, its operand and the parentheses the formatter adds.
+- zyjs writes `#^.N|…|` as the Rust engines do (BUG-VMJS-001): an exact tie rounds to even
+  and `{:.0e}` has no point — `#^.0|2.5|` is `2e0`, where it was `3.0e0`. It now shares
+  `fmtScientific` with zymbol_vm.js instead of keeping its own copy
+  (`corpus/casts/sci_ties_round_to_even.zy`).
+- zyjs gives the text back from `#|…|` when it spells an integer outside ±(2^53−1)
+  (BUG-TET-009), as the Rust engines and its own `<< #|v|` do; it answered
+  9007199254740992 for `"9007199254740993"` (`corpus/casts/cast_int_out_of_range_stays_text.zy`).
+- The language server ends when it is told to. It waited inside `initialized` for the answer
+  to registering a file watcher, which a client that never offered dynamic registration does
+  not send, and that held the `exit` queued behind it; and tower-lsp 0.20 only notices `exit`
+  on the message after it, so even without that a server whose client kept the pipe open
+  stayed alive. The watcher is registered only when the client says it accepts one, and
+  `run` ends the process on `exit` — 0 after `shutdown`, 1 without it, as the protocol asks.
+  Each `zyq suite` had been leaving two `zymbol-lsp` behind (`lsp/lsp_parity.py` and
+  `web/tests/test_lookalike.mjs`); 64 had piled up on one machine. Both harnesses now shut
+  the server down and kill it if it is still there.
+- A reserve under the level where the kernel stops `MemAvailable` from falling is reached
+  (D-35). Under pressure the kernel keeps memory "available" by writing the coldest pages of
+  the machine to disk, so it stopped falling between 500 MiB and 1.4 GiB on a 15 GiB
+  workstation; with the reserve at 0 a program took 6 GiB of disk swap and was still growing
+  when a watchdog killed it, and the same holds for the default reserve on a small machine
+  with a swap file. When the swap does not count, the growth of the system's disk swap in
+  the current spell is now taken out of what is available (a spell ends after a minute
+  without growth) — the system's and not the program's own `VmSwap`, since the pages written
+  out are the coldest anywhere, often another program's. Measured on the workstation, with a
+  watchdog: every reserve-0 run now ends in a caught `##Memory` or a clean stop, pushing
+  0.8–2.2 GiB into the swap instead of all of it. Linux only; the Windows and macOS readers
+  do not take it out.
+- Releasing a value nested millions of levels deep no longer overflows the stack (GLB-154).
+  `a = [a]` ten million times — or a dictionary or tuple built the same way — aborted with
+  `stack overflow` and status 134 when the program ended, in the VM at ten million levels and
+  in the tree-walker at forty, with no memory pressure at all: the release of a collection
+  descended into its elements one stack frame a level. The contents of arrays, tuples,
+  dictionaries and captures (`zymbol_common::nest`) now count how deep releases go, and past
+  256 levels release from a list. Cost, callgrind on `zyquality/bench/`: 0 to +0.3 %.
+- A container's memory limit is the program's own wall, not the host's: inside
+  `MemoryMax=256M` the reserve's floor of 256 MiB left a program nothing, and an array was
+  stopped at 262 145 elements; it now grows until the next doubling would not fit (D-35). A
+  `##Memory` raised because the *next* doubling would not fit says so — `the next step,
+  32 MiB more, would leave …` — instead of what is left now, which read as a contradiction
+  (`the system has 10 MiB left, under the reserve of 0 B`).
+- A program that reaches for a cast to read a text as a number is told the form that does it,
+  `#|text|`. `###`, `##.` and `##!` of a String, and `+` between a text and a number, add
+  `help: to read a text as a number, write #|text|` in all four engines; between two texts
+  `+` keeps only its guidance about juxtaposition. `zymbol check`, and the browser's, refuse a
+  cast of an operand known to be a String before it runs, as `##!` of a Char is refused since
+  D-25 (D-34; GAP-ZYE-008: ZyEdit summed digits by hand because the error did not say). Held
+  by `corpus/errors/runtime/cast_on_text_caught.zy` and `corpus/errors/semantic/cast_on_text.zy`.
+  A program that caught `###"hello"` at run time is refused too, as one that caught `##!'a'`
+  has been since D-25; four corpus files that did so now hide the operand's type behind a
+  function, so they still reach the refusal and catch it.
+- A range written where it cannot be gets the same sentence in all four engines, *"ranges can
+  only be used in for-each loops"*, with its `= help:`. `>> 1..3` said *"expected expression,
+  found '..'"* in the two Rust engines, and `? 1 < 2..3 { … }` said *"expected '{' to start
+  block"* in the browser ones. Found while correcting BUG-ZYE-009; held by
+  `corpus/errors/parser/range_in_output.zy` and `corpus/errors/semantic/range_compared.zy`.
+- `$^+`/`$^-` now order characters — `['b', 'A', 'a']$^+` is `[A, a, b]`; it returned the
+  array untouched, and `$^-` reversed it — and refuse elements with no natural order
+  between them (arrays, tuples, dictionaries, a mixed `#[…]`) with a `##Type`
+  (`$^+ cannot order Array and Array`) instead of returning them untouched. In all four
+  engines (D-08; GLB-152).
+- Inside `>>|`, the VM writes `¶` as CR LF, as the tree-walker always has. It wrote LF, which
+  in raw mode moves down without going back to the first column, so `>> … ¶` came out as a
+  staircase in the default engine since v0.0.11 (ZYVM-033).
+- In the playground, Tab, Backspace and Ctrl+letter reach `<<|` as they do in a terminal
+  (`0d9`, `0d127`, the control character). They arrived as `'\0'`, `'\0'` and the letter:
+  the browser never received the v0.0.9 fix (BUG-ZYB-006). A modifier pressed on its own is
+  no longer queued as a `'\0'` key ahead of the key it belongs to (ZYJS-074).
+- In the playground, `>>|` draws a text by grapheme cluster, in the columns `std/term` gives it.
+  It stepped by code point: Chaturanga's Devanagari came out as loose signs and pushed the
+  frame's right border off its column. On the light theme, a color a program asks for without a
+  background is given enough contrast to be read — Serpiente's white menu was invisible
+  (`web/src/playground/canvas-text.js`).
+- `zymbol fmt` writes `>>| {` with one space; it wrote two in every program with a TUI block
+  (GLB-153).
+- In the VM, an output argument that is a script variable some function reaches — by
+  calling the lambda kept in it — gets the value written back through `<~`: after
+  `swap(f<~)`, a function calling `f` called the lambda from before the call. The write
+  reached the variable's register and not the slot the function reads. In both VMs, the
+  Rust one and `zymbol_vm.js` (BUG-ZYE-011).
+- **Inserting with `$+[i]` and removing a run with `$-[a..b]` / `$-[a:n]` no longer copy the
+  array** when the variable is its only owner, in all four engines: the tail moves, as
+  `$-[i]` and `[i]$~` already did. Each Enter in a 10 000-line ZyEdit buffer copied the 10 000
+  lines (BUG-ZYE-014).
+- The VM no longer keeps a collection alive in a temporary after its statement: a literal
+  built inside another (`[(big, 1)]`) held the tuple, and the first edit of the array taken
+  out of it later copied all of it. A parameter named like a script variable no longer gives
+  that variable a second owner, which made every call that lent it through `<~` copy it
+  (BUG-ZYE-011).
+- `zymbol package` warns about a `zyp.toml` key the manifest does not define (`W012`)
+  instead of dropping it in silence. Chaturanga and ZyBank wrote `description`; the key is
+  `desc`, and their description never reached `zyp.json` (D-12).
+- `verify-deb.sh` runs the tree-walker by name: since v0.0.11 its "tree-walker" run was the
+  VM, so the packaged tree-walker was never run. The unit-test job of `gate.yml` takes
+  `zyquality`'s branch of the same name, as the gate job does.
+- Without the SignPath secrets, the Windows release workflow builds the `.msi`, keeps it as
+  an artifact and **skips** its signing job, with the manual steps in the run summary,
+  instead of failing (D-11). Nothing unsigned is uploaded, as before.
+
+---
+
 ## [0.0.11] — 2026-11-01
 
 An **optimization** release. The register VM is the default engine — in the CLI, and in the

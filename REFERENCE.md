@@ -1573,6 +1573,7 @@ Related operators:
 - Integer overflow: any result outside ±(2⁵³ − 1) — see [Numeric limits](#numeric-limits)
 - Dictionary key not found: `d.nonexistent` — `##Key`
 - More than 10 000 calls active at once — `##Depth` (below)
+- A growth that would leave the system without its reserve of memory — `##Memory` (below)
 
 Runtime errors carry a **kind** (e.g., `##Index`, `##Div`, `##Type`, `##Range`, `##Key`) and a **message** string. The value in `_err` has the format `##Kind(message)`. The `#?` type symbol of an error value is the kind itself — `(##Index, N, ...)` — there is no generic error type symbol.
 
@@ -1691,8 +1692,9 @@ kept verbatim although `zyml` has since been retired:
 | `+`, `-`, `*`, `^` | `9007199254740991 + 1` → `integer overflow: 9007199254740991 + 1` |
 | An integer literal | `9223372036854775807` → `integer literal out of range` (lexical, not runtime) |
 | `###` / `##!` on a float | `###1.0e300` → `integer overflow: ### cannot represent this float` |
-| `##'` on an Int that is no character | `##'1114112`, `##'55296`, `##'-1` → `character out of range: ##' cannot represent this Int` |
-| `0x\|…\|` and its siblings reading a code that is no character | `0x\|"110000"\|`, `0d\|"55296"\|` → `character out of range: 0x\|…\| cannot represent this code` |
+| `\|n\|` on an Int that is no character | `\|1114112\|`, `\|55296\|`, `\|(0 - 1)\|` → `character out of range: \|…\| cannot represent this code` |
+| `\|…\|` reading a text whose code is no character | `\|"0x110000"\|`, `\|"55296"\|` → `character out of range: \|…\| cannot represent this code` |
+| a text in a base past the integer range | `0x\|"0x20000000000000"\|` → `integer overflow: '20000000000000' is past the integer range` |
 
 Operations that **cannot** raise it: unary `-` (the range is symmetric), `/` and
 `%` on integers (a quotient or remainder of in-range operands is in range), and
@@ -1767,8 +1769,34 @@ deep recursion ran until the Rust stack was gone and the process aborted with
 `stack overflow` and no Zymbol error, near 9 000 levels in the tree-walker and near 2 500
 through `$>` in the VM (D7, GLB-133).
 
+`##Memory` (v0.0.12, D-35) is raised when a program would leave the system with less
+than its **reserve** of memory — by default the larger of 256 MiB and 10 % of the RAM —
+or itself within an eighth of a limit set on it (`--max-memory`, the administrator's `max`,
+`ulimit -v`, a container's or a Windows job's). The engine reads what the system can still give every
+16 MiB the program asks for and before any larger request; a request of `r` bytes is taken
+as one step of a growth, so when `2r` would not fit the error comes now, while there is room
+to catch it, and says so: `the next step, 32 MiB more, would leave the system …`. A `$*` whose size is known is refused before anything is built:
+
+```text
+!? { s = "x" $* 1000000000000000 } :! ##Memory { >> "memoria" ¶ }   // memoria
+```
+
+What the engine cannot foresee — one instruction that grows past the limit by itself, as
+the output of a `<\ \>` that never ends — is refused by the allocator. The command itself is
+another process, watched by the `ulimit` and the container it inherits, not by the reserve: the process prints
+`error: out of memory: … — stopped` and exits with status 1, which `!?` cannot catch. Until
+v0.0.12 there was no limit: a program grew into every byte of RAM and swap of the machine,
+and a failed allocation aborted the process with Rust's own words and status 134. The
+numbers are read by `std/mem`, and decided by the administrator
+(`zymbol-design/MEMORY_LIMITS.md` M-4).
+
 `std/term` (v0.0.8) has no soft-error channel: its five functions are pure measurements
-over a string and cannot fail environmentally.
+over a string and cannot fail environmentally. Neither has `std/text` (v0.0.12): case is a
+function of the text alone, and an argument that is not text is a `##Type`. Nor has
+`std/bits` (v0.0.12): a negative operand, a width or a word size out of its range, a number
+that does not fit and a Char past `0xFF` are `##Range`, and an argument of the wrong type is
+a `##Type`. `std/mem` (v0.0.12) has one: where the memory of the system cannot be read — in
+the browser, by design — each function returns a soft `##IO`.
 
 `##Time` (v0.0.9) is the one soft channel that is mostly not environmental: a date arrives
 from a form, a file or a database column, and the 30th of February is *data* that a program
@@ -1811,7 +1839,7 @@ Zymbol program can catch — they occur before (or instead of) any code running.
 at manifest parse time, at extraction, and at write time.
 
 Everything the closure cannot resolve statically is a **warning**, not an error
-(`W001`–`W011`); see [GUIDE.md § Distributing a Multi-File Program](GUIDE.md#distributing-a-multi-file-program-zyp).
+(`W001`–`W012`); see [GUIDE.md § Distributing a Multi-File Program](GUIDE.md#distributing-a-multi-file-program-zyp).
 
 ---
 
@@ -1945,17 +1973,18 @@ them will hunt for a bug that is not there (verified 2026-08-17, both engines).
 | `:>` | Finally | `:> { }` |
 | `$!` | Is error | `val$!` |
 | `$!!` | Propagate error | `val$!!` |
-| `#\|x\|` | Numeric eval (ASCII + 69 Unicode scripts) | `#\|"42"\|`, `#\|"๔๒"\|` |
+| `#\|x\|` | Numeric eval: a text (ASCII, 69 Unicode scripts, or a base prefix) or a character's code (v0.0.12) | `#\|"42"\|`, `#\|"๔๒"\|`, `#\|"0x41"\|` → `65`, `#\|'A'\|` → `65` |
 | `x#?` | Type metadata | `42#?` |
 | `#.N\|x\|` | Round N decimals | `#.2\|3.14159\|` |
 | `#!N\|x\|` | Truncate N decimals | `#!2\|3.14159\|` |
 | `##.expr` | Cast to Float | `##.42` → `42` (Float) |
 | `###expr` | Cast to Int (rounding) | `###3.7` → `4` |
-| `##!expr` | Cast to Int (truncating); `Char` → code point | `##!3.7` → `3`, `##!'A'` → `65` |
-| `##'expr` | Cast to Char: an Int code point → its character; a `Char` stays itself | `##'65` → `'A'`, `##'(##!'a' + 1)` → `'b'` |
+| `##!expr` | Cast to Int (truncating); not a `Char` since v0.0.12 — its code is `#\|c\|` | `##!3.7` → `3` |
 | `#,\|x\|` | Comma format | `#,\|1234567\|` |
 | `#^\|x\|` | Scientific notation | `#^\|12345.0\|` |
-| `0x`, `0b`, `0o`, `0d` | Base literals | `0x41` → `'A'` |
+| `0x`, `0b`, `0o`, `0d` | Base literals: a character by its code | `0x41` → `'A'` |
+| `0x\|x\|`, `0d\|x\|`, `0o\|x\|`, `0b\|x\|` | The text of a character, a code or a text in any base, written in that base (v0.0.12) | `0x\|'A'\|` → `"0x41"`, `0d\|'A'\|` → `"0d65"`, `0d\|"0b01000001"\|` → `"0d65"` |
+| `\|x\|` | The character of a code, or of a text in any base (v0.0.12; it was `##'`) | `\|65\|` → `'A'`, `\|"0x41"\|` → `'A'` |
 | `#` | Module declaration | `# name` |
 | `#>` | Module export | `#> { fn, CONST }` |
 | `<#` | Module import | `<# ./mod => alias` |

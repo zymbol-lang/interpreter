@@ -22,6 +22,7 @@ use std::fmt;
 use std::io::Write;
 use std::mem;
 use std::rc::Rc;
+use zymbol_common::{Items, Nest};
 
 use thiserror::Error;
 use zymbol_bytecode::{BuildPart, Chunk, CompiledProgram, FuncIdx, InputKind, Instruction, Reg};
@@ -106,16 +107,44 @@ pub enum Value {
     Function(FuncIdx, u8),
     /// Sprint 5G: ZyStr (8 bytes) — inline for ≤ 7 bytes, heap Rc<String> otherwise.
     String(ZyStr),
-    Array(Rc<Vec<Value>>),
+    Array(Rc<Items<Value>>),
     /// Positional tuple: (v1, v2, v3)
-    Tuple(Rc<Vec<Value>>),
+    Tuple(Rc<Items<Value>>),
     /// The dictionary, `#(…)`: keys in insertion order, found by hash (GLB-132).
     NamedTuple(Rc<zymbol_common::Dict<Value>>),
     /// Lambda (with or without captures): function + arity + upvalues (type ##->, display <lambd/N>)
-    Closure(FuncIdx, u8, Rc<Vec<Value>>),
+    Closure(FuncIdx, u8, Rc<Items<Value>>),
     /// Error value (error-as-value flow: <~ _err inside :! block)
     /// Inner string is the formatted error: "##Kind(message)"
     Error(ZyStr),
+}
+
+/// Releasing a collection never recurses (GLB-154): see `zymbol_common::nest`.
+impl Nest for Value {
+    #[inline]
+    fn owns_nest(&self) -> bool {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) | Value::Closure(_, _, rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            Value::NamedTuple(rc) => Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0,
+            _ => false,
+        }
+    }
+
+    fn take_nested(&mut self, pending: &mut Vec<Value>) {
+        match self {
+            Value::Array(rc) | Value::Tuple(rc) | Value::Closure(_, _, rc) => {
+                if let Some(items) = Rc::get_mut(rc) {
+                    items.drain_nested_into(pending);
+                }
+            }
+            Value::NamedTuple(rc) => {
+                if let Some(fields) = Rc::get_mut(rc) {
+                    fields.drain_nested_into(pending);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Materialize a module-level initializer into a runtime value.
@@ -581,9 +610,6 @@ pub enum VmError {
     /// `###`/`##!` on a float with no integer form in range.
     #[error("integer overflow: {op} cannot represent this float")]
     CastOverflow { op: &'static str },
-    /// `##'` on an Int that is no character: past 0x10FFFF, or a surrogate.
-    #[error("character out of range: ##' cannot represent this Int")]
-    CharOutOfRange,
     /// `0x|"…"|` and its siblings reading a code that is no character (GLB-113).
     #[error("character out of range: {prefix}|…| cannot represent this code")]
     CodeOutOfRange { prefix: &'static str },
@@ -623,6 +649,11 @@ pub enum VmError {
     /// was an `##Index`.
     #[error("{0}")]
     ParseMsg(String),
+
+    /// A message whose family is `##Range`: a text in a base whose digits name
+    /// a number past the integer range (D-25). The message carries the digits.
+    #[error("{0}")]
+    RangeMsg(String),
 
     /// A message whose family is `##Key`: a key that is not in the dictionary.
     /// The message carries the key and the keys there are, so their words could
@@ -750,24 +781,6 @@ fn vm_number_from(v: &Value) -> Result<f64, VmError> {
                 expected: "number",
                 got: other.type_name().to_string(),
             }),
-    }
-}
-
-/// A Char read as the one-character string it is, for `#|c|` (GAP-ZYB-012).
-///
-/// Mirrors the String arm above, including the 69 digit scripts, and returns
-/// the character unchanged when it is not a number — which is what "safe
-/// conversion" means for a string too.
-fn vm_char_as_number(c: char) -> Value {
-    let s = c.to_string();
-    match num::parse(&s) {
-        num::Num::Int(i) => Value::Int(i),
-        num::Num::Float(f) => Value::Float(f),
-        num::Num::None => match normalize_unicode_digits(&s).map(|n| num::parse(&n)) {
-            Some(num::Num::Int(i)) => Value::Int(i),
-            Some(num::Num::Float(f)) => Value::Float(f),
-            _ => Value::Char(c),
-        },
     }
 }
 
@@ -920,6 +933,14 @@ fn cmp_order_error(va: &Value, vb: &Value, op: &str) -> VmError {
     }
 }
 
+/// The refusal of `##.`, `###` and `##!` for an operand that is not a number,
+/// in the tree-walker's words: a String gets the way to read it as one,
+/// `#|text|`, which was not found from the casts' error (GAP-ZYE-008).
+fn numeric_cast_refusal(op: &str, type_name: &str) -> String {
+    let help = if type_name == "String" { zymbol_common::TEXT_AS_NUMBER_HELP } else { "" };
+    format!("{op} requires a numeric value, got {type_name}{help}")
+}
+
 /// The tree-walker's refusal for an arithmetic operation whose operands are not
 /// numbers — **spelled per operator** (ZYVM-002).
 ///
@@ -937,7 +958,13 @@ fn cmp_order_error(va: &Value, vb: &Value, op: &str) -> VmError {
 fn arith_type_error(op: &str, a: &Value, b: &Value) -> String {
     let text = matches!(a, Value::String(_)) || matches!(b, Value::String(_));
     match op {
-        "+" if text => "+ is arithmetic only — use juxtaposition to concatenate strings: \"a\" b \"c\"".to_string(),
+        // Text beside a number may also have meant reading the text as one
+        // — `"12" + 1` — and that way is named too (GAP-ZYE-008).
+        "+" if text => {
+            let number = matches!(a, Value::Int(_) | Value::Float(_)) || matches!(b, Value::Int(_) | Value::Float(_));
+            let help = if number { zymbol_common::TEXT_AS_NUMBER_HELP } else { "" };
+            format!("+ is arithmetic only — use juxtaposition to concatenate strings: \"a\" b \"c\"{help}")
+        }
         "/" if text => "/ requires numeric operands — use $/ to split strings".to_string(),
         "^" => format!("power operator requires numeric operands: {}, {}", a.type_name(), b.type_name()),
         _   => format!("arithmetic requires numeric operands: {}, {}", a.type_name(), b.type_name()),
@@ -1172,7 +1199,7 @@ fn vm_error_kind(e: &VmError) -> &'static str {
         VmError::TypeError { .. } | VmError::TypeMsg(_) => "Type",
         VmError::DivisionByZero | VmError::ModuloByZero => "Div",
         VmError::IntOverflow { .. } | VmError::CastOverflow { .. }
-            | VmError::CharOutOfRange | VmError::CodeOutOfRange { .. } => "Range",
+            | VmError::CodeOutOfRange { .. } | VmError::RangeMsg(_) => "Range",
         VmError::IndexOutOfBounds { .. } | VmError::IndexZero | VmError::IndexMsg(_) => "Index",
         VmError::ParseMsg(_) => "Parse",
         VmError::KeyMsg(_) => "Key",
@@ -1941,6 +1968,21 @@ impl<W: Write> VM<W> {
             }};
         }
 
+        // A `##Memory` the allocator left pending (D-35), raised where a
+        // program can go on growing without end: a call, and a jump back to the
+        // top of a loop — where `##Depth` is checked too. Checking before every
+        // instruction cost 4–6 % of the instructions of `bench_recursion`
+        // (callgrind, 2026-12-15); here it is one load of an atomic per turn.
+        macro_rules! memory_check {
+            () => {{
+                if zymbol_common::memory::pending() {
+                    if let Some(m) = zymbol_common::memory::take_pending() {
+                        raise!(VmError::Generic(m));
+                    }
+                }
+            }};
+        }
+
         // An integer result, or the overflow the tree-walker would have raised.
         // Every integer instruction goes through this: the VM used to use the
         // `wrapping_*` family throughout, so `10 ^ 20` answered with the low 64
@@ -2066,7 +2108,6 @@ impl<W: Write> VM<W> {
             ip += 1;
             // One instruction dispatched: the VM's unit of work (`--count`).
             zymbol_common::count::step();
-
             // Use & patterns to copy Copy fields without cloning the instruction
             match instr {
                 // ── Literals ────────────────────────────────────────────────
@@ -2228,8 +2269,7 @@ impl<W: Write> VM<W> {
                     let v = match rreg!(src) {
                         Value::Int(n)   => *n as f64,
                         Value::Float(f) => *f,
-                        other => raise!(VmError::TypeMsg(format!(
-                            "##. requires a numeric value, got {}", other.type_name()))),
+                        other => raise!(VmError::TypeMsg(numeric_cast_refusal("##.", other.type_name()))),
                     };
                     wreg!(dst, Value::Float(v));
                 }
@@ -2240,10 +2280,14 @@ impl<W: Write> VM<W> {
                             None => raise!(VmError::CastOverflow { op: "###" }),
                         },
                         Value::Int(n)   => *n,
-                        other => raise!(VmError::TypeMsg(format!(
-                            "### requires a numeric value, got {}", other.type_name()))),
+                        other => raise!(VmError::TypeMsg(numeric_cast_refusal("###", other.type_name()))),
                     };
                     wreg!(dst, Value::Int(v));
+                }
+                // Retired with `##'` (D-24): the compiler never emits it, and
+                // the slot only keeps the numbering of the opcodes after it.
+                &Instruction::IntToChar(..) => {
+                    raise!(VmError::TypeMsg("IntToChar is retired: a code becomes its character with |n|".to_string()))
                 }
                 &Instruction::FloatToIntTrunc(dst, src) => {
                     let v = match rreg!(src) {
@@ -2252,29 +2296,12 @@ impl<W: Write> VM<W> {
                             None => raise!(VmError::CastOverflow { op: "##!" }),
                         },
                         Value::Int(n)   => *n,
-                        // Char → its Unicode code point (matches the tree-walker).
-                        Value::Char(c)  => *c as u32 as i64,
-                        // `##!` takes a Char (it answers its code point), so
-                        // its sentence says so. `##.` and `###` do not, and
-                        // keep the shorter one.
-                        other => raise!(VmError::TypeMsg(format!(
-                            "##! requires a numeric value or Char, got {}", other.type_name()))),
+                        // `##!` does not take a Char: its code is `#|c|` (D-25).
+                        Value::Char(_)  => raise!(VmError::TypeMsg(
+                            "##! requires a numeric value, got Char: a character's code is #|c|".to_string())),
+                        other => raise!(VmError::TypeMsg(numeric_cast_refusal("##!", other.type_name()))),
                     };
                     wreg!(dst, Value::Int(v));
-                }
-                // `##'`, the pair of `##!` on a Char (GLB-109): only an Int is a
-                // code, and one with no character is `##Range`.
-                &Instruction::IntToChar(dst, src) => {
-                    let c = match rreg!(src) {
-                        Value::Char(c) => *c,
-                        Value::Int(n) => match u32::try_from(*n).ok().and_then(char::from_u32) {
-                            Some(c) => c,
-                            None => raise!(VmError::CharOutOfRange),
-                        },
-                        other => raise!(VmError::TypeMsg(format!(
-                            "##' requires an Int or Char, got {}", other.type_name()))),
-                    };
-                    wreg!(dst, Value::Char(c));
                 }
 
                 // ── String ops ──────────────────────────────────────────────
@@ -2293,6 +2320,15 @@ impl<W: Write> VM<W> {
                                 let r_str = r.as_str().to_string();
                                 let mut s = l.try_into_string();
                                 s.push_str(&r_str);
+                                s
+                            }
+                            // A character too, or a byte loop that builds a
+                            // buffer — `b = b 0x80` — copied the whole text on
+                            // every append through the arm below (ZYVM-034).
+                            (Value::String(l), Value::Char(c)) => {
+                                let c = *c;
+                                let mut s = l.try_into_string();
+                                s.push(c);
                                 s
                             }
                             (Value::String(l), Value::Int(n)) => {
@@ -2406,10 +2442,13 @@ impl<W: Write> VM<W> {
 
                 &Instruction::StrRepeat(dst, str_reg, n_reg) => {
                     let result = {
-                        let s = match &self.value_stack[base + str_reg as usize] {
-                            Value::String(s) => s.as_str().to_owned(),
-                            Value::Char(c)   => c.to_string(),
-                            other => raise!(VmError::TypeMsg(format!("$* requires a string, got {}", other.type_label()))),
+                        // The text is repeated where it is, not copied first:
+                        // the copy was a second text as large as the first, on
+                        // the edge of the memory a doubling text reaches (D-35).
+                        let len = match &self.value_stack[base + str_reg as usize] {
+                            Value::String(s) => s.as_str().len(),
+                            Value::Char(c)   => c.len_utf8(),
+                            other => raise!(VmError::TypeMsg(format!("$* requires a string or char, got {}", other.type_label()))),
                         };
                         let n = match &self.value_stack[base + n_reg as usize] {
                             Value::Int(n) if *n >= 0 => *n as usize,
@@ -2420,7 +2459,19 @@ impl<W: Write> VM<W> {
                             other => raise!(VmError::TypeMsg(format!(
                                 "$* repetition count must be an integer, got {}", other.type_label()))),
                         };
-                        s.repeat(n)
+                        // Known before anything is built: a `##Memory`, not an
+                        // abort (D-35). Past usize is past any memory too.
+                        if let Err(m) = zymbol_common::memory::admit(len.saturating_mul(n)) {
+                            raise!(VmError::Generic(m));
+                        }
+                        match &self.value_stack[base + str_reg as usize] {
+                            Value::String(s) => s.as_str().repeat(n),
+                            Value::Char(c)   => {
+                                let mut buf = [0u8; 4];
+                                (*c.encode_utf8(&mut buf)).repeat(n)
+                            }
+                            _ => unreachable!("checked above"),
+                        }
                     };
                     wreg!(dst, Value::String(ZyStr::new(result)));
                 }
@@ -2467,9 +2518,22 @@ impl<W: Write> VM<W> {
                 }
 
                 // ── Control flow ────────────────────────────────────────────
-                &Instruction::Jump(label)          => { ip = label as usize; }
-                &Instruction::JumpIf(cond, label)    => { if  rreg!(cond).is_truthy() { ip = label as usize; } }
-                &Instruction::JumpIfNot(cond, label) => { if !rreg!(cond).is_truthy() { ip = label as usize; } }
+                &Instruction::Jump(label) => {
+                    if (label as usize) < ip { memory_check!(); }
+                    ip = label as usize;
+                }
+                &Instruction::JumpIf(cond, label) => {
+                    if rreg!(cond).is_truthy() {
+                        if (label as usize) < ip { memory_check!(); }
+                        ip = label as usize;
+                    }
+                }
+                &Instruction::JumpIfNot(cond, label) => {
+                    if !rreg!(cond).is_truthy() {
+                        if (label as usize) < ip { memory_check!(); }
+                        ip = label as usize;
+                    }
+                }
                 &Instruction::IterStep(idx, len, body) => {
                     // Both Ints: a counter from `LoadInt` and a length from
                     // `StrLen`/`ArrayLen`.
@@ -2477,6 +2541,7 @@ impl<W: Write> VM<W> {
                         let next = *i + 1;
                         if next <= *n {
                             wreg!(idx, Value::Int(next));
+                            memory_check!();
                             ip = body as usize;
                         }
                     }
@@ -2501,6 +2566,7 @@ impl<W: Write> VM<W> {
                     };
                     if let Some(next) = again {
                         wreg!(cnt, Value::Int(next));
+                        memory_check!();
                         ip = body as usize;
                     }
                 }
@@ -2533,6 +2599,7 @@ impl<W: Write> VM<W> {
                     if self.frame_stack.len() > zymbol_common::depth::MAX_ACTIVE_CALLS {
                         raise!(VmError::Generic(zymbol_common::depth::exceeded_message()));
                     }
+                    memory_check!();
 
                     // Save current IP to caller frame before pushing callee
                     self.frame_stack.last_mut().unwrap().ip = ip as u32;
@@ -2734,7 +2801,8 @@ impl<W: Write> VM<W> {
 
                 // ── I/O ─────────────────────────────────────────────────────
                 &Instruction::Print(reg) if self.tui_captured > 0 => {
-                    // Inside `>>|` on a terminal that draws it (--keys, D11).
+                    // Inside `>>|` on a terminal that draws it: --keys (D11), or
+                    // the native one, which keeps a frame (GAP-ZYE-015).
                     let s = self.numeral_repr(&self.value_stack[base + reg as usize]);
                     self.terminal.write(&s);
                 }
@@ -2753,7 +2821,7 @@ impl<W: Write> VM<W> {
                     }
                 }
                 Instruction::PrintNewline if self.tui_captured > 0 => {
-                    self.terminal.write("\n");
+                    self.terminal.newline();
                 }
                 Instruction::PrintNewline => {
                     writeln!(self.output)?;
@@ -2764,7 +2832,7 @@ impl<W: Write> VM<W> {
 
                 // ── Arrays ───────────────────────────────────────────────────
                 &Instruction::NewArray(dst) => {
-                    wreg!(dst, Value::Array(Rc::new(Vec::new())));
+                    wreg!(dst, Value::Array(Rc::new(Items::new())));
                 }
                 &Instruction::ArrayPush(arr_reg, val_reg) => {
                     let val = unsafe { self.value_stack.get_unchecked(base + val_reg as usize).clone() };
@@ -2847,13 +2915,13 @@ impl<W: Write> VM<W> {
                     let val = match &self.value_stack[base + src as usize] {
                         Value::NamedTuple(nt) => Value::Array(Rc::new(
                             nt.iter()
-                                .map(|(k, v)| Value::Tuple(Rc::new(vec![
+                                .map(|(k, v)| Value::Tuple(Rc::new(Items::from(vec![
                                     Value::String(ZyStr::new(k.clone())), v.clone(),
-                                ])))
-                                .collect::<Vec<_>>(),
+                                ]))))
+                                .collect::<Items<_>>(),
                         )),
                         Value::String(s) => Value::Array(Rc::new(
-                            s.chars().map(Value::Char).collect::<Vec<_>>(),
+                            Items::from(s.chars().map(Value::Char).collect::<Vec<_>>()),
                         )),
                         Value::Array(arr) => Value::Array(arr.clone()),
                         Value::Tuple(t) => Value::Tuple(t.clone()),
@@ -3059,11 +3127,11 @@ impl<W: Write> VM<W> {
                     match self.value_stack[base + arr_reg as usize].clone() {
                         Value::Array(rc_arr) => {
                             let arr: Vec<Value> = rc_arr.as_ref().iter().filter(|v| !v.equals(&val)).cloned().collect();
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
+                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(Items::from(arr)));
                         }
                         Value::Tuple(rc_tup) => {
                             let tup: Vec<Value> = rc_tup.as_ref().iter().filter(|v| !v.equals(&val)).cloned().collect();
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
+                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(Items::from(tup)));
                         }
                         Value::String(rc_s) => {
                             let result = match &val {
@@ -3100,29 +3168,32 @@ impl<W: Write> VM<W> {
                             "$+[i] index must be positive (1-based, use 1 to insert at the beginning), got {}", idx)));
                     }
                     let val = rreg!(val_reg).clone();
-                    match self.value_stack[base + arr_reg as usize].clone() {
+                    // In place: the register is the only owner of an array a
+                    // statement edits, so its tail moves by one and nothing is
+                    // copied. It cloned the whole array into a new one on every
+                    // insertion (BUG-ZYE-014). Checked before it is touched.
+                    let i = (idx - 1) as usize;
+                    match &mut self.value_stack[base + arr_reg as usize] {
                         Value::Array(rc_arr) => {
-                            let mut arr = rc_arr.as_ref().clone();
-                            if idx <= 0 || (idx - 1) as usize > arr.len() {
-                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for array of length {}", idx, arr.len())));
+                            if i > rc_arr.len() {
+                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for array of length {}", idx, rc_arr.len())));
                             }
-                            arr.insert((idx - 1) as usize, val);
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
+                            zymbol_common::count::make_mut(rc_arr).insert(i, val);
                         }
                         Value::Tuple(rc_tup) => {
-                            let mut tup = rc_tup.as_ref().clone();
-                            if idx <= 0 || (idx - 1) as usize > tup.len() {
-                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for tuple of length {}", idx, tup.len())));
+                            if i > rc_tup.len() {
+                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for tuple of length {}", idx, rc_tup.len())));
                             }
-                            tup.insert((idx - 1) as usize, val);
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
+                            zymbol_common::count::make_mut(rc_tup).insert(i, val);
                         }
-                        Value::String(rc_s) => {
-                            let mut chars: Vec<char> = rc_s.chars().collect();
-                            if idx <= 0 || (idx - 1) as usize > chars.len() {
+                        slot @ Value::String(_) => {
+                            let mut chars: Vec<char> = match &*slot {
+                                Value::String(st) => st.chars().collect(),
+                                _ => Vec::new(),
+                            };
+                            if i > chars.len() {
                                 raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for string of length {}", idx, chars.len())));
                             }
-                            let i = (idx - 1) as usize;
                             match val {
                                 Value::Char(c) => { chars.insert(i, c); }
                                 Value::String(ref ins) => {
@@ -3130,7 +3201,7 @@ impl<W: Write> VM<W> {
                                 }
                                 _ => raise!(VmError::TypeMsg(format!("$+[i] on string requires char or string element, got {}", val.type_label()))),
                             }
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(chars.iter().collect()));
+                            *slot = Value::String(ZyStr::new(chars.iter().collect()));
                         }
                         // Same reason as `$+`: a dictionary has no field name
                         // to give what is inserted.
@@ -3175,34 +3246,10 @@ impl<W: Write> VM<W> {
                         },
                         None => (0usize, 0usize),
                     };
-                    match self.value_stack[base + arr_reg as usize].clone() {
-                        Value::Array(rc_arr) => {
-                            let mut arr = rc_arr.as_ref().clone();
-                            if lo <= hi && hi <= arr.len() {
-                                arr.drain(lo..hi);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
-                        }
-                        Value::Tuple(rc_tup) => {
-                            let mut tup = rc_tup.as_ref().clone();
-                            if lo <= hi && hi <= tup.len() {
-                                tup.drain(lo..hi);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
-                        }
-                        Value::NamedTuple(rc_nt) => {
-                            let _ = (lo, hi);
-                            let first = rc_nt.first().map(|(k, _)| k.clone());
-                            raise!(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())));
-                        }
-                        Value::String(rc_s) => {
-                            let mut chars: Vec<char> = rc_s.chars().collect();
-                            if lo <= hi && hi <= chars.len() {
-                                chars.drain(lo..hi);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(chars.iter().collect()));
-                        }
-                        other => raise!(VmError::TypeMsg(format!("$-[..] requires an array, tuple, or string, got {}", other.type_label()))),
+                    // In place, as `$+[i]` (BUG-ZYE-014): it cloned the whole
+                    // array to close the gap.
+                    if let Err(e) = remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi) {
+                        raise!(e);
                     }
                 }
                 &Instruction::ArrayRemoveCount(arr_reg, lo_reg) => {
@@ -3239,27 +3286,8 @@ impl<W: Write> VM<W> {
                         }
                         None => (0usize, 0usize),
                     };
-                    match self.value_stack[base + arr_reg as usize].clone() {
-                        Value::Array(rc_arr) => {
-                            let mut arr = rc_arr.as_ref().clone();
-                            arr.drain(lo..hi);
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
-                        }
-                        Value::Tuple(rc_tup) => {
-                            let mut tup = rc_tup.as_ref().clone();
-                            tup.drain(lo..hi);
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(tup));
-                        }
-                        Value::NamedTuple(rc_nt) => {
-                            let first = rc_nt.as_ref().first().map(|(k, _)| k.clone());
-                            raise!(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())));
-                        }
-                        Value::String(rc_s) => {
-                            let mut chars: Vec<char> = rc_s.chars().collect();
-                            chars.drain(lo..hi);
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(chars.iter().collect()));
-                        }
-                        other => raise!(VmError::TypeMsg(format!("$-[..] requires an array, tuple, or string, got {}", other.type_label()))),
+                    if let Err(e) = remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi) {
+                        raise!(e);
                     }
                 }
 
@@ -3305,7 +3333,7 @@ impl<W: Write> VM<W> {
                 &Instruction::MakeLambda(dst, func_idx) => {
                     let arity = program.functions.get(func_idx as usize)
                         .map(|c| c.num_params as u8).unwrap_or(0);
-                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(vec![])));
+                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(Items::from(vec![]))));
                 }
                 Instruction::MakeClosure(dst, func_idx, captured_regs) => {
                     let (dst, func_idx) = (*dst, *func_idx);
@@ -3314,31 +3342,33 @@ impl<W: Write> VM<W> {
                     let upvalues: Vec<Value> = captured_regs.iter()
                         .map(|&r| rreg!(r).clone())
                         .collect();
-                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(upvalues)));
+                    wreg!(dst, Value::Closure(func_idx, arity, Rc::new(Items::from(upvalues))));
                 }
 
                 // ── String ops ──────────────────────────────────────────────
                 &Instruction::StrSplit(dst, str_reg, sep_reg) => {
                     // Borrow both at once — no clone of the full string
-                    let parts: Vec<Value> = {
+                    let parts: Result<Vec<Value>, String> = {
                         let s_val = &self.value_stack[base + str_reg as usize];
                         let sep_val = &self.value_stack[base + sep_reg as usize];
                         match (s_val, sep_val) {
-                            (Value::String(s), Value::Char(c)) => {
-                                let c = *c;
-                                s.split(c).map(|p| Value::String(ZyStr::from_str_ref(p))).collect()
-                            }
+                            // Millions of values from one instruction: it looks for
+                            // the pending `##Memory` as it goes and gives up with it
+                            // (D-35); the call and the loop turn that raise one come
+                            // only after it.
+                            (Value::String(s), Value::Char(_)) => split_values(s, sep_val),
                             // An empty delimiter is refused (GLB-079, decided 2026-10-03).
                             (Value::String(_), Value::String(sep)) if sep.is_empty() => raise!(VmError::IndexMsg("$/ delimiter must not be empty".to_string())),
-                            (Value::String(s), Value::String(sep)) => {
-                                let sep = sep.clone();
-                                s.split(sep.as_str()).map(|p| Value::String(ZyStr::from_str_ref(p))).collect()
-                            }
+                            (Value::String(s), Value::String(_)) => split_values(s, sep_val),
                             (Value::String(_), other) => raise!(VmError::TypeMsg(format!("$/ delimiter must be a char or string, got {}", other.type_label()))),
                             (other, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", other.type_label()))),
                         }
                     };
-                    wreg!(dst, Value::Array(Rc::new(parts)));
+                    let parts = match parts {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
+                    };
+                    wreg!(dst, Value::Array(Rc::new(Items::from(parts))));
                 }
                 // ── Fused split instructions (via zymbol-intrinsics) ────────
                 &Instruction::StrSplitCount(dst, str_reg, sep_reg) => {
@@ -3370,10 +3400,9 @@ impl<W: Write> VM<W> {
                             (o, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", o.type_label()))),
                         }
                     };
-                    let parts: Vec<String> = match &sep_owned {
-                        Value::Char(c) => s_owned.split(*c).map(str::to_string).collect(),
-                        Value::String(sep_s) => s_owned.split(sep_s.as_str()).map(str::to_string).collect(),
-                        _ => unreachable!(),
+                    let parts = match split_parts(&s_owned, &sep_owned) {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
                     };
                     // The split first, then the function — the tree-walker's order.
                     if !matches!(callable, Value::Function(..) | Value::Closure(..)) {
@@ -3387,11 +3416,14 @@ impl<W: Write> VM<W> {
                                 Ok(r) => results.push(r),
                                 Err(e) => break 'calls Err(e),
                             }
+                            if let Err(m) = zymbol_common::memory::within(results.len()) {
+                                break 'calls Err(VmError::Generic(m));
+                            }
                         }
                         Ok(())
                     };
                     if let Err(e) = outcome { raise!(e); }
-                    wreg!(dst, Value::Array(Rc::new(results)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(results))));
                 }
                 &Instruction::StrSplitFilter(dst, str_reg, sep_reg, func_reg) => {
                     let callable = rreg!(func_reg).clone();
@@ -3407,10 +3439,9 @@ impl<W: Write> VM<W> {
                             (o, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", o.type_label()))),
                         }
                     };
-                    let parts: Vec<String> = match &sep_owned {
-                        Value::Char(c) => s_owned.split(*c).map(str::to_string).collect(),
-                        Value::String(sep_s) => s_owned.split(sep_s.as_str()).map(str::to_string).collect(),
-                        _ => unreachable!(),
+                    let parts = match split_parts(&s_owned, &sep_owned) {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
                     };
                     // The split first, then the function — the tree-walker's order.
                     if !matches!(callable, Value::Function(..) | Value::Closure(..)) {
@@ -3423,7 +3454,12 @@ impl<W: Write> VM<W> {
                             match self.call_callable(&callable, [v.clone()], program) {
                                 // A predicate answers a Bool, and no truthiness stands
                                 // in for one (GLB-080, as the sort comparator, GLB-024).
-                                Ok(Value::Bool(true)) => results.push(v),
+                                Ok(Value::Bool(true)) => {
+                                    results.push(v);
+                                    if let Err(m) = zymbol_common::memory::within(results.len()) {
+                                        break 'calls Err(VmError::Generic(m));
+                                    }
+                                }
                                 Ok(Value::Bool(false)) => {}
                                 Ok(other) => break 'calls Err(VmError::TypeMsg(format!(
                                     "filter lambda must return boolean, got {}", other.type_label()))),
@@ -3433,7 +3469,7 @@ impl<W: Write> VM<W> {
                         Ok(())
                     };
                     if let Err(e) = outcome { raise!(e); }
-                    wreg!(dst, Value::Array(Rc::new(results)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(results))));
                 }
                 &Instruction::StrSplitReduce(dst, str_reg, sep_reg, init_reg, func_reg) => {
                     let callable = rreg!(func_reg).clone();
@@ -3450,10 +3486,9 @@ impl<W: Write> VM<W> {
                             (o, _) => raise!(VmError::TypeMsg(format!("$/ requires a string on the left, got {}", o.type_label()))),
                         }
                     };
-                    let parts: Vec<String> = match &sep_owned {
-                        Value::Char(c) => s_owned.split(*c).map(str::to_string).collect(),
-                        Value::String(sep_s) => s_owned.split(sep_s.as_str()).map(str::to_string).collect(),
-                        _ => unreachable!(),
+                    let parts = match split_parts(&s_owned, &sep_owned) {
+                        Ok(parts) => parts,
+                        Err(m) => raise!(VmError::Generic(m)),
                     };
                     // The split first, then the function — the tree-walker's order.
                     if !matches!(callable, Value::Function(..) | Value::Closure(..)) {
@@ -3513,11 +3548,11 @@ impl<W: Write> VM<W> {
                     let result = match rreg!(arr_reg) {
                         Value::Array(a) => {
                             let a = a.as_ref();
-                            match count_span(lo, n, a.len()) { Ok((x, y)) => Value::Array(Rc::new(a[x..y].to_vec())), Err(e) => raise!(e) }
+                            match count_span(lo, n, a.len()) { Ok((x, y)) => Value::Array(Rc::new(Items::from(a[x..y].to_vec()))), Err(e) => raise!(e) }
                         }
                         Value::Tuple(t) => {
                             let t = t.as_ref();
-                            match count_span(lo, n, t.len()) { Ok((x, y)) => Value::Tuple(Rc::new(t[x..y].to_vec())), Err(e) => raise!(e) }
+                            match count_span(lo, n, t.len()) { Ok((x, y)) => Value::Tuple(Rc::new(Items::from(t[x..y].to_vec()))), Err(e) => raise!(e) }
                         }
                         Value::NamedTuple(f) => {
                             let first = f.first().map(|(k, _)| k.clone());
@@ -3549,7 +3584,7 @@ impl<W: Write> VM<W> {
                     let val = match &self.value_stack[base + src as usize] {
                         Value::String(s) => {
                             let chars: Vec<Value> = s.chars().map(Value::Char).collect();
-                            Value::Array(Rc::new(chars))
+                            Value::Array(Rc::new(Items::from(chars)))
                         }
                         Value::Array(arr)       => Value::Array(arr.clone()),
                         Value::Tuple(t)         => Value::Tuple(t.clone()),
@@ -3563,7 +3598,7 @@ impl<W: Write> VM<W> {
                         // With `d[k]` available the key is enough to reach the
                         // value, so no destructuring pattern has to enter `@`.
                         Value::NamedTuple(nt) => Value::Array(Rc::new(
-                            nt.iter().map(|(k, _)| Value::String(ZyStr::new(k.clone()))).collect::<Vec<_>>(),
+                            Items::from(nt.iter().map(|(k, _)| Value::String(ZyStr::new(k.clone()))).collect::<Vec<_>>()),
                         )),
                         other => raise!(VmError::TypeMsg(format!("can only iterate over ranges, arrays, strings, tuples and dictionaries, got {}", other.type_label()))),
                     };
@@ -3658,7 +3693,7 @@ impl<W: Write> VM<W> {
                             (other, _) => raise!(VmError::TypeMsg(format!("$?? requires an array, tuple, or string, got {}", other.type_label()))),
                         }
                     };
-                    wreg!(dst, Value::Array(Rc::new(positions)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(positions))));
                 }
                 &Instruction::StrInsert(dst, str_reg, pos_reg, text_reg) => {
                     let result = {
@@ -3839,7 +3874,7 @@ impl<W: Write> VM<W> {
 
                     // The captures stay behind their `Rc`: cloning the Vec cost
                     // an allocation on every call of a closure (2026-10-17).
-                    let (func_idx, upvalues): (FuncIdx, Option<Rc<Vec<Value>>>) = match callable {
+                    let (func_idx, upvalues): (FuncIdx, Option<Rc<Items<Value>>>) = match callable {
                         Value::Function(idx, _) => (idx, None),
                         Value::Closure(idx, _, uvs) => (idx, Some(uvs)),
                         other => raise!(VmError::TypeError { expected: "Function", got: other.type_name().to_string() }),
@@ -3871,6 +3906,7 @@ impl<W: Write> VM<W> {
                     if self.frame_stack.len() > zymbol_common::depth::MAX_ACTIVE_CALLS {
                         raise!(VmError::Generic(zymbol_common::depth::exceeded_message()));
                     }
+                    memory_check!();
 
                     // Save caller IP
                     self.frame_stack.last_mut().unwrap().ip = ip as u32;
@@ -3990,18 +4026,18 @@ impl<W: Write> VM<W> {
                         Value::Array(arr) => {
                             let arr = arr.as_ref();
                             match slice_span(lo, hi, arr.len()) {
-                                Ok(SliceSpan::Up(a, b)) => Value::Array(Rc::new(arr[a..b].to_vec())),
+                                Ok(SliceSpan::Up(a, b)) => Value::Array(Rc::new(Items::from(arr[a..b].to_vec()))),
                                 Ok(SliceSpan::Down(a, b)) => Value::Array(Rc::new(
-                                    (b..=a).rev().map(|p| arr[(p - 1) as usize].clone()).collect::<Vec<_>>())),
+                                    Items::from((b..=a).rev().map(|p| arr[(p - 1) as usize].clone()).collect::<Vec<_>>()))),
                                 Err(e) => raise!(e),
                             }
                         }
                         Value::Tuple(tup) => {
                             let tup = tup.as_ref();
                             match slice_span(lo, hi, tup.len()) {
-                                Ok(SliceSpan::Up(a, b)) => Value::Tuple(Rc::new(tup[a..b].to_vec())),
+                                Ok(SliceSpan::Up(a, b)) => Value::Tuple(Rc::new(Items::from(tup[a..b].to_vec()))),
                                 Ok(SliceSpan::Down(a, b)) => Value::Tuple(Rc::new(
-                                    (b..=a).rev().map(|p| tup[(p - 1) as usize].clone()).collect::<Vec<_>>())),
+                                    Items::from((b..=a).rev().map(|p| tup[(p - 1) as usize].clone()).collect::<Vec<_>>()))),
                                 Err(e) => raise!(e),
                             }
                         }
@@ -4070,13 +4106,13 @@ impl<W: Write> VM<W> {
                             }))
                         }
                     };
-                    wreg!(dst, Value::Array(Rc::new(items)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(items))));
                 }
                 &Instruction::HofRebuild(dst, coll_reg, res_reg) => {
                     let results = match mem::replace(
                         unsafe { self.value_stack.get_unchecked_mut(base + res_reg as usize) }, Value::Unit)
                     {
-                        Value::Array(rc) => Rc::try_unwrap(rc).unwrap_or_else(|rc| rc.as_ref().clone()),
+                        Value::Array(rc) => Rc::try_unwrap(rc).unwrap_or_else(|rc| rc.as_ref().clone()).into_vec(),
                         _ => Vec::new(),
                     };
                     let rebuilt = hof_rebuild(rreg!(coll_reg), results);
@@ -4156,12 +4192,21 @@ impl<W: Write> VM<W> {
                 }
                 &Instruction::ArraySort(dst, arr_reg, ascending, func_reg) => {
                     let arr = match rreg!(arr_reg).clone() {
-                        Value::Array(a) => a.as_ref().clone(),
+                        Value::Array(a) => a.as_ref().to_vec(),
                         other => raise!(VmError::TypeMsg(format!("sort requires an array, got {}", other.type_label()))),
                     };
                     let mut items = arr;
                     if func_reg == u16::MAX {
-                        // Natural order
+                        // Natural order — refused, before anything moves, when two
+                        // elements have none between them (D-08).
+                        if let Some((a, b)) = vm_natural_unordered(&items) {
+                            raise!(VmError::TypeMsg(format!(
+                                "{} cannot order {} and {}\nhelp: give the order with a comparator: $^ (a, b -> …)",
+                                if ascending { "$^+" } else { "$^-" },
+                                a.type_name(),
+                                b.type_name()
+                            )));
+                        }
                         items.sort_by(vm_natural_cmp);
                         if !ascending {
                             items.reverse();
@@ -4241,7 +4286,7 @@ impl<W: Write> VM<W> {
                         };
                         if let Err(e) = outcome { raise!(e); }
                     }
-                    wreg!(dst, Value::Array(Rc::new(items)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(items))));
                 }
 
                 // ── Destructuring ────────────────────────────────────────────
@@ -4400,7 +4445,7 @@ impl<W: Write> VM<W> {
                         Value::Tuple(t) => t.as_ref().get(lo..end).unwrap_or(&[]).to_vec(),
                         _ => Vec::new(),
                     };
-                    let v = if is_tuple { Value::Tuple(Rc::new(slice)) } else { Value::Array(Rc::new(slice)) };
+                    let v = if is_tuple { Value::Tuple(Rc::new(Items::from(slice))) } else { Value::Array(Rc::new(Items::from(slice))) };
                     wreg!(dst, v);
                 }
                 &Instruction::DestructureTail(dst, src, k, from, trailing) => {
@@ -4429,7 +4474,7 @@ impl<W: Write> VM<W> {
                             match rest.len() {
                                 0 => Value::Unit,
                                 1 => rest[0].clone(),
-                                _ => Value::Array(Rc::new(rest.to_vec())),
+                                _ => Value::Array(Rc::new(Items::from(rest.to_vec()))),
                             }
                         }
                         Value::Tuple(tup) => {
@@ -4437,7 +4482,7 @@ impl<W: Write> VM<W> {
                             match rest.len() {
                                 0 => Value::Unit,
                                 1 => rest[0].clone(),
-                                _ => Value::Tuple(Rc::new(rest.to_vec())),
+                                _ => Value::Tuple(Rc::new(Items::from(rest.to_vec()))),
                             }
                         }
                         _ => Value::Unit,
@@ -4449,13 +4494,13 @@ impl<W: Write> VM<W> {
                 Instruction::MakeTuple(dst, regs) => {
                     let dst = *dst;
                     let items: Vec<Value> = regs.iter().map(|&r| rreg!(r).clone()).collect();
-                    wreg!(dst, Value::Tuple(Rc::new(items)));
+                    wreg!(dst, Value::Tuple(Rc::new(Items::from(items))));
                 }
 
                 // ── Named tuples ─────────────────────────────────────────────
                 Instruction::MakeNamedTuple(dst, names, regs) => {
                     let dst = *dst;
-                    let mut fields = zymbol_common::Dict::with_capacity_and_hasher(names.len(), Default::default());
+                    let mut fields = zymbol_common::Dict::with_capacity(names.len());
                     for (name_idx, &reg) in names.iter().zip(regs.iter()) {
                         let name = program.string_pool[*name_idx as usize].clone();
                         let val = rreg!(reg).clone();
@@ -4493,6 +4538,10 @@ impl<W: Write> VM<W> {
                 // ── Data ops ─────────────────────────────────────────────────
                 &Instruction::NumericEval(dst, src) => {
                     let result = match rreg!(src) {
+                        Value::String(s) if num::parse_prefixed(s.as_ref()).is_some() => {
+                            // A text that names its base reads in it (D-25).
+                            Value::Int(num::parse_prefixed(s.as_ref()).unwrap_or(0))
+                        }
                         Value::String(s) => {
                             let s_rc = s.clone();
                             let trimmed = s_rc.as_ref().trim();
@@ -4514,10 +4563,9 @@ impl<W: Write> VM<W> {
                         }
                         Value::Int(n) => Value::Int(*n),
                         Value::Float(f) => Value::Float(*f),
-                        // GAP-ZYB-012: a Char reads like the one-character
-                        // string it is — `#|'७'|` is 7, as `#|"७"|` already
-                        // was. A Char that is not a digit comes back untouched.
-                        Value::Char(c) => vm_char_as_number(*c),
+                        // A character is a number: its code (D-25). The
+                        // digit's value is the text's reading, `#|"{c}"|`.
+                        Value::Char(c) => Value::Int(*c as i64),
                         other => other.clone(),
                     };
                     wreg!(dst, result);
@@ -4529,79 +4577,53 @@ impl<W: Write> VM<W> {
                 &Instruction::TypeOf(dst, src) => {
                     let val = rreg!(src).clone();
                     let tuple_val = if matches!(&val, Value::Error(_)) {
-                        Value::Tuple(Rc::new(vec![
+                        Value::Tuple(Rc::new(Items::from(vec![
                             Value::String(ZyStr::new(val.tw_type_name_owned())),
                             Value::Int(val.error_message_len()),
                             val.clone(),
-                        ]))
+                        ])))
                     } else {
                         let (type_sym, len) = val.type_metadata();
-                        Value::Tuple(Rc::new(vec![
+                        Value::Tuple(Rc::new(Items::from(vec![
                             Value::String(ZyStr::new(type_sym.to_string())),
                             Value::Int(len),
                             val,
-                        ]))
+                        ])))
                     };
                     wreg!(dst, tuple_val);
                 }
 
                 &Instruction::BaseConvert(dst, src, radix) => {
-                    let val = rreg!(src).clone();
-                    let result = match val {
-                        // Char → string representation (display code in given base)
-                        Value::Char(ch) => {
-                            let code = ch as u32;
-                            let s = match radix {
-                                2  => format!("0b{:b}", code),
-                                8  => format!("0o{:o}", code),
-                                10 => format!("0d{:04}", code),
-                                _  => format!("0x{:04X}", code),
-                            };
-                            Value::String(ZyStr::new(s))
-                        }
-                        // Int → String (format integer in specified base)
-                        // The sign in front of a negative one (GLB-136).
-                        Value::Int(n) => Value::String(ZyStr::new(
-                            zymbol_common::num::base_string(n, radix as u32))),
-                        // String → Char (parse in given base, then create char)
+                    // Three doors (D-25): a base gives the text in that base,
+                    // radix 0 — the bare bars `|…|` — gives the character.
+                    // Each takes a Char, an Int, or a text in any base.
+                    let n = match rreg!(src) {
+                        Value::Char(ch) => *ch as i64,
+                        Value::Int(n) => *n,
                         Value::String(s) => {
-                            let stripped = s.as_ref()
-                                .trim_start_matches("0b").trim_start_matches("0B")
-                                .trim_start_matches("0o").trim_start_matches("0O")
-                                .trim_start_matches("0d").trim_start_matches("0D")
-                                .trim_start_matches("0x").trim_start_matches("0X");
-                            let code_res = match radix {
-                                2  => u32::from_str_radix(stripped, 2),
-                                8  => u32::from_str_radix(stripped, 8),
-                                10 => stripped.parse::<u32>(),
-                                _  => u32::from_str_radix(stripped, 16),
-                            };
-                            match code_res {
-                                // A code with no character — past 0x10FFFF, or a
-                                // surrogate — is `##Range`, as `##'` raises it,
-                                // without the value (GLB-113).
-                                Ok(code) => match char::from_u32(code) {
-                                    Some(ch) => Value::Char(ch),
-                                    None => raise!(VmError::CodeOutOfRange {
-                                        prefix: match radix { 2 => "0b", 8 => "0o", 10 => "0d", _ => "0x" },
-                                    }),
+                            let default = if radix == 0 { 10 } else { radix as u32 };
+                            match num::parse_base_text(s.as_ref(), default) {
+                                Ok(n) => n,
+                                Err(e) => match e.family_and_message() {
+                                    ("Range", m) => raise!(VmError::RangeMsg(m)),
+                                    (_, m) => raise!(VmError::ParseMsg(m)),
                                 },
-                                // The base is NAMED, as the tree-walker and
-                                // zyjs name it. `base-16` is the radix this
-                                // engine happens to hold; `hexadecimal` is what
-                                // the reader wrote. One complete literal per
-                                // base, never a template with a hole.
-                                // A `##Parse`, declared: the words of the text
-                                // chose the family (GLB-097).
-                                Err(_) => raise!(VmError::ParseMsg(match radix {
-                                    2 => format!("failed to parse '{}' as binary number", stripped),
-                                    8 => format!("failed to parse '{}' as octal number", stripped),
-                                    16 => format!("failed to parse '{}' as hexadecimal number", stripped),
-                                    _ => format!("failed to parse '{}' as decimal number", stripped),
-                                })),
                             }
                         }
-                        other => raise!(VmError::TypeMsg(format!("base conversion expressions work with char, int, or string, got {}", other.type_label()))),
+                        other if radix == 0 => raise!(VmError::TypeMsg(format!(
+                            "|…| works with char, int, or string, got {}", other.type_label()))),
+                        other => raise!(VmError::TypeMsg(format!(
+                            "base conversion expressions work with char, int, or string, got {}",
+                            other.type_label()))),
+                    };
+                    let result = if radix == 0 {
+                        // A code with no character is `##Range` (GLB-113).
+                        match u32::try_from(n).ok().and_then(char::from_u32) {
+                            Some(c) => Value::Char(c),
+                            None => raise!(VmError::CodeOutOfRange { prefix: "" }),
+                        }
+                    } else {
+                        Value::String(ZyStr::new(num::base_string(n, radix as u32)))
                     };
                     wreg!(dst, result);
                 }
@@ -5029,16 +5051,26 @@ impl<W: Write> VM<W> {
 
                 &Instruction::QueryTerminalSize(dst) => {
                     let (cols, rows) = self.terminal.size();
-                    wreg!(dst, Value::Tuple(std::rc::Rc::new(vec![Value::Int(rows as i64), Value::Int(cols as i64)])));
+                    wreg!(dst, Value::Tuple(std::rc::Rc::new(Items::from(vec![Value::Int(rows as i64), Value::Int(cols as i64)]))));
                 }
 
                 &Instruction::ReadKey(dst, blocking) => {
-                    let ch = match self.terminal.read_key(blocking, &mut self.output) {
-                        Ok(c) => c,
+                    let (ch, _) = match self.terminal.read_key(blocking, &mut self.output) {
+                        Ok(k) => k,
                         Err(host::TerminalError::Raise(e)) => raise!(VmError::Generic(e)),
                         Err(host::TerminalError::Abort(e)) => return Err(VmError::Generic(e)),
                     };
                     wreg!(dst, Value::Char(ch));
+                }
+
+                &Instruction::ReadKeyMods(dst, mods_dst, blocking) => {
+                    let (ch, mods) = match self.terminal.read_key(blocking, &mut self.output) {
+                        Ok(k) => k,
+                        Err(host::TerminalError::Raise(e)) => raise!(VmError::Generic(e)),
+                        Err(host::TerminalError::Abort(e)) => return Err(VmError::Generic(e)),
+                    };
+                    wreg!(dst, Value::Char(ch));
+                    wreg!(mods_dst, Value::Int(mods));
                 }
 
                 Instruction::ReadLine(dst, prompt_reg, kind) => {
@@ -5067,6 +5099,33 @@ impl<W: Write> VM<W> {
                     };
                     let value = match value { Ok(v) => v, Err(e) => raise!(e) };
                     wreg!(*dst, value);
+                }
+
+                &Instruction::ShowCursor(r_pos) => {
+                    // `>>~ (row, col)` with nothing to print (D-16): in the
+                    // tree-walker's order and words — the place's shape, its
+                    // range, then whether a `>>|` is open.
+                    let place: Result<[i64; 2], String> = match rreg!(r_pos) {
+                        Value::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
+                            (Value::Int(r), Value::Int(c)) => Ok([*r, *c]),
+                            (Value::Int(_), other) | (other, _) => Err(format!(
+                                ">>~ slot expects Int, got {}", other.type_name())),
+                        },
+                        other => Err(format!(
+                            "{}, got {}", zymbol_common::screen::CARET_SHAPE, other.type_name())),
+                    };
+                    let place = match place {
+                        Ok(p) => p,
+                        Err(m) => raise!(VmError::TypeMsg(m)),
+                    };
+                    let caret = match zymbol_common::screen::caret(place[0], place[1]) {
+                        Ok(c) => c,
+                        Err(m) => raise!(VmError::Generic(m.to_string())),
+                    };
+                    if self.tui_open == 0 {
+                        raise!(VmError::Generic(zymbol_common::screen::CARET_OUTSIDE.to_string()));
+                    }
+                    self.terminal.set_caret(caret);
                 }
 
                 Instruction::PrintAt(r_pos, item_regs) => {
@@ -5118,7 +5177,7 @@ impl<W: Write> VM<W> {
                         let val = match neutral {
                             zymbol_bytecode::HotNeutral::Int => Value::Int(0),
                             zymbol_bytecode::HotNeutral::IntOne => Value::Int(1),
-                            zymbol_bytecode::HotNeutral::Array => Value::Array(Rc::new(Vec::new())),
+                            zymbol_bytecode::HotNeutral::Array => Value::Array(Rc::new(Items::new())),
                             zymbol_bytecode::HotNeutral::String => Value::String(ZyStr::from_str_ref("")),
                         };
                         wreg!(dst, val);
@@ -5129,7 +5188,7 @@ impl<W: Write> VM<W> {
                     let arr: Vec<Value> = self.cli_args.iter()
                         .map(|s| Value::String(ZyStr::from_str_ref(s)))
                         .collect();
-                    wreg!(dst, Value::Array(Rc::new(arr)));
+                    wreg!(dst, Value::Array(Rc::new(Items::from(arr))));
                 }
 
                 Instruction::Halt => return Ok(Value::Unit),
@@ -5189,7 +5248,7 @@ impl<W: Write> VM<W> {
         &mut self,
         program: &CompiledProgram,
         func_idx: FuncIdx,
-        upvalues: Option<Rc<Vec<Value>>>,
+        upvalues: Option<Rc<Items<Value>>>,
         args: [Value; N],
         dst: Reg,
     ) -> Result<(usize, FuncIdx), VmError> {
@@ -5204,6 +5263,9 @@ impl<W: Write> VM<W> {
         }
         if self.frame_stack.len() > zymbol_common::depth::MAX_ACTIVE_CALLS {
             return Err(VmError::Generic(zymbol_common::depth::exceeded_message()));
+        }
+        if let Some(m) = zymbol_common::memory::pending().then(zymbol_common::memory::take_pending).flatten() {
+            return Err(VmError::Generic(m));
         }
         let new_base = self.value_stack.len();
         grow_regs(&mut self.value_stack, new_base + num_regs);
@@ -5254,6 +5316,9 @@ impl<W: Write> VM<W> {
             || zymbol_common::depth::stack_nearly_spent()
         {
             return Err(Box::new(VmError::Generic(zymbol_common::depth::exceeded_message())));
+        }
+        if let Some(m) = zymbol_common::memory::pending().then(zymbol_common::memory::take_pending).flatten() {
+            return Err(Box::new(VmError::Generic(m)));
         }
         let chunk = &program.functions[func_idx as usize];
         let n = chunk.num_registers as usize;
@@ -5374,6 +5439,9 @@ impl<W: Write> VM<W> {
             || zymbol_common::depth::stack_nearly_spent()
         {
             return Err(VmError::Generic(zymbol_common::depth::exceeded_message()));
+        }
+        if let Some(m) = zymbol_common::memory::pending().then(zymbol_common::memory::take_pending).flatten() {
+            return Err(VmError::Generic(m));
         }
 
         let floor = self.frame_stack.len();
@@ -5497,8 +5565,8 @@ enum SliceSpan { Up(usize, usize), Down(i64, i64) }
 /// Mirrors `hof_items` in the tree-walker.
 fn hof_items(collection: &Value) -> Option<Vec<Value>> {
     match collection {
-        Value::Array(a) => Some(a.as_ref().clone()),
-        Value::Tuple(t) => Some(t.as_ref().clone()),
+        Value::Array(a) => Some(a.as_ref().to_vec()),
+        Value::Tuple(t) => Some(t.as_ref().to_vec()),
         Value::String(s) => Some(s.chars().map(Value::Char).collect()),
         Value::NamedTuple(f) => Some(f.iter().map(|(k, _)| Value::String(ZyStr::new(k.clone()))).collect()),
         _ => None,
@@ -5509,7 +5577,7 @@ fn hof_items(collection: &Value) -> Option<Vec<Value>> {
 /// are a list once they are out, so that case answers an array.
 fn hof_rebuild(original: &Value, items: Vec<Value>) -> Value {
     match original {
-        Value::Tuple(_) => Value::Tuple(Rc::new(items)),
+        Value::Tuple(_) => Value::Tuple(Rc::new(Items::from(items))),
         Value::String(_) => {
             if items.iter().all(|v| matches!(v, Value::Char(_) | Value::String(_))) {
                 let mut out = String::new();
@@ -5522,10 +5590,10 @@ fn hof_rebuild(original: &Value, items: Vec<Value>) -> Value {
                 }
                 Value::String(ZyStr::new(out))
             } else {
-                Value::Array(Rc::new(items))
+                Value::Array(Rc::new(Items::from(items)))
             }
         }
-        _ => Value::Array(Rc::new(items)),
+        _ => Value::Array(Rc::new(Items::from(items))),
     }
 }
 
@@ -5582,6 +5650,40 @@ fn slice_span(lo: i64, hi: i64, len: usize) -> Result<SliceSpan, VmError> {
     }
     let (a, b) = range_bounds(lo, hi, len, RangeUse::Slice)?;
     Ok(SliceSpan::Up(a, b))
+}
+
+/// `$-[a..b]` and `$-[a:n]` on the value where it is, with bounds already
+/// checked against it: an array or a tuple with one owner closes the gap and
+/// copies nothing (BUG-ZYE-014). A dictionary has no positions to remove, and
+/// anything else is not a collection.
+fn remove_run_in(slot: &mut Value, lo: usize, hi: usize) -> Result<(), VmError> {
+    match slot {
+        Value::Array(rc_arr) => {
+            if lo <= hi && hi <= rc_arr.len() && lo < hi {
+                zymbol_common::count::make_mut(rc_arr).drain(lo..hi);
+            }
+            Ok(())
+        }
+        Value::Tuple(rc_tup) => {
+            if lo <= hi && hi <= rc_tup.len() && lo < hi {
+                zymbol_common::count::make_mut(rc_tup).drain(lo..hi);
+            }
+            Ok(())
+        }
+        Value::NamedTuple(rc_nt) => {
+            let first = rc_nt.first().map(|(k, _)| k.clone());
+            Err(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())))
+        }
+        Value::String(st) => {
+            let mut chars: Vec<char> = st.chars().collect();
+            if lo <= hi && hi <= chars.len() && lo < hi {
+                chars.drain(lo..hi);
+                *slot = Value::String(ZyStr::new(chars.iter().collect()));
+            }
+            Ok(())
+        }
+        other => Err(VmError::TypeMsg(format!("$-[..] requires an array, tuple, or string, got {}", other.type_label()))),
+    }
 }
 
 fn range_bounds(lo: i64, hi: i64, len: usize, use_: RangeUse) -> Result<(usize, usize), VmError> {
@@ -5676,8 +5778,7 @@ fn vm_deep_set_in(col: &mut Value, path: &[Value], new_val: Value, single: bool)
         // same rule `$+ on string requires char or string element` states.
         // It is a LEAF: there is nothing inside a character to descend into.
         Value::String(st) => {
-            let chars: Vec<char> = st.chars().collect();
-            let i = resolve(int_step_of(step, single, "string")?, chars.len(), "string")?;
+            let i = resolve(int_step_of(step, single, "string")?, st.char_len(), "string")?;
             if !rest.is_empty() {
                 // The step landed on a character, and there is nothing inside
                 // one to descend into — the read path's sentence.
@@ -5690,10 +5791,20 @@ fn vm_deep_set_in(col: &mut Value, path: &[Value], new_val: Value, single: bool)
                 other => return Err(VmError::TypeMsg(format!(
                     "$~ on string requires char or string value, got {}", other.type_label()))),
             };
-            let mut out = String::new();
-            for (n, c) in chars.into_iter().enumerate() {
-                if n == i { out.push_str(&piece); } else { out.push(c); }
+            // One character for one of the same width is written where the
+            // text is, when nothing else holds it (B-2): a byte loop over a
+            // buffer was quadratic, copying the whole text for each byte.
+            let mut one = piece.chars();
+            if let (Some(c), None) = (one.next(), one.next()) {
+                if st.set_char_in_place(i, c) {
+                    return Ok(());
+                }
             }
+            let (from, to) = (st.char_byte(i), st.char_byte(i + 1));
+            let mut out = String::with_capacity(st.len() + piece.len());
+            out.push_str(&st.as_str()[..from]);
+            out.push_str(&piece);
+            out.push_str(&st.as_str()[to..]);
             *col = Value::String(ZyStr::new(out));
             Ok(())
         }
@@ -5787,6 +5898,11 @@ fn vm_extract_pos(val: Value) -> (Option<u16>, Option<u16>, i64, Option<i64>, Op
     (fila, col, bks, fg, bg)
 }
 
+/// The order `$^+`/`$^-` sort in: the tree-walker's `natural_cmp`. Texts and
+/// characters by code point (D-05, v0.0.12), never by the numeric reading of
+/// `<`, which is not a total order (D-07). `Equal` for anything else is NaN
+/// only: kinds with no order between them are refused beforehand by
+/// [`vm_natural_unordered`].
 fn vm_natural_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
         (Value::Int(x), Value::Int(y))       => x.cmp(y),
@@ -5794,7 +5910,65 @@ fn vm_natural_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Int(x), Value::Float(y))     => (*x as f64).partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
         (Value::Float(x), Value::Int(y))     => x.partial_cmp(&(*y as f64)).unwrap_or(std::cmp::Ordering::Equal),
         (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Char(x), Value::Char(y))     => x.cmp(y),
         (Value::Bool(x), Value::Bool(y))     => x.cmp(y),
         _                                    => std::cmp::Ordering::Equal,
     }
+}
+
+/// The kinds `$^+`/`$^-` order among themselves: the tree-walker's `natural_kind`.
+fn vm_natural_kind(v: &Value) -> Option<u8> {
+    match v {
+        Value::Int(_) | Value::Float(_) => Some(0),
+        Value::String(_) => Some(1),
+        Value::Char(_) => Some(2),
+        Value::Bool(_) => Some(3),
+        _ => None,
+    }
+}
+
+/// The first pair with no natural order between them: the tree-walker's
+/// `natural_unordered`, pair for pair (D-08, v0.0.12).
+fn vm_natural_unordered(items: &[Value]) -> Option<(&Value, &Value)> {
+    let first = items.first()?;
+    let kind = vm_natural_kind(first);
+    for other in &items[1..] {
+        if kind.is_none() || vm_natural_kind(other) != kind {
+            return Some((first, other));
+        }
+    }
+    None
+}
+
+/// The parts of `s` cut by `sep` (a Char or a String, checked by the caller),
+/// for the fused split instructions. It looks for the pending `##Memory` as it
+/// goes and gives up with its message (D-35), as `StrSplit` does.
+fn split_parts(s: &ZyStr, sep: &Value) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut push = |p: &str| -> Result<(), String> {
+        out.push(p.to_string());
+        zymbol_common::memory::within(out.len())
+    };
+    match sep {
+        Value::Char(c) => s.split(*c).try_for_each(&mut push)?,
+        Value::String(sep_s) => s.split(sep_s.as_str()).try_for_each(&mut push)?,
+        _ => unreachable!("the caller checked the delimiter"),
+    }
+    Ok(out)
+}
+
+/// `$/` as values: each part a `ZyStr`, looking for the pending `##Memory` as
+/// it goes, as [`split_parts`] does.
+fn split_values(s: &ZyStr, sep: &Value) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut push = |p: &str| -> Result<(), String> {
+        out.push(Value::String(ZyStr::from_str_ref(p)));
+        zymbol_common::memory::within(out.len())
+    };
+    match sep {
+        Value::Char(c) => s.split(*c).try_for_each(&mut push)?,
+        Value::String(sep_s) => s.split(sep_s.as_str()).try_for_each(&mut push)?,
+        _ => unreachable!("the caller checked the delimiter"),
+    }
+    Ok(out)
 }

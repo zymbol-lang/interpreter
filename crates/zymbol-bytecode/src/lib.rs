@@ -62,7 +62,10 @@ pub enum Instruction {
     FloatToIntRound(Reg, Reg),
     /// dst = (src as Float).trunc() as Int  — ##!expr
     FloatToIntTrunc(Reg, Reg),
-    /// dst = the Char whose code point is src (an Int), or src if a Char  — ##'expr
+    /// Retired in v0.0.12 (D-24) with the cast `##'`, and never emitted. The
+    /// slot stays so every later instruction keeps its number: an opcode is
+    /// the variant's position, which bincode writes and `web/src/zymbol/vm/`
+    /// dispatches on.
     IntToChar(Reg, Reg),
 
     // ── String ops ────────────────────────────────────────────────────────
@@ -517,6 +520,17 @@ pub enum Instruction {
     /// spelled in the tree-walker's exact words.
     AssertMutable(Reg, StrIdx),
 
+    // ── Terminal, appended ────────────────────────────────────────────────
+    /// <<| var, mods / <<|? var, mods — read one key → Value::Char in the
+    /// first register and its modifiers (Shift 1, Alt 2, Ctrl 4) → Value::Int
+    /// in the second (D-14); blocking flag. Placed here rather than beside
+    /// `ReadKey` so that no opcode before it was renumbered.
+    ReadKeyMods(Reg, Reg, bool),
+    /// >>~ (row, col) / >>~ pos with nothing to print — the register holds the
+    /// place, a tuple of two Ints: the terminal's cursor is shown there, and
+    /// (0, 0) hides it (D-16). Refused outside `>>|`.
+    ShowCursor(Reg),
+
     // ── Halt ─────────────────────────────────────────────────────────────
     Halt,
 }
@@ -661,6 +675,10 @@ pub mod builtins {
     pub const IO_DELETE:     u16 = 304;
     pub const IO_LIST:       u16 = 305;
     pub const IO_MKDIR:      u16 = 306;
+    pub const IO_READ_BYTES:  u16 = 307;
+    pub const IO_WRITE_BYTES: u16 = 308;
+    pub const IO_READ_LINES:    u16 = 309;
+    pub const IO_READ_BYTES_AT: u16 = 310;
     // std/net functions
     pub const NET_GET:       u16 = 400;
     pub const NET_POST:      u16 = 401;
@@ -697,6 +715,30 @@ pub mod builtins {
     pub const TIME_FORMAT: u16 = 704;
     pub const TIME_ADD:    u16 = 705;
     pub const TIME_DIFF:   u16 = 706;
+    // std/text functions (case, D-18)
+    pub const TEXT_UPPER:  u16 = 800;
+    pub const TEXT_LOWER:  u16 = 801;
+    pub const TEXT_FOLD:   u16 = 802;
+    pub const TEXT_GRAPHEMES: u16 = 803;
+    pub const TEXT_UTF8:   u16 = 804;
+    pub const TEXT_FROM_UTF8: u16 = 805;
+    // std/bits functions (the bits of an integer, words of bytes, D-28)
+    pub const BITS_AND:     u16 = 900;
+    pub const BITS_OR:      u16 = 901;
+    pub const BITS_XOR:     u16 = 902;
+    pub const BITS_SHL:     u16 = 903;
+    pub const BITS_SHR:     u16 = 904;
+    pub const BITS_NOT:     u16 = 905;
+    pub const BITS_TO_LE:   u16 = 906;
+    pub const BITS_TO_BE:   u16 = 907;
+    pub const BITS_FROM_LE: u16 = 908;
+    pub const BITS_FROM_BE: u16 = 909;
+    pub const BITS_SIGNED:  u16 = 910;
+    // std/mem functions (the memory a program has, read live, D-35)
+    pub const MEM_AVAILABLE: u16 = 1000;
+    pub const MEM_RESERVE:   u16 = 1001;
+    pub const MEM_USED:      u16 = 1002;
+    pub const MEM_TOTAL:     u16 = 1003;
 }
 
 #[derive(Debug, Serialize, Deserialize)]

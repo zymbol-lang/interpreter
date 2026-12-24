@@ -37,6 +37,10 @@ pub struct Parser {
     tokens: Vec<Token>,
     current: usize,
     diagnostics: Vec<Diagnostic>,
+    /// How many `…|expr|` forms enclose the expression being parsed. Inside
+    /// one, a `|` closes it; outside, a `|` opens the bare bars `|expr|` (D-25)
+    /// and can follow a value on the same line: `s = "a" |n|`.
+    bar_depth: u32,
 }
 
 impl Parser {
@@ -45,6 +49,7 @@ impl Parser {
             tokens,
             current: 0,
             diagnostics: Vec::new(),
+            bar_depth: 0,
         }
     }
 
@@ -884,39 +889,37 @@ impl Parser {
     // Parse multiplication/division/modulo: *, /, %
     // Parse power/exponentiation: ^ (right-associative)
 
-    /// Parse range expression: start..end (only literals and identifiers allowed)
-    fn parse_range(&mut self) -> Result<Expr, Diagnostic> {
-        let start = self.parse_postfix()?;
+    /// Parse range expression: `start..end` and `start..end:step`.
+    ///
+    /// `..` binds looser than arithmetic and tighter than comparison: each of
+    /// the three parts is an addition, so `@ i:r1 + 1..r2 - 1` runs from
+    /// `r1 + 1` to `r2 - 1` (BUG-ZYE-009, decided by the author on 2026-12-07).
+    /// It used to take each part as a postfix, which read that loop as
+    /// `r1 + (1..r2) - 1` and refused it, while the browser engine read the
+    /// parts as additions already. A range is still only an iterable: written
+    /// anywhere else it is refused, at the same place as before.
+    pub(crate) fn parse_range(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.parse_addition()?;
 
-        // Check for .. operator
-        if matches!(self.peek().kind, TokenKind::DotDot) {
-            self.advance(); // consume ..
+        if !matches!(self.peek().kind, TokenKind::DotDot) {
+            return Ok(start);
+        }
+        self.advance(); // consume ..
+        let end = self.parse_addition()?;
 
-            let end = self.parse_postfix()?;
-
-            // Check for optional step: :step
-            if matches!(self.peek().kind, TokenKind::Colon) {
-                self.advance(); // consume :
-                let step = self.parse_postfix()?;
-                let span = start.span().to(&step.span());
-
-                Ok(Expr::Range(RangeExpr::with_step(
-                    Box::new(start),
-                    Box::new(end),
-                    Box::new(step),
-                    span,
-                )))
-            } else {
-                let span = start.span().to(&end.span());
-
-                Ok(Expr::Range(RangeExpr::new(
-                    Box::new(start),
-                    Box::new(end),
-                    span,
-                )))
-            }
+        if matches!(self.peek().kind, TokenKind::Colon) {
+            self.advance(); // consume :
+            let step = self.parse_addition()?;
+            let span = start.span().to(&step.span());
+            Ok(Expr::Range(RangeExpr::with_step(
+                Box::new(start),
+                Box::new(end),
+                Box::new(step),
+                span,
+            )))
         } else {
-            Ok(start)
+            let span = start.span().to(&end.span());
+            Ok(Expr::Range(RangeExpr::new(Box::new(start), Box::new(end), span)))
         }
     }
 
@@ -1705,14 +1708,17 @@ impl Parser {
                 Ok(Expr::NumericCast(NumericCastExpr::new(CastKind::ToIntTrunc, Box::new(expr), span)))
             }
             TokenKind::HashHashApos => {
-                // Cast to Char: ##'expr — an Int code point becomes its
-                // character. `<< ##' "msg" c` never reaches here: the input
-                // statement reads its typespec before any expression (GLB-109).
-                let start = self.peek().span;
-                self.advance(); // consume ##'
-                let expr = self.parse_postfix()?;
-                let span = start.to(&expr.span());
-                Ok(Expr::NumericCast(NumericCastExpr::new(CastKind::ToChar, Box::new(expr), span)))
+                // `##'expr` was the cast from a code to its character (GLB-109,
+                // v0.0.10) and was removed in v0.0.12 (D-24): the base family
+                // is the one door between a character and its code, `|n|`
+                // and `#|c|` (D-25). `<< ##' "msg" c` never reaches here: the input
+                // statement reads its typespec — the type symbol — first.
+                let span = self.peek().span;
+                Err(Diagnostic::error(
+                    "the cast '##'' does not exist: it was removed in v0.0.12",
+                )
+                .with_span(span)
+                .with_help("a code becomes its character with |n|, and a character its code with #|c|"))
             }
             TokenKind::HashDot => {
                 // Parse round expression: #.N|expr|
@@ -1746,6 +1752,10 @@ impl Parser {
                 // Parse hexadecimal base conversion: 0x|expr|
                 self.parse_base_conversion(BasePrefix::Hex)
             }
+            TokenKind::Pipe => {
+                // The bare bars: |expr| is the character (D-25)
+                self.parse_base_conversion(BasePrefix::Char)
+            }
             TokenKind::ExecuteCommand(_) => {
                 // Parse execute expression: </ file.zy />
                 self.parse_execute_expr()
@@ -1760,6 +1770,14 @@ impl Parser {
             }
             TokenKind::Eof => Err(Diagnostic::error("expected expression, found end of file")
                 .with_span(token.span)),
+            // D4: a range is only an iterable. A `..` where an expression
+            // should start means one was written where it cannot be — `>> 1..3`
+            // reaches here with the `1` already taken as an item — and the
+            // sentence names the mistake, not the token. It is the one the
+            // type checker gives `x = 1..3`, and the one zyjs gives here.
+            TokenKind::DotDot => Err(Diagnostic::error("ranges can only be used in for-each loops")
+                .with_span(token.span)
+                .with_help("write '@ name:a..b { … }'; a range is not a value")),
             _ => Err(Diagnostic::error(format!(
                 "expected expression, found {}",
                 token.kind.quoted()
@@ -1862,6 +1880,18 @@ impl Parser {
             self.skip_comments();
         }
         token
+    }
+
+    /// The span of the last token consumed, comments aside.
+    pub(crate) fn last_consumed_span(&self) -> zymbol_span::Span {
+        let mut idx = self.current;
+        while idx > 0 {
+            idx -= 1;
+            if !Self::is_comment(&self.tokens[idx]) {
+                return self.tokens[idx].span;
+            }
+        }
+        self.tokens[0].span
     }
 
     /// Check if at end of tokens
@@ -1989,6 +2019,41 @@ mod tests {
         assert_eq!(stmts.len(), 3); // SetNumeralMode + Output + Newline
         assert!(matches!(stmts[0], Statement::SetNumeralMode { base: 0x0030, .. }));
         assert!(matches!(stmts[1], Statement::Output(_)));
+    }
+
+    /// BUG-ZYE-009: `..` binds looser than arithmetic. Each end and the step of
+    /// a range is a whole addition, so `@ i:a + 1..b - 1:c * 2` is one range
+    /// whose three parts are binary expressions, not `a + (1..b) - …`.
+    #[test]
+    fn range_ends_and_step_are_additions() {
+        use zymbol_ast::Expr;
+        use zymbol_common::BinaryOp;
+        let stmts = parse("@ i:a + 1..b - 1:c * 2 { }");
+        let Statement::Loop(l) = &stmts[0] else { panic!("expected a loop, got {:?}", stmts[0]) };
+        let Some(iterable) = l.iterable.as_deref() else { panic!("expected a for-each loop") };
+        let Expr::Range(r) = iterable else { panic!("expected a range, got {:?}", iterable) };
+        assert!(matches!(&*r.start, Expr::Binary(b) if b.op == BinaryOp::Add));
+        assert!(matches!(&*r.end, Expr::Binary(b) if b.op == BinaryOp::Sub));
+        assert!(matches!(r.step.as_deref(), Some(Expr::Binary(b)) if b.op == BinaryOp::Mul));
+    }
+
+    /// And tighter than comparison: `a < 1..3` is a comparison against a
+    /// range, which is refused later, not a range that starts at `a < 1`.
+    #[test]
+    fn range_binds_tighter_than_comparison() {
+        use zymbol_ast::Expr;
+        let stmts = parse("x = a < 1..3");
+        let Statement::Assignment(asg) = &stmts[0] else { panic!("expected an assignment") };
+        let Expr::Binary(b) = &asg.value else { panic!("expected a comparison, got {:?}", asg.value) };
+        assert!(matches!(&*b.right, Expr::Range(_)));
+    }
+
+    #[test]
+    fn a_loose_range_in_output_names_the_mistake() {
+        // `>> 1..3`: the `1` is an item, and the `..` reaches the primary parser.
+        let (tokens, _) = Lexer::new(">> 1..3 ¶", FileId(0)).tokenize();
+        let errors = Parser::new(tokens).parse().expect_err("a range is not a value");
+        assert_eq!(errors[0].message, "ranges can only be used in for-each loops");
     }
 }
 

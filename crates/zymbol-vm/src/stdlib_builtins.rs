@@ -7,8 +7,10 @@
 //! `std/db` — goes through the [`Host`] the VM was given (3.1).
 
 use zymbol_common::num;
+use zymbol_common::filepart::{self, Failure};
 use std::collections::HashMap;
 use std::rc::Rc;
+use zymbol_common::Items;
 
 use zymbol_bytecode::builtins as B;
 
@@ -377,12 +379,17 @@ fn io_err(e: std::io::Error) -> Value {
     Value::Error(ZyStr::new(format!("##IO({})", e)))
 }
 
+/// A whole read is sized before it starts: a file larger than the program may
+/// have is a `##Memory` that `!?` catches, not the end of the process (D-35).
 fn io_read(args: Vec<Value>) -> Result<Value, String> {
     match args.into_iter().next() {
-        Some(Value::String(path)) => match std::fs::read_to_string(path.as_str()) {
-            Ok(content) => Ok(Value::String(ZyStr::new(content))),
-            Err(e) => Ok(io_err(e)),
-        },
+        Some(Value::String(path)) => {
+            filepart::admit_whole(path.as_str())?;
+            match std::fs::read_to_string(path.as_str()) {
+                Ok(content) => Ok(Value::String(ZyStr::new(content))),
+                Err(e) => Ok(io_err(e)),
+            }
+        }
         _ => Err("io::read: expected String path".into()),
     }
 }
@@ -414,6 +421,75 @@ fn io_append(args: Vec<Value>) -> Result<Value, String> {
             }
         }
         _ => Err("io::append: expected (String, String)".into()),
+    }
+}
+
+/// `read_bytes(path)`: one Char 0x00–0xFF per byte (D-22).
+fn io_read_bytes(args: Vec<Value>) -> Result<Value, String> {
+    match args.into_iter().next() {
+        Some(Value::String(path)) => {
+            filepart::admit_whole(path.as_str())?;
+            match std::fs::read(path.as_str()) {
+                Ok(bytes) => Ok(Value::String(ZyStr::new(filepart::text_of_bytes(bytes)?))),
+                Err(e) => Ok(io_err(e)),
+            }
+        }
+        _ => Err("io::read_bytes: expected String path".into()),
+    }
+}
+
+/// The three arguments of a reader by parts: a path, a position, a count.
+fn part_arguments(args: Vec<Value>, function: &str) -> Result<(ZyStr, i64, i64), String> {
+    let mut it = args.into_iter();
+    match (it.next(), it.next(), it.next()) {
+        (Some(Value::String(path)), Some(Value::Int(from)), Some(Value::Int(count))) => Ok((path, from, count)),
+        _ => Err(format!("io::{function}: expected (String, Int, Int)")),
+    }
+}
+
+/// A part read, or why not: the file system's soft `##IO`, or a thrown error.
+fn part(result: Result<Value, Failure>) -> Result<Value, String> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(Failure::Io(m)) => Ok(Value::Error(ZyStr::new(format!("##IO({})", m)))),
+        Err(Failure::Error(m)) => Err(m),
+    }
+}
+
+/// `read_lines(path, from, count)`: up to `count` lines from the byte `from`,
+/// and where the next line starts, -1 at the end of the file (D-36).
+fn io_read_lines(args: Vec<Value>) -> Result<Value, String> {
+    let (path, from, count) = part_arguments(args, "read_lines")?;
+    part(filepart::read_lines(path.as_str(), from, count).map(|(lines, next)| {
+        let lines: Vec<Value> = lines.into_iter().map(|l| Value::String(ZyStr::new(l))).collect();
+        Value::Tuple(Rc::new(Items::from(vec![Value::Array(Rc::new(Items::from(lines))), Value::Int(next)])))
+    }))
+}
+
+/// `read_bytes_at(path, from, count)`: up to `count` bytes from the byte
+/// `from`, one Char each as `read_bytes` (D-36).
+fn io_read_bytes_at(args: Vec<Value>) -> Result<Value, String> {
+    let (path, from, count) = part_arguments(args, "read_bytes_at")?;
+    part(filepart::read_bytes_at(path.as_str(), from, count).and_then(|(bytes, next)| {
+        let text = filepart::text_of_bytes(bytes).map_err(Failure::Error)?;
+        Ok(Value::Tuple(Rc::new(Items::from(vec![Value::String(ZyStr::new(text)), Value::Int(next)]))))
+    }))
+}
+
+/// `write_bytes(path, bytes)`: each Char as one byte; one past 0xFF is a
+/// `##Range` and the file is not touched (D-22).
+fn io_write_bytes(args: Vec<Value>) -> Result<Value, String> {
+    let mut it = args.into_iter();
+    match (it.next(), it.next()) {
+        (Some(Value::String(path)), Some(Value::String(text))) => {
+            let bytes = zymbol_intrinsics::bytes::bytes_of(text.as_str())
+                .map_err(zymbol_intrinsics::bytes::not_a_byte)?;
+            match std::fs::write(path.as_str(), bytes) {
+                Ok(_) => Ok(Value::Unit),
+                Err(e) => Ok(io_err(e)),
+            }
+        }
+        _ => Err("io::write_bytes: expected (String, String)".into()),
     }
 }
 
@@ -452,7 +528,7 @@ fn io_list(args: Vec<Value>) -> Result<Value, String> {
                         entry.file_name().to_string_lossy().into_owned(),
                     )));
                 }
-                Ok(Value::Array(Rc::new(names)))
+                Ok(Value::Array(Rc::new(Items::from(names))))
             }
             Err(e) => Ok(io_err(e)),
         },
@@ -725,6 +801,109 @@ fn time_diff(args: Vec<Value>, host: &mut dyn Host) -> Result<Value, String> {
     })
 }
 
+// ── std/text ───────────────────────────────────────────────────────────────────
+//
+// Case (D-18). The rules are `zymbol_intrinsics::text`, shared with the
+// tree-walker's `stdlib/text.rs`, whose words the error repeats.
+
+fn text_case(args: Vec<Value>, fname: &str) -> Result<Value, String> {
+    use zymbol_intrinsics::text;
+    let s = |x: String| Value::String(ZyStr::new(x));
+    match (args.first(), fname) {
+        (Some(Value::String(v)), "upper") => Ok(s(text::upper(v.as_str()))),
+        (Some(Value::String(v)), "lower") => Ok(s(text::lower(v.as_str()))),
+        (Some(Value::String(v)), _) => Ok(s(text::fold(v.as_str()))),
+        (Some(Value::Char(c)), "upper") => Ok(s(text::upper_char(*c))),
+        (Some(Value::Char(c)), "lower") => Ok(s(text::lower_char(*c))),
+        (Some(Value::Char(c)), _) => Ok(Value::Char(text::fold_char(*c))),
+        (other, _) => Err(text_wrong_type(fname, other)),
+    }
+}
+
+/// The words of every std/text refusal: the tree-walker's `stdlib/text.rs`
+/// `wrong_type`, a `##Type` named by the type.
+fn text_wrong_type(fname: &str, got: Option<&Value>) -> String {
+    format!(
+        "text::{fname}: argument type must be String or Char, got {}",
+        got.map(|v| v.type_label()).unwrap_or_else(|| "nothing".to_string())
+    )
+}
+
+/// `graphemes(s)`: an Array of Strings, one extended grapheme cluster each (D-19).
+fn text_graphemes(args: Vec<Value>) -> Result<Value, String> {
+    let parts: Vec<Value> = match args.first() {
+        Some(Value::String(v)) => zymbol_intrinsics::text::graphemes(v.as_str())
+            .into_iter().map(|g| Value::String(ZyStr::from_str_ref(g))).collect(),
+        Some(Value::Char(c)) => vec![Value::String(ZyStr::new(c.to_string()))],
+        other => return Err(text_wrong_type("graphemes", other)),
+    };
+    Ok(Value::Array(Rc::new(Items::from(parts))))
+}
+
+/// `utf8(s)`: the bytes of `s` in UTF-8, as a text of bytes (C-2).
+fn text_utf8(args: Vec<Value>) -> Result<Value, String> {
+    use zymbol_intrinsics::bytes;
+    match args.first() {
+        Some(Value::String(v)) => Ok(Value::String(ZyStr::new(bytes::utf8_of(v.as_str())))),
+        Some(Value::Char(c)) => Ok(Value::String(ZyStr::new(bytes::utf8_of(&c.to_string())))),
+        other => Err(text_wrong_type("utf8", other)),
+    }
+}
+
+/// `from_utf8(b)`: the text a text of bytes encodes in UTF-8 (C-2). Bytes that
+/// are not UTF-8 are a soft `##IO`; a Char past 0xFF, a `##Range`.
+fn text_from_utf8(args: Vec<Value>) -> Result<Value, String> {
+    use zymbol_intrinsics::bytes;
+    let read = match args.first() {
+        Some(Value::String(v)) => bytes::from_utf8(v.as_str()),
+        Some(Value::Char(c)) => bytes::from_utf8(&c.to_string()),
+        other => return Err(text_wrong_type("from_utf8", other)),
+    };
+    match read {
+        Ok(text) => Ok(Value::String(ZyStr::new(text))),
+        Err(bytes::FromUtf8Error::Invalid { valid }) => {
+            Ok(Value::Error(ZyStr::new(format!("##IO({})", bytes::not_utf8(valid)))))
+        }
+        Err(bytes::FromUtf8Error::NotAByte(c)) => Err(bytes::not_a_byte_from_utf8(c)),
+    }
+}
+
+// ── std/bits ───────────────────────────────────────────────────────────────────
+//
+// The bits of an integer and words of several bytes (D-28). The rules and the
+// messages are `zymbol_intrinsics::bits`, shared with the tree-walker's
+// `stdlib/bits.rs`; a message's words choose its family (errkind).
+
+fn bits_call(f: &str, args: Vec<Value>) -> Result<Value, String> {
+    use zymbol_intrinsics::bits::{call, Arg, Out};
+    let held: Vec<Arg> = args
+        .iter()
+        .map(|v| match v {
+            Value::Int(n) => Arg::Int(*n),
+            Value::Char(c) => Arg::Char(*c),
+            Value::String(s) => Arg::Text(s.as_str()),
+            other => Arg::Other(other.type_label()),
+        })
+        .collect();
+    match call(f, &held)? {
+        Out::Int(n) => Ok(Value::Int(n)),
+        Out::Bytes(s) => Ok(Value::String(ZyStr::new(s))),
+    }
+}
+
+// ── std/mem ────────────────────────────────────────────────────────────────────
+//
+// The memory a program has, read live (D-35). The numbers are
+// `zymbol_common::memory`'s, shared with the tree-walker's `stdlib/mem.rs`.
+
+fn mem_call(name: &str) -> Result<Value, String> {
+    Ok(match zymbol_common::memory::std_call(name) {
+        Some(Ok(n)) => Value::Int(n),
+        Some(Err(message)) => Value::Error(ZyStr::new(format!("##IO({})", message))),
+        None => unreachable!("std/mem has only its own ids"),
+    })
+}
+
 // ── std/term ───────────────────────────────────────────────────────────────────
 //
 // Terminal display metrics. Mirrors zymbol-interpreter/src/stdlib/term.rs.
@@ -849,6 +1028,31 @@ pub fn call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Va
         B::IO_DELETE     => io_delete(args),
         B::IO_LIST       => io_list(args),
         B::IO_MKDIR      => io_mkdir(args),
+        B::IO_READ_BYTES  => io_read_bytes(args),
+        B::IO_WRITE_BYTES => io_write_bytes(args),
+        B::IO_READ_LINES    => io_read_lines(args),
+        B::IO_READ_BYTES_AT => io_read_bytes_at(args),
+        B::TEXT_UPPER     => text_case(args, "upper"),
+        B::TEXT_LOWER     => text_case(args, "lower"),
+        B::TEXT_FOLD      => text_case(args, "fold"),
+        B::TEXT_GRAPHEMES => text_graphemes(args),
+        B::TEXT_UTF8      => text_utf8(args),
+        B::TEXT_FROM_UTF8 => text_from_utf8(args),
+        B::BITS_AND       => bits_call("and", args),
+        B::BITS_OR        => bits_call("or", args),
+        B::BITS_XOR       => bits_call("xor", args),
+        B::BITS_SHL       => bits_call("shl", args),
+        B::BITS_SHR       => bits_call("shr", args),
+        B::BITS_NOT       => bits_call("not", args),
+        B::BITS_TO_LE     => bits_call("to_le", args),
+        B::BITS_TO_BE     => bits_call("to_be", args),
+        B::BITS_FROM_LE   => bits_call("from_le", args),
+        B::BITS_FROM_BE   => bits_call("from_be", args),
+        B::BITS_SIGNED    => bits_call("signed", args),
+        B::MEM_AVAILABLE  => mem_call("available"),
+        B::MEM_RESERVE    => mem_call("reserve"),
+        B::MEM_USED       => mem_call("used"),
+        B::MEM_TOTAL      => mem_call("total"),
         B::TERM_WIDTH     => term_width(args),
         B::TERM_PAD_LEFT  => term_pad_left(args),
         B::TERM_PAD_RIGHT => term_pad_right(args),

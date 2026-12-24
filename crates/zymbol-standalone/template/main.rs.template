@@ -5,7 +5,19 @@ mod bytecode;
 use zymbol_bytecode::CompiledProgram;
 use zymbol_vm::VM;
 
+// The memory guard of `zymbol run` (D-35): past the reserve a `##Memory` the
+// program can catch, and never the host's memory exhausted.
+#[global_allocator]
+static ALLOCATOR: zymbol_host::memory::Guarded<std::alloc::System> =
+    zymbol_host::memory::Guarded(std::alloc::System);
+
 fn main() {
+    // The administrator's file, the user's and ZYMBOL_MEMORY_*, as `zymbol run`
+    // reads them; a configuration nobody can read stops the program.
+    if let Err(e) = zymbol_host::memory::arm(None) {
+        eprintln!("error: memory configuration: {}", e);
+        std::process::exit(2);
+    }
     // On a stack of its own, as `zymbol run` gives a program (GLB-133): a call
     // through `$>` re-enters the VM's loop in Rust, and the main thread's 8 MiB
     // aborted near 600 of them.

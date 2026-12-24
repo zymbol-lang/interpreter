@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.11"
+version = "0.0.12"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
@@ -55,6 +55,7 @@ zymbol-host = { path = "crates/zymbol-host", default-features = false }
 
 # Unicode handling
 unicode-segmentation = "1.12"
+unicode-normalization = "0.1.26"
 unicode-width = "0.2"
 
 # Error handling

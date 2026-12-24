@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use zymbol_common::Items;
 
 use base64::Engine as _;
 use odbc_api::{
@@ -89,7 +90,7 @@ fn db_take_string(v: Option<Value>, what: &str) -> Result<String, String> {
 fn db_take_params(v: Option<Value>) -> Result<Vec<Value>, String> {
     match v {
         None => Ok(Vec::new()),
-        Some(Value::Tuple(items)) | Some(Value::Array(items)) => Ok(items.as_ref().clone()),
+        Some(Value::Tuple(items)) | Some(Value::Array(items)) => Ok(items.to_vec()),
         Some(
             s @ (Value::Int(_)
             | Value::Float(_)
@@ -165,7 +166,7 @@ fn db_rows_from_cursor(
     let mut rows: Vec<Value> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(mut row) = cursor.next_row().map_err(db_odbc_err)? {
-        let mut fields: zymbol_common::Dict<Value> = zymbol_common::Dict::with_capacity_and_hasher(names.len(), Default::default());
+        let mut fields: zymbol_common::Dict<Value> = zymbol_common::Dict::with_capacity(names.len());
         let take_cols = if single_col { 1 } else { ncols };
         for idx in 0..take_cols {
             let col = idx + 1;
@@ -268,10 +269,10 @@ fn db_run_query(
         };
         match res {
             Ok(Some(mut cursor)) => match db_rows_from_cursor(&mut cursor, only_first, single_col) {
-                Ok(rows) => Value::Array(Rc::new(rows)),
+                Ok(rows) => Value::Array(Rc::new(Items::from(rows))),
                 Err(e) => e,
             },
-            Ok(None) => Value::Array(Rc::new(Vec::new())),
+            Ok(None) => Value::Array(Rc::new(Items::new())),
             Err(e) => db_odbc_err(e),
         }
     })

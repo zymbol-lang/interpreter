@@ -31,8 +31,8 @@ bash packaging/verify/run-local.sh
 a failure here is the failure CI would report. `--no-build` reuses what is
 already built; `--scope smoke` skips the E2E suite.
 
-`--scope full` also needs a **built** ZyQuality checkout (`make -C ../zyquality`,
-or `ZYQ_ROOT` pointing at one) — see [the corpus is not in this
+`--scope full` also needs a ZyQuality checkout (`../zyquality`, or `ZYQ_ROOT`
+pointing at one; nothing in it has to be built) — see [the corpus is not in this
 repository](#the-corpus-is-not-in-this-repository) below.
 
 **Where it compiles.** A binary runs on its build machine's glibc or newer,
@@ -125,21 +125,20 @@ clones ZyQuality, builds `zyq` on the runner, and mounts it:
 -v "$ZYQ:/zyquality" -e ZYQ_ROOT=/zyquality
 ```
 
-Three things follow from where each part is built, and all three were found by
-running it rather than by reading it:
+**The image is touched once, and last.** `zyq` is a Python program and
+`debian:12` ships no `python3`, so `verify-deb.sh` installs it (`apt-get install
+--no-install-recommends python3`, 22 packages) at the start of section 6 and not
+before. Sections 1–5 — the install, the declared dependencies, the glibc floor,
+running programs in both engines — have by then run in the untouched image,
+which is what keeps "the package needs nothing the base image lacks" a real
+claim: nothing `python3` brings along (`libssl3`, `libsqlite3-0`, …) is there yet
+to cover for a dependency the package forgot to declare. `python3-minimal` is not
+enough: it has no `shutil`, which `tempfile` imports.
 
-- **`ocaml-nox` is installed on the runner, never in the image.** `zyq` is
-  OCaml and is not committed. Installing a compiler into `debian:12` would end
-  the one claim the container exists to make — that the package needs nothing
-  the base image lacks.
-- **`debian:12` ships no `python3`.** The wrapper used it to turn `zyq --json`
-  into the summary file this script reads; it now falls back to `sed` when there
-  is no interpreter, so the container stays untouched either way.
-- **`zyq` obeys the same glibc rule as everything else.** Built on Debian 13 it
-  will not start in `debian:12`. CI never meets this, because `ubuntu-22.04` is
-  older than the image; a current workstation always does, so `run-local.sh`
-  detects it and compiles a `zyq` inside the image, in a copy, mounting it over
-  the checkout's own so the host keeps the binary it uses for `zyq suite`.
+Until 2026-12-15 `zyq` was a compiled OCaml binary, the image stayed untouched
+to the end, and two workarounds existed for it: `ocaml-nox` was installed on the
+runner to build it, and `run-local.sh` rebuilt it inside the image whenever the
+host's glibc was newer than the image's. Both are gone with the binary.
 
 The alternative — running the corpus on the runner against a binary unpacked with
 `dpkg-deb -x` — was not taken. It is the same bytes, but it is no longer the

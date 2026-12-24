@@ -1,6 +1,7 @@
 //! Smoke test for the LSP stdio wiring: spawns the real `zymbol-lsp` binary
 //! and performs a full `initialize → initialized → shutdown → exit` handshake
-//! over stdin/stdout with LSP `Content-Length` framing.
+//! over stdin/stdout with LSP `Content-Length` framing, and checks that the
+//! server ends on `exit` whatever the client offered.
 //!
 //! This covers the tower-lsp layer (transport, dispatch, capability
 //! negotiation) that unit tests in `zymbol-analyzer` cannot reach.
@@ -94,13 +95,11 @@ impl LspClient {
     }
 }
 
-#[test]
-fn initialize_handshake_over_stdio() {
-    let mut client = LspClient::spawn();
-
-    client.send(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"processId":null,"rootUri":null}}"#,
-    );
+/// `initialize`, checking the capabilities the VS Code extension relies on.
+fn initialize(client: &mut LspClient, capabilities: &str) {
+    client.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"capabilities":{capabilities},"processId":null,"rootUri":null}}}}"#
+    ));
     let resp = client.recv_response_for(1);
 
     let result = &resp["result"];
@@ -112,38 +111,73 @@ fn initialize_handshake_over_stdio() {
         result["serverInfo"]["name"], "zymbol-lsp",
         "serverInfo.name mismatch, got: {resp}"
     );
-    // Core capabilities the VS Code extension relies on.
     let caps = &result["capabilities"];
     assert!(
         !caps["textDocumentSync"].is_null(),
         "textDocumentSync must be advertised, got: {caps}"
     );
+}
 
-    client.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
-    // The initialized handler sends client/registerCapability and awaits the
-    // reply. Answer it BEFORE shutdown: tower-lsp handles requests
-    // concurrently, so shutting down first would leave that handler pending
-    // forever and the process would never exit.
-    let watcher_reg = client.recv_request("client/registerCapability");
-    assert!(
-        watcher_reg.to_string().contains("didChangeWatchedFiles"),
-        "expected file-watcher registration, got: {watcher_reg}"
-    );
+/// `shutdown`, answered, then `exit`.
+fn shutdown_and_exit(client: &mut LspClient) {
     client.send(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#);
     let shutdown = client.recv_response_for(2);
     assert!(
         shutdown.get("error").is_none(),
         "shutdown must succeed, got: {shutdown}"
     );
-
     client.send(r#"{"jsonrpc":"2.0","method":"exit"}"#);
-    // Close stdin: tokio's stdin reader keeps the process alive until EOF,
-    // so the pipe must be dropped for the exit notification to take effect.
+}
+
+/// A client like VS Code, which accepts a dynamically registered watcher.
+#[test]
+fn initialize_handshake_over_stdio() {
+    let mut client = LspClient::spawn();
+    initialize(
+        &mut client,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}"#,
+    );
+
+    client.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+    // The initialized handler sends client/registerCapability and awaits the
+    // reply. Answer it before shutdown: `exit` cancels what is still pending.
+    let watcher_reg = client.recv_request("client/registerCapability");
+    assert!(
+        watcher_reg.to_string().contains("didChangeWatchedFiles"),
+        "expected file-watcher registration, got: {watcher_reg}"
+    );
+    shutdown_and_exit(&mut client);
     client.stdin.take();
 
-    // The server must terminate on its own after `exit`.
     let status = wait_with_timeout(&mut client.child, Duration::from_secs(10));
     assert!(status.success(), "server exited with {status:?}");
+}
+
+/// A client that offers nothing — every test harness — is sent no
+/// registration it would never answer, and the server ends on `exit` while
+/// the client still holds its end of the pipe open. Until 2026-12-16 it did
+/// neither: `initialized` waited for ever for the answer, and tower-lsp only
+/// noticed `exit` on a message after it, so each `zyq suite` left two
+/// servers behind.
+#[test]
+fn exit_ends_the_server_with_the_pipe_still_open() {
+    let mut client = LspClient::spawn();
+    initialize(&mut client, "{}");
+    client.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+    shutdown_and_exit(&mut client);
+    // stdin is NOT closed: the server has to end on `exit` alone.
+    let status = wait_with_timeout(&mut client.child, Duration::from_secs(10));
+    assert!(status.success(), "server exited with {status:?}");
+}
+
+/// `exit` without `shutdown` ends the server too, with code 1.
+#[test]
+fn exit_without_shutdown_is_code_1() {
+    let mut client = LspClient::spawn();
+    initialize(&mut client, "{}");
+    client.send(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+    let status = wait_with_timeout(&mut client.child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(1), "server exited with {status:?}");
 }
 
 fn wait_with_timeout(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {

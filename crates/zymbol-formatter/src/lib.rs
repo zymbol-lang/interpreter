@@ -158,7 +158,8 @@ pub fn format_with_config(source: &str, config: FormatterConfig) -> Result<Strin
     // Safety gate: never return output that is not equivalent to the source.
     gate::verify(source, &program, &result).map_err(FormatError::SafetyGate)?;
 
-    Ok(result)
+    // Names as they were written (D-20): the AST holds each name in NFC.
+    Ok(gate::restore_spellings(source, result))
 }
 
 /// Check if source code is already formatted according to the configuration
@@ -201,6 +202,21 @@ mod tests {
     fn test_format_with_block_comment() {
         let result = format("x=5 /* comment */").unwrap();
         assert!(result.contains("/* comment */"), "Result: {}", result);
+    }
+
+    #[test]
+    fn test_format_tui_block_and_key_input() {
+        let src = ">>| {\n    <<| k, m\n    <<|? p\n    >> k m p\n}\n";
+        assert_eq!(format(src).unwrap(), src);
+    }
+
+    #[test]
+    fn test_format_cursor_has_no_gt() {
+        // D-16: `>>~ (row, col)` with nothing to print stays without `>`,
+        // which would make it a positioned output of nothing.
+        let src = ">>| {\n    >>~ (1, 1) > \"hi\"\n    >>~ (1, 3)\n    at = (2, 4)\n    >>~ at\n    >>~ (0, 0)\n}\n";
+        assert_eq!(format(src).unwrap(), src);
+        assert_eq!(format(">>|{\n>>~(1,3)\n}").unwrap(), ">>| {\n    >>~ (1, 3)\n}\n");
     }
 
     #[test]
@@ -444,6 +460,20 @@ mod tests {
         let result = format_with_config("arr = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]", config).unwrap();
         assert_eq!(result, "arr = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n",
             "Array fitting within max_inline_array_length should stay inline: {}", result);
+    }
+
+    #[test]
+    fn test_negative_numbers_count_their_width_not_a_guess() {
+        // IDEA-TET-008: `-1` is a unary minus over a literal, and was estimated
+        // at 20 characters; two of them split this 32-character row one
+        // element a line. A table of piece shapes grew from 28 lines to 150.
+        let row = "a = [0, 0, -1, 0, 1, 0, 0, -1]\n";
+        assert_eq!(format(row).unwrap(), row);
+        let row = "b = [-1, -2, -3, -4, -5, -6, -(1 + 2)]\n";
+        assert_eq!(format(row).unwrap(), row);
+        // Past 60 characters it still breaks, negatives or not.
+        let long = format("c = [-100000, -200000, -300000, -400000, -500000, -600000, -700000]").unwrap();
+        assert!(long.contains("[\n"), "{}", long);
     }
 
     #[test]

@@ -72,10 +72,13 @@ pub struct ClearScreen {
     pub span: Span,
 }
 
-/// Key input statement: <<| var (blocking) or <<|? var (non-blocking)
+/// Key input statement: <<| var (blocking) or <<|? var (non-blocking), and
+/// `<<| var, mods` — `mods` receives the modifiers held, as an Int (D-14).
 #[derive(Debug, Clone)]
 pub struct KeyInput {
     pub variable: String,
+    /// The second variable of `<<| k, m`: Shift = 1, Alt = 2, Ctrl = 4.
+    pub modifiers: Option<String>,
     pub blocking: bool,
     pub span: Span,
 }
@@ -88,6 +91,9 @@ pub struct OutputPos {
     pub items: Vec<crate::Expr>,
     /// `false` for the bare-variable form `>>~ pos > items` (no parens)
     pub parenthesized: bool,
+    /// `>>~ (row, col)` with no `>`: nothing is printed, the terminal's cursor
+    /// is shown there — or hidden, by `(0, 0)` (D-16). `items` is empty.
+    pub caret: bool,
     pub span: Span,
 }
 
@@ -124,17 +130,31 @@ impl ClearScreen {
 
 impl KeyInput {
     pub fn new(variable: String, blocking: bool, span: Span) -> Self {
-        Self { variable, blocking, span }
+        Self { variable, modifiers: None, blocking, span }
+    }
+
+    pub fn with_modifiers(variable: String, modifiers: String, blocking: bool, span: Span) -> Self {
+        Self { variable, modifiers: Some(modifiers), blocking, span }
+    }
+
+    /// The variables it assigns, in order.
+    pub fn variables(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.variable).chain(self.modifiers.iter())
     }
 }
 
 impl OutputPos {
     pub fn new(slots: Vec<Option<crate::Expr>>, items: Vec<crate::Expr>, span: Span) -> Self {
-        Self { slots, items, parenthesized: true, span }
+        Self { slots, items, parenthesized: true, caret: false, span }
     }
 
     pub fn new_bare(slots: Vec<Option<crate::Expr>>, items: Vec<crate::Expr>, span: Span) -> Self {
-        Self { slots, items, parenthesized: false, span }
+        Self { slots, items, parenthesized: false, caret: false, span }
+    }
+
+    /// `>>~ (row, col)` or `>>~ pos`, with nothing to print: the cursor (D-16).
+    pub fn cursor(slots: Vec<Option<crate::Expr>>, parenthesized: bool, span: Span) -> Self {
+        Self { slots, items: Vec::new(), parenthesized, caret: true, span }
     }
 }
 

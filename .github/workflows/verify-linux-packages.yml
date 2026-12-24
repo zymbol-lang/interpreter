@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Read version
         run: |
@@ -52,7 +52,7 @@ jobs:
 
       - name: Download packages under verification
         if: inputs.artifact != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.artifact }}
           path: packaging/dist
@@ -68,7 +68,7 @@ jobs:
 
       - name: Cache cargo
         if: inputs.artifact == ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -98,24 +98,22 @@ jobs:
       # red for a reason that has nothing to do with the package. That is not a
       # hypothetical: it is what would happen to the v0.0.9 release.
       #
-      # `zyq` is OCaml and is not committed (zyquality/.gitignore), so it is
-      # built here. ocaml-nox is installed on the RUNNER, never in the
-      # verification image — debian:12 stays pristine, which is what makes
-      # "dpkg -i needs nothing else" a real claim.
-      - name: Build ZyQuality — the corpus, the goldens and the comparison
+      # `zyq` is Python and needs no build. It runs inside the verification
+      # image, which ships no python3: verify-deb.sh installs it just before
+      # section 6, after sections 1-5 have shown in the untouched image that
+      # "dpkg -i needs nothing else". Until 2026-12-15 zyq was OCaml, built
+      # here on the runner with ocaml-nox.
+      - name: Fetch ZyQuality — the corpus, the goldens and the comparison
         if: ${{ (inputs.scope || 'full') != 'smoke' }}
         run: |
           git clone --depth 1 https://github.com/zymbol-lang/zyquality.git \
             "${{ runner.temp }}/zyquality"
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ocaml-nox
-          make -C "${{ runner.temp }}/zyquality"
           test -x "${{ runner.temp }}/zyquality/zyq"
 
       # debian:12 with nothing added: if the package needs something the base
       # image lacks, that is the bug we are looking for. ZyQuality is mounted
-      # rather than installed — a read-only corpus and a binary built outside is
-      # not the image growing a dependency.
+      # rather than installed, and the python3 its runner needs arrives only for
+      # section 6, after every check that needs the image untouched.
       - name: Verify in a pristine Debian container
         # `shell: bash` sets pipefail — without it the `| tee` below would mask a
         # failing container and the gate would pass on a broken package.
@@ -150,7 +148,7 @@ jobs:
 
       - name: Upload log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verify-deb-log
           path: verify-deb.log

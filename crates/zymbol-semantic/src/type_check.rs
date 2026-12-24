@@ -2090,9 +2090,14 @@ impl TypeChecker {
             }
 
             Statement::KeyInput(ki) => {
-                // <<| var and <<|? var always produce Char
+                // <<| var and <<|? var always produce Char; the modifiers of
+                // <<| var, mods are an Int (D-14)
                 self.check_alias_name(&ki.variable, ki.span, "variable");
                 self.env.define_var(&ki.variable, ZymbolType::Char);
+                if let Some(m) = &ki.modifiers {
+                    self.check_alias_name(m, ki.span, "variable");
+                    self.env.define_var(m, ZymbolType::Int);
+                }
             }
 
             // `>>| { … }` — the alternate screen. Its body is ordinary code and
@@ -2294,10 +2299,16 @@ impl TypeChecker {
                 Statement::Loop(loop_stmt) => {
                     self.define_local_vars_from_block(&loop_stmt.body);
                 }
-                Statement::KeyInput(ki)
-                    if self.env.lookup_var(&ki.variable).is_none() => {
+                Statement::KeyInput(ki) => {
+                    if self.env.lookup_var(&ki.variable).is_none() {
                         self.env.define_var(&ki.variable, ZymbolType::Char);
                     }
+                    if let Some(m) = &ki.modifiers {
+                        if self.env.lookup_var(m).is_none() {
+                            self.env.define_var(m, ZymbolType::Int);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -3832,11 +3843,36 @@ impl TypeChecker {
             // without inferring it let a wrong arity, an undefined name or a
             // missing `<~` inside `###`/`##.`/`##!` pass unchecked (GLB-112).
             Expr::NumericCast(op) => {
-                self.infer_expr(&op.expr);
+                let operand = self.infer_expr(&op.expr);
+                // `##!` took a Char until v0.0.11 and answered its code; the
+                // code is `#|c|` since D-25. Refused before it runs when the
+                // operand is known to be a character.
+                if op.kind == CastKind::ToIntTrunc && operand == ZymbolType::Char {
+                    self.errors.push(
+                        Diagnostic::error("'##!' does not take a Char since v0.0.12: it truncates a Float")
+                            .with_span(op.span)
+                            .with_help("a character becomes its code with #|c|, and a code its character with |n|"),
+                    );
+                }
+                // A String is refused by all three casts when it runs, every
+                // time, and the form that reads one as a number is `#|text|`
+                // (GAP-ZYE-008): said before it runs when the operand is known
+                // to be text, as the Char above is.
+                if operand == ZymbolType::String {
+                    let sym = match op.kind {
+                        CastKind::ToFloat => "##.",
+                        CastKind::ToIntRound => "###",
+                        CastKind::ToIntTrunc => "##!",
+                    };
+                    self.errors.push(
+                        Diagnostic::error(format!("'{sym}' requires a numeric value, got String"))
+                            .with_span(op.span)
+                            .with_help("to read a text as a number, write #|text|"),
+                    );
+                }
                 match op.kind {
                     CastKind::ToFloat => ZymbolType::Float,
                     CastKind::ToIntRound | CastKind::ToIntTrunc => ZymbolType::Int,
-                    CastKind::ToChar => ZymbolType::Char,
                 }
             }
 
@@ -3851,8 +3887,12 @@ impl TypeChecker {
             // operand is inferred like any other, or an undefined name inside
             // the bars was never reported.
             Expr::NumericEval(ne) => {
-                self.infer_expr(&ne.expr);
-                ZymbolType::Any
+                // A character is a number, its code (D-25): only that much is
+                // known before the program runs.
+                match self.infer_expr(&ne.expr) {
+                    ZymbolType::Char | ZymbolType::Int => ZymbolType::Int,
+                    _ => ZymbolType::Any,
+                }
             }
             // `x#?` answers a tuple, and the OPERAND is inferred like any other
             // expression — which is how an undefined name in it gets reported.
@@ -3870,7 +3910,17 @@ impl TypeChecker {
                 ZymbolType::Tuple(vec![ZymbolType::String, ZymbolType::Int, ZymbolType::Any])
             }
             Expr::Format(_) => ZymbolType::String,
-            Expr::BaseConversion(_) => ZymbolType::String,
+            // Three doors (D-25): a base gives its text, the bare bars `|…|`
+            // the character. The operand is inferred like any other, or a name
+            // inside the bars was never checked.
+            Expr::BaseConversion(op) => {
+                let _ = self.infer_expr(&op.expr);
+                if op.prefix == zymbol_ast::BasePrefix::Char {
+                    ZymbolType::Char
+                } else {
+                    ZymbolType::String
+                }
+            }
             Expr::Round(_) | Expr::Trunc(_) => ZymbolType::Float,
 
             // Error handling

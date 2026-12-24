@@ -25,6 +25,7 @@ use zymbol_ast::{
 use crate::{Interpreter, Result, RuntimeError, Value};
 use std::io::Write;
 use std::rc::Rc;
+use zymbol_common::Items;
 
 /// The refusal of a positional address on a dictionary, in one place.
 ///
@@ -587,17 +588,21 @@ impl<W: Write> Interpreter<W> {
                         span,
                     )),
                 };
-                let mut chars: Vec<char> = st.chars().collect();
-                let len = chars.len();
-                let i = resolve_int(index, len, span, "string")?;
+                let i = resolve_int(index, st.char_len(), span, "string")?;
+                // One character for one of the same width is written where the
+                // text is, when nothing else holds it (B-2): a byte loop over a
+                // buffer was quadratic, copying the whole text for each byte.
+                let mut one = piece.chars();
+                if let (Some(c), None) = (one.next(), one.next()) {
+                    if st.set_char_in_place(i, c) {
+                        return Ok(());
+                    }
+                }
                 // A multi-character value takes the place of the one character,
                 // the way replacing an element of an array puts one value where
                 // one value was — the element just happens to be longer.
-                let mut out = String::new();
-                for (n, c) in chars.drain(..).enumerate() {
-                    if n == i { out.push_str(&piece); } else { out.push(c); }
-                }
-                *st = out.into();
+                let (from, to) = (st.char_byte(i), st.char_byte(i + 1));
+                st.edit().replace_range(from..to, &piece);
                 Ok(())
             }
             Value::NamedTuple(fields) => {
@@ -917,8 +922,8 @@ impl<W: Write> Interpreter<W> {
     /// KEYS here, exactly as it does in `@ k:d` (decision 8).
     fn hof_items(collection: &Value) -> Option<Vec<Value>> {
         match collection {
-            Value::Array(arr) => Some(arr.as_ref().clone()),
-            Value::Tuple(tup) => Some(tup.as_ref().clone()),
+            Value::Array(arr) => Some(arr.to_vec()),
+            Value::Tuple(tup) => Some(tup.to_vec()),
             Value::String(s) => Some(s.chars().map(Value::Char).collect()),
             Value::NamedTuple(fields) => {
                 Some(fields.iter().map(|(k, _)| Value::String(k.clone().into())).collect())
@@ -1114,7 +1119,7 @@ impl<W: Write> Interpreter<W> {
                     // AND the right one goes before it. A strict comparator
                     // (`a < b`) answers #0 both ways on a tie, so ties keep their
                     // input order; a non-strict one (`a <= b`) never asks twice.
-                    let mut src: Vec<Value> = items.as_ref().clone();
+                    let mut src: Vec<Value> = items.to_vec();
                     let n = src.len();
                     let mut dst: Vec<Value> = Vec::with_capacity(n);
                     let mut width = 1;
@@ -1141,9 +1146,22 @@ impl<W: Write> Interpreter<W> {
                         std::mem::swap(&mut src, &mut dst);
                         width *= 2;
                     }
-                    items = Rc::new(src);
+                    items = Rc::new(Items::from(src));
                 } else {
-                    // Natural order
+                    // Natural order — refused, before anything moves, when two
+                    // elements have none between them (D-08).
+                    if let Some((a, b)) = natural_unordered(&items) {
+                        return Err(RuntimeError::kinded(
+                            "Type",
+                            format!(
+                                "{} cannot order {} and {}\nhelp: give the order with a comparator: $^ (a, b -> …)",
+                                if op.ascending { "$^+" } else { "$^-" },
+                                a.type_ident(),
+                                b.type_ident()
+                            ),
+                            op.span,
+                        ));
+                    }
                     zymbol_common::count::make_mut(&mut items).sort_by(|a, b| {
                         natural_cmp(a, b).unwrap_or(std::cmp::Ordering::Equal)
                     });
@@ -1164,80 +1182,93 @@ impl<W: Write> Interpreter<W> {
 
     /// Evaluate collection insert operator: collection$+[index] element
     pub(crate) fn eval_collection_insert(&mut self, op: &CollectionInsertExpr) -> Result<Value> {
-        let collection = self.eval_expr(&op.collection)?;
+        let mut collection = self.eval_expr(&op.collection)?;
         let index_val = self.eval_expr(&op.index)?;
         let element = self.eval_expr(&op.element)?;
+        Self::insert_in(&mut collection, index_val, element, op.span)?;
+        Ok(collection)
+    }
 
+    /// `$+[i] v` on a collection where it is — see `append_in`. Every check
+    /// comes before the insertion. An array or a tuple with one owner moves
+    /// its tail by one place and copies nothing (BUG-ZYE-014: the receiver was
+    /// held twice while it was edited, so every insertion copied all of it).
+    pub(crate) fn insert_in(
+        collection: &mut Value,
+        index_val: Value,
+        element: Value,
+        span: zymbol_span::Span,
+    ) -> Result<()> {
         let index = match index_val {
             Value::Int(n) => n,
             _ => return Err(RuntimeError::kinded(
                 "Type",
                 format!("$+[i] index must be an integer, got {}", index_val.type_label()),
-                op.span,
+                span,
             )),
         };
         if index <= 0 {
             return Err(RuntimeError::Generic {
                 message: format!("$+[i] index must be positive (1-based, use 1 to insert at the beginning), got {}", index),
-                span: op.span,
+                span,
             });
         }
         let i = (index - 1) as usize;
 
         match collection {
-            Value::Array(mut arr) => {
+            Value::Array(arr) => {
                 if i > arr.len() {
                     return Err(RuntimeError::Generic {
                         message: format!("$+[{}] index out of bounds for array of length {}", index, arr.len()),
-                        span: op.span,
+                        span,
                     });
                 }
-                zymbol_common::count::make_mut(&mut arr).insert(i, element);
-                Ok(Value::Array(arr))
+                zymbol_common::count::make_mut(arr).insert(i, element);
+                Ok(())
             }
-            Value::Tuple(mut tup) => {
+            Value::Tuple(tup) => {
                 if i > tup.len() {
                     return Err(RuntimeError::Generic {
                         message: format!("$+[{}] index out of bounds for tuple of length {}", index, tup.len()),
-                        span: op.span,
+                        span,
                     });
                 }
-                zymbol_common::count::make_mut(&mut tup).insert(i, element);
-                Ok(Value::Tuple(tup))
+                zymbol_common::count::make_mut(tup).insert(i, element);
+                Ok(())
             }
             Value::NamedTuple(_) => Err(RuntimeError::kinded(
                 "Type",
                 "$+[i] is not supported on named tuples — no field name available".to_string(),
-                op.span,
+                span,
             )),
             Value::String(s) => {
                 let mut chars: Vec<char> = s.chars().collect();
                 if i > chars.len() {
                     return Err(RuntimeError::Generic {
                         message: format!("$+[{}] index out of bounds for string of length {}", index, chars.len()),
-                        span: op.span,
+                        span,
                     });
                 }
                 match element {
-                    Value::Char(c) => { chars.insert(i, c); Ok(Value::String(chars.iter().collect())) }
+                    Value::Char(c) => chars.insert(i, c),
                     Value::String(ref ins) => {
-                        let insert_chars: Vec<char> = ins.chars().collect();
-                        for (j, c) in insert_chars.iter().enumerate() {
-                            chars.insert(i + j, *c);
+                        for (j, c) in ins.chars().enumerate() {
+                            chars.insert(i + j, c);
                         }
-                        Ok(Value::String(chars.iter().collect()))
                     }
-                    _ => Err(RuntimeError::kinded(
+                    _ => return Err(RuntimeError::kinded(
                         "Type",
                         format!("$+[i] on string requires char or string element, got {}", element.type_label()),
-                        op.span,
+                        span,
                     )),
                 }
+                *collection = Value::String(chars.iter().collect::<String>().into());
+                Ok(())
             }
             _ => Err(RuntimeError::kinded(
                 "Type",
                 format!("$+[i] requires an array, tuple, or string, got {}", collection.type_label()),
-                op.span,
+                span,
             )),
         }
     }
@@ -1361,19 +1392,37 @@ impl<W: Write> Interpreter<W> {
 
     /// Evaluate collection remove range operator: collection$-[start..end]
     pub(crate) fn eval_collection_remove_range(&mut self, op: &CollectionRemoveRangeExpr) -> Result<Value> {
-        let collection = self.eval_expr(&op.collection)?;
+        let mut collection = self.eval_expr(&op.collection)?;
+        let length = Self::remove_range_length(&collection, op.span)?;
+        let (start, end) = self.remove_range_bounds(op, length)?;
+        Self::remove_range_in(&mut collection, start, end, op.span)?;
+        Ok(collection)
+    }
 
-        let length = match &collection {
-            Value::Array(a) => a.len(),
-            Value::Tuple(t) => t.len(),
-            Value::NamedTuple(f) => f.len(),
-            Value::String(s) => s.char_len(),
-            _ => return Err(RuntimeError::kinded(
+    /// The length `$-[a..b]` measures its bounds against, or the refusal of a
+    /// receiver that has none. It comes before either bound is evaluated.
+    pub(crate) fn remove_range_length(collection: &Value, span: zymbol_span::Span) -> Result<usize> {
+        match collection {
+            Value::Array(a) => Ok(a.len()),
+            Value::Tuple(t) => Ok(t.len()),
+            Value::NamedTuple(f) => Ok(f.len()),
+            Value::String(s) => Ok(s.char_len()),
+            _ => Err(RuntimeError::kinded(
                 "Type",
                 format!("$-[..] requires an array, tuple, or string, got {}", collection.type_label()),
-                op.span,
+                span,
             )),
-        };
+        }
+    }
+
+    /// The bounds of `$-[a..b]` and `$-[a:n]`, 0-based and end-exclusive, each
+    /// evaluated and checked in turn: a bad start is refused before the end is
+    /// evaluated.
+    pub(crate) fn remove_range_bounds(
+        &mut self,
+        op: &CollectionRemoveRangeExpr,
+        length: usize,
+    ) -> Result<(usize, usize)> {
 
         // What the reader WROTE, for the diagnostics below — see the slice above.
         let mut written_start: i64 = 1;
@@ -1460,24 +1509,37 @@ impl<W: Write> Interpreter<W> {
                 op.span,
             ));
         }
+        Ok((start, end))
+    }
+
+    /// `$-[a..b]` on a collection where it is, with bounds `remove_range_bounds`
+    /// has already checked — see `append_in`. An array or a tuple with one
+    /// owner closes the gap and copies nothing (BUG-ZYE-014).
+    pub(crate) fn remove_range_in(
+        collection: &mut Value,
+        start: usize,
+        end: usize,
+        span: zymbol_span::Span,
+    ) -> Result<()> {
         // i == j → no-op
         if start == end {
-            return Ok(collection);
+            return Ok(());
         }
 
         match collection {
-            Value::Array(mut arr) => { zymbol_common::count::make_mut(&mut arr).drain(start..end); Ok(Value::Array(arr)) }
-            Value::Tuple(mut tup) => { zymbol_common::count::make_mut(&mut tup).drain(start..end); Ok(Value::Tuple(tup)) }
+            Value::Array(arr) => { zymbol_common::count::make_mut(arr).drain(start..end); Ok(()) }
+            Value::Tuple(tup) => { zymbol_common::count::make_mut(tup).drain(start..end); Ok(()) }
             // Removing a RUN of keys by position: same family, same refusal.
             Value::NamedTuple(fields) => Err(RuntimeError::kinded(
                 "Type",
                 dict_not_positional("d$-[a..b]", fields.first().map(|(k, _)| k.as_str())),
-                op.span,
+                span,
             )),
             Value::String(s) => {
                 let mut chars: Vec<char> = s.chars().collect();
                 chars.drain(start..end);
-                Ok(Value::String(chars.iter().collect()))
+                *collection = Value::String(chars.iter().collect());
+                Ok(())
             }
             _ => unreachable!(),
         }
@@ -1566,7 +1628,15 @@ impl<W: Write> Interpreter<W> {
     }
 }
 
-/// Natural comparison for sort: numbers, strings, booleans.
+/// Natural comparison for sort: numbers, texts, characters, booleans.
+///
+/// Texts and characters go by code point — Rust's `str` order is UTF-8 byte
+/// order, which is code point order — in every engine and on every machine
+/// (D-05, v0.0.12). The numeric reading of `<` ("10" > "9") is deliberately
+/// not used: mixed with texts that are not numbers it is not a total order —
+/// "2" < "10", "10" < "1a" and "1a" < "2" — and a sort over it would depend on
+/// the order its input came in (D-07). `None` is NaN only: a pair of kinds with
+/// no order between them is refused beforehand by [`natural_unordered`].
 fn natural_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y))       => Some(x.cmp(y)),
@@ -1574,9 +1644,39 @@ fn natural_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (Value::Int(x), Value::Float(y))     => (*x as f64).partial_cmp(y),
         (Value::Float(x), Value::Int(y))     => x.partial_cmp(&(*y as f64)),
         (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
+        (Value::Char(x), Value::Char(y))     => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y))     => Some(x.cmp(y)),
         _ => None,
     }
+}
+
+/// The kinds `$^+`/`$^-` order among themselves: numbers (Int and Float
+/// together), texts, characters, booleans. Anything else has no natural order.
+fn natural_kind(v: &Value) -> Option<u8> {
+    match v {
+        Value::Int(_) | Value::Float(_) => Some(0),
+        Value::String(_) => Some(1),
+        Value::Char(_) => Some(2),
+        Value::Bool(_) => Some(3),
+        _ => None,
+    }
+}
+
+/// The first pair of elements with no natural order between them, if any: the
+/// first element and the first one that does not share its kind, or the first
+/// two when that kind has no order at all (arrays, tuples, dictionaries…).
+/// `$^+` used to sort such a pair as equal and return the array untouched —
+/// reversed, under `$^-` — with no error (D-08, v0.0.12). The pair named is the
+/// same in every engine because it does not depend on the sorting algorithm.
+fn natural_unordered(items: &[Value]) -> Option<(&Value, &Value)> {
+    let first = items.first()?;
+    let kind = natural_kind(first);
+    for other in &items[1..] {
+        if kind.is_none() || natural_kind(other) != kind {
+            return Some((first, other));
+        }
+    }
+    None
 }
 
 /// Whether `deep_update_in` can write this path where it is: every step before

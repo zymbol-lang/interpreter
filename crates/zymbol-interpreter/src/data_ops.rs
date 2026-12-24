@@ -98,20 +98,16 @@ impl<W: Write> Interpreter<W> {
     pub(crate) fn eval_numeric_eval(&mut self, op: &NumericEvalExpr) -> Result<Value> {
         let value = self.eval_expr(&op.expr)?;
         match value {
-            Value::String(s) => Ok(parse_numeric_string(s.to_string())),
-            // GAP-ZYB-012: a Char reads like the one-character string it is.
-            //
-            // `#|"७"|` gave 7 and `#|'७'|` gave back the glyph — the same
-            // operator, the same character, two answers depending on which of
-            // the two ways it had been written. `#|'7'|` did not convert
-            // either. `parse_numeric_string` already knows all 69 digit
-            // scripts, so this is the same reading applied to the same
-            // character, and a Char that is not a digit comes back untouched,
-            // which is what "safe conversion" means for a string too.
-            Value::Char(c) => Ok(match parse_numeric_string(c.to_string()) {
-                Value::String(_) => Value::Char(c),
-                converted => converted,
+            // A text that names its base reads in it: `#|"0x41"|` is 65 (D-25).
+            Value::String(s) => Ok(match num::parse_prefixed(&s) {
+                Some(n) => Value::Int(n),
+                None => parse_numeric_string(s.to_string()),
             }),
+            // A character is a number: its code (D-25, decided by the author
+            // 2026-11-24). `#|'A'|` is 65 and `#|'7'|` is 55. Until then a
+            // Char read like the one-character text it is (GAP-ZYB-012), so
+            // `#|'7'|` was 7; that reading is the text's: `#|"{c}"|`.
+            Value::Char(c) => Ok(Value::Int(c as i64)),
             other => Ok(other),
         }
     }
@@ -120,7 +116,6 @@ impl<W: Write> Interpreter<W> {
     /// ##.  → Float (lossless from Int, identity from Float)
     /// ###  → Int rounding  (Float 3.7 → 4, Int identity)
     /// ##!  → Int truncating (Float 3.7 → 3, Int identity)
-    /// ##'  → Char (Int code point → its character, Char identity)
     pub(crate) fn eval_numeric_cast(&mut self, op: &NumericCastExpr) -> Result<Value> {
         let value = self.eval_expr(&op.expr)?;
         match op.kind {
@@ -132,7 +127,7 @@ impl<W: Write> Interpreter<W> {
                 // `##_`, so `!?` sorted `##.` one way and `###` another.
                 other => Err(RuntimeError::kinded(
                     "Type",
-                    format!("##. requires a numeric value, got {}", value_type(other)),
+                    numeric_cast_refusal("##.", value_type(other)),
                     op.span,
                 )),
             },
@@ -141,41 +136,23 @@ impl<W: Write> Interpreter<W> {
                 Value::Float(f) => cast_to_int(f.round(), "###", op.span),
                 other => Err(RuntimeError::kinded(
                     "Type",
-                    format!("### requires a numeric value, got {}", value_type(other)),
+                    numeric_cast_refusal("###", value_type(other)),
                     op.span,
                 )),
             },
             CastKind::ToIntTrunc => match value {
                 Value::Int(_) => Ok(value),
                 Value::Float(f) => cast_to_int(f.trunc(), "##!", op.span),
-                // A Char casts to its Unicode code point. This is the only
-                // direct Char→Int route (the alternative was inverting a base
-                // literal and stripping its prefix), and it makes characters
-                // classifiable by range.
-                Value::Char(c) => Ok(Value::Int(c as u32 as i64)),
-                other => Err(RuntimeError::kinded(
+                // `##!` does not take a Char: its code is `#|c|` (D-25, v0.0.12).
+                // `##!` answered it from v0.0.8 to v0.0.11.
+                Value::Char(_) => Err(RuntimeError::kinded(
                     "Type",
-                    format!("##! requires a numeric value or Char, got {}", value_type(other)),
+                    "##! requires a numeric value, got Char: a character's code is #|c|".to_string(),
                     op.span,
                 )),
-            },
-            // The pair of `##!` on a Char (GLB-109). Only an Int is a code: a
-            // Float is not one even when it is whole — `##'###f` writes the
-            // rounding — and a code with no character (past 0x10FFFF, or a
-            // surrogate) is `##Range`, like a float no Int can hold.
-            CastKind::ToChar => match value {
-                Value::Char(_) => Ok(value),
-                Value::Int(n) => match u32::try_from(n).ok().and_then(char::from_u32) {
-                    Some(c) => Ok(Value::Char(c)),
-                    None => Err(RuntimeError::kinded(
-                        "Range",
-                        "character out of range: ##' cannot represent this Int".to_string(),
-                        op.span,
-                    )),
-                },
                 other => Err(RuntimeError::kinded(
                     "Type",
-                    format!("##' requires an Int or Char, got {}", value_type(other)),
+                    numeric_cast_refusal("##!", value_type(other)),
                     op.span,
                 )),
             },
@@ -326,106 +303,55 @@ impl<W: Write> Interpreter<W> {
         ).into()))
     }
 
-    /// Evaluate base conversion expression: 0x|expr| or 0b|expr| or 0o|expr| or 0d|expr|
-    /// Tridirectional conversion:
-    /// - char → text: displays character code in specified base
-    /// - int → char: creates char from numeric code
-    /// - text → char: parses string as number in base, creates char
+    /// Evaluate base conversion: 0x|expr|, 0b|expr|, 0o|expr|, 0d|expr|, |expr|
+    ///
+    /// Three doors, one per kind of result (D-25, decided by the author
+    /// 2026-11-24): a base gives the value's text in that base, the bare bars
+    /// give its character, and `#|…|` gives its number. Each takes a Char, an
+    /// Int, or a text in any base — `0d|'A'|`, `0d|65|`, `0d|"0b01000001"|` and
+    /// `0d|0o101|` are all `"0d65"`; `|65|`, `|"0d65"|` and `|0x41|` are `'A'`.
+    /// D-24 had made `0d` the one base whose result was not text, which is
+    /// what this replaces.
     pub(crate) fn eval_base_conversion(&mut self, op: &BaseConversionExpr) -> Result<Value> {
         use zymbol_ast::BasePrefix;
 
         let value = self.eval_expr(&op.expr)?;
-
-        match value {
-            // Case 1: char → text (display character code)
-            Value::Char(ch) => {
-                let code = ch as u32;
-                let formatted = match op.prefix {
-                    BasePrefix::Binary => format!("0b{:b}", code),
-                    BasePrefix::Octal => format!("0o{:o}", code),
-                    BasePrefix::Decimal => format!("0d{:04}", code),
-                    BasePrefix::Hex => format!("0x{:04X}", code),
-                };
-                Ok(Value::String(formatted.into()))
-            }
-
-            // Case 2: int → string (format integer in specified base)
-            // The sign in front of a negative one (GLB-136).
-            Value::Int(n) => {
-                let radix = match op.prefix {
-                    BasePrefix::Binary => 2,
-                    BasePrefix::Octal => 8,
-                    BasePrefix::Decimal => 10,
-                    BasePrefix::Hex => 16,
-                };
-                Ok(Value::String(zymbol_common::num::base_string(n, radix).into()))
-            }
-
-            // Case 3: text → char (parse string as number in base, create char)
-            Value::String(s) => {
-                // Remove base prefix if present
-                let s = s.trim_start_matches("0b")
-                    .trim_start_matches("0o")
-                    .trim_start_matches("0d")
-                    .trim_start_matches("0x")
-                    .trim_start_matches("0B")
-                    .trim_start_matches("0O")
-                    .trim_start_matches("0D")
-                    .trim_start_matches("0X");
-
-                // Parse based on prefix
-                let code = match op.prefix {
-                    BasePrefix::Binary => u32::from_str_radix(s, 2),
-                    BasePrefix::Octal => u32::from_str_radix(s, 8),
-                    BasePrefix::Decimal => s.parse::<u32>(),
-                    BasePrefix::Hex => u32::from_str_radix(s, 16),
+        let n = match value {
+            Value::Char(ch) => ch as i64,
+            Value::Int(n) => n,
+            // A text in any base, read by the prefix it carries; without one,
+            // in the base of this door, or in decimal for the bare bars.
+            Value::String(ref s) => {
+                match num::parse_base_text(s, op.prefix.radix().unwrap_or(10)) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let (family, message) = e.family_and_message();
+                        return Err(RuntimeError::kinded(family, message, op.span));
+                    }
                 }
-                // A `##Parse`, declared: the message carries the text, and its
-                // words chose the family — `0d|"type"|` was a `##Type` (GLB-097).
-                .map_err(|_| RuntimeError::kinded(
-                    "Parse",
-                    format!(
-                        "failed to parse '{}' as {} number",
-                        s,
-                        match op.prefix {
-                            BasePrefix::Binary => "binary",
-                            BasePrefix::Octal => "octal",
-                            BasePrefix::Decimal => "decimal",
-                            BasePrefix::Hex => "hexadecimal",
-                        }
-                    ),
-                    op.span,
-                ))?;
-
-                // A code with no character — past 0x10FFFF, or a surrogate — is
-                // the `##Range` that `##'` raises for the same Int, worded for
-                // this operator and without the value (GLB-113, decided
-                // 2026-10-09). It was `##_`, and quoted the code.
-                let ch = char::from_u32(code).ok_or_else(|| RuntimeError::kinded(
-                    "Range",
-                    format!(
-                        "character out of range: {}|…| cannot represent this code",
-                        match op.prefix {
-                            BasePrefix::Binary => "0b",
-                            BasePrefix::Octal => "0o",
-                            BasePrefix::Decimal => "0d",
-                            BasePrefix::Hex => "0x",
-                        }
-                    ),
-                    op.span,
-                ))?;
-
-                Ok(Value::Char(ch))
             }
-
-            _ => Err(RuntimeError::kinded(
-                "Type",
-                format!(
-                    "base conversion expressions work with char, int, or string, got {}",
-                    value.type_label()
-                ),
-                op.span,
-            )),
+            _ => {
+                let message = if op.prefix == BasePrefix::Char {
+                    format!("|…| works with char, int, or string, got {}", value.type_label())
+                } else {
+                    format!("base conversion expressions work with char, int, or string, got {}", value.type_label())
+                };
+                return Err(RuntimeError::kinded("Type", message, op.span));
+            }
+        };
+        match op.prefix.radix() {
+            // Never fewer digits than a byte takes, the sign in front (D-23).
+            Some(radix) => Ok(Value::String(num::base_string(n, radix).into())),
+            // A code with no character — below 0, past 0x10FFFF, a surrogate —
+            // is `##Range`, without the value (GLB-113).
+            None => match u32::try_from(n).ok().and_then(char::from_u32) {
+                Some(c) => Ok(Value::Char(c)),
+                None => Err(RuntimeError::kinded(
+                    "Range",
+                    "character out of range: |…| cannot represent this code".to_string(),
+                    op.span,
+                )),
+            },
         }
     }
 
@@ -1042,4 +968,15 @@ x = #!2|texto|
         let output = run(code);
         assert_eq!(output, "42\n");
     }
+}
+
+/// The refusal of `##.`, `###` and `##!` for an operand that is not a number.
+///
+/// A String gets the way to read it as one: the three casts look like the
+/// place to do it, and `#|text|` — the form that does — was not found from
+/// their error (GAP-ZYE-008, 2026-10-26: ZyEdit summed digits by hand). The
+/// same words in the VM and in both browser engines.
+fn numeric_cast_refusal(op: &str, type_name: &str) -> String {
+    let help = if type_name == "String" { zymbol_common::TEXT_AS_NUMBER_HELP } else { "" };
+    format!("{op} requires a numeric value, got {type_name}{help}")
 }

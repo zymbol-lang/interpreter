@@ -20,6 +20,8 @@ zymbol-formatter = { path = "../zymbol-formatter" }
 
 # LSP framework
 tower-lsp = "0.20"
+# Only for `Service`, to see `exit` arrive (see `ExitWatch`); the version tower-lsp uses
+tower = "0.4"
 lsp-types = "0.97"
 
 # Async runtime

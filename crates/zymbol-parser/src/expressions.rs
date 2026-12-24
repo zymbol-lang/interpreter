@@ -5,10 +5,11 @@
 //! 2. Logical OR (||)
 //! 3. Logical AND (&&)
 //! 4. Comparison (==, <>, <, >, <=, >=)
-//! 5. Addition/Subtraction (+, -)
-//! 6. Multiplication/Division/Modulo (*, /, %)
-//! 7. Power (^) - right-associative
-//! 8. Unary operators (!, -, +)
+//! 5. Range (a..b, a..b:step) — each part an addition (BUG-ZYE-009)
+//! 6. Addition/Subtraction (+, -)
+//! 7. Multiplication/Division/Modulo (*, /, %)
+//! 8. Power (^) - right-associative
+//! 9. Unary operators (!, -, +)
 
 use zymbol_ast::{BinaryExpr, Expr, UnaryExpr};
 use zymbol_common::BinaryOp;
@@ -163,12 +164,12 @@ impl Parser {
     }
 
     fn parse_logic_and_no_comparison(&mut self) -> Result<Expr, Diagnostic> {
-        // Skips parse_comparison and goes directly to parse_addition
+        // Skips parse_comparison and goes directly to the range level
         // so bare comparison ops don't consume the next match arm's pattern
-        let mut left = self.parse_addition()?;
+        let mut left = self.parse_range()?;
         while matches!(self.peek().kind, TokenKind::And) {
             self.advance();
-            let right = self.parse_addition()?;
+            let right = self.parse_range()?;
             let span = left.span().to(&right.span());
             left = Expr::Binary(BinaryExpr::new(BinaryOp::And, Box::new(left), Box::new(right), span));
         }
@@ -217,7 +218,7 @@ impl Parser {
 
     /// Parse comparison expression: ==, <>, <, >, <=, >=
     pub(crate) fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
-        let mut left = self.parse_addition()?;
+        let mut left = self.parse_range()?;
 
         while matches!(
             self.peek().kind,
@@ -234,7 +235,7 @@ impl Parser {
                 _ => unreachable!(),
             };
 
-            let right = self.parse_addition()?;
+            let right = self.parse_range()?;
             let span = left.span().to(&right.span());
 
             left = Expr::Binary(BinaryExpr::new(op, Box::new(left), Box::new(right), span));
@@ -291,7 +292,7 @@ impl Parser {
 
     /// Parse power/exponentiation: ^ (right-associative)
     pub(crate) fn parse_power(&mut self) -> Result<Expr, Diagnostic> {
-        let left = self.parse_range()?;
+        let left = self.parse_postfix()?;
 
         // Power is right-associative: 2^3^4 = 2^(3^4) not (2^3)^4
         if matches!(self.peek().kind, TokenKind::Caret) {

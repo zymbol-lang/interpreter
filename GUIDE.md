@@ -26,8 +26,8 @@ more than 10 000 active calls is a catchable `##Depth` ([§16](#16-error-handlin
 operation costs, measured and brought down, without changing what a program means.
 
 **New in v0.0.10**: `##Kind("…")` builds an error value and `##Kind(m) =>` reads its message
-back ([§7](#error-patterns--kindm), [§16](#16-error-handling)); `##'expr` turns an Int code point
-into its Char ([§2](#2-data-types)); a subscript takes its own arguments, and `zymbol run --keys`
+back ([§7](#error-patterns--kindm), [§16](#16-error-handling)); `##'expr` turned an Int code point
+into its Char, until v0.0.12 replaced it with `|n|` ([Base Literals](#base-literals-and-conversions)); a subscript takes its own arguments, and `zymbol run --keys`
 tests a full-screen program without a terminal ([§3b](#testing-a-full-screen-program--zymbol-run---keys));
 a named function sees only its parameters ([§9](#function-scope)); an output parameter is the
 caller's variable, lent ([§9](#output-parameters-)); a condition is a Bool and nothing else
@@ -48,7 +48,7 @@ a count or a condition and never a truthy value ([§8](#8-loops)); and `#|c|` re
 the 69 supported scripts, while `#,` and `#^` write theirs in the active one ([§18b](#18b-numeral-modes)).
 
 **New in v0.0.8**: `std/term` (terminal display metrics — column-accurate `width`, padding
-and truncation), `##!` on a `Char` (its Unicode code point), match or-patterns
+and truncation), `##!` on a `Char` (its Unicode code point — `#|c|` since v0.0.12), match or-patterns
 (`'p' || 'P' => …`, alternatives in one arm), `.zyp` packages
 ([§ Distributing a Multi-File Program](#distributing-a-multi-file-program-zyp)), and
 automatic destruction at last use (auto-free — unobservable; it only lowers peak memory).
@@ -230,13 +230,51 @@ effects of programa.zy:
   shell   programa.zy:2  <\ … \>
 ```
 
-The effects are `io`, `net`, `db`, `time`, `random` (the `std/` modules), `shell` (`<\ \>`),
+The effects are `io`, `net`, `db`, `time`, `random`, `mem` (the `std/` modules), `shell` (`<\ \>`),
 `sub` (`</ />`), `stdin` (`<<`, `<<|`) and `argv` (`><`). `--deny` reads every file the entry
 imports or runs before deciding, so an effect hidden in a module or a sub-script is refused
 too, and a file it cannot read is refused, since nothing can say what it would do.
 `--timeout` stops a loop, a recursion, a wait or a blocked command alike, ends the commands
 `<\ \>` started with it, and cannot be caught by the program: the limit belongs to whoever
 runs it.
+
+**How much memory a program may take** (v0.0.12). Memory, unlike time, is always watched:
+a program that grows without end used to take every byte of RAM and swap of the machine
+before anything stopped it — on a Raspberry Pi, a reboot. Since v0.0.12 the engine reads
+what the system can still give while the program grows, and a program that would leave
+the system with less than a **reserve** meets a `##Memory` error that `!?` catches
+([§16](#16-error-handling)); what it cannot foresee stops with `error: out of memory` and
+exit status 1, never with the system's own collapse.
+
+```bash
+zymbol run --max-memory 2GiB programa.zy   # no more than 2 GiB for this program
+```
+
+The reserve is the larger of 256 MiB and 10 % of the RAM, unless an administrator writes
+otherwise in `/etc/zymbol/zymbol.toml` (on Windows `%ProgramData%\Zymbol\zymbol.toml`):
+
+```toml
+[memory]
+reserve     = "10%"      # of the RAM, or a size: "800MiB"
+reserve_min = "256MiB"
+swap        = false      # true: free swap on disk counts (zram never does: it is RAM)
+max         = "4GiB"     # optional: no program may use more
+```
+
+A user's `~/.config/zymbol/zymbol.toml`, the variables `ZYMBOL_MEMORY_RESERVE`,
+`ZYMBOL_MEMORY_RESERVE_MIN`, `ZYMBOL_MEMORY_SWAP`, `ZYMBOL_MEMORY_MAX` and `--max-memory`
+can only **tighten** what an administrator's file sets. Not counted, the swap is still no
+way round the reserve: what the system pays with it while a program grows — the kernel
+keeps memory "available" by writing pages out to disk — is taken out of what is available.
+A container's limit (cgroup v2), a
+Windows job's and `ulimit -v` are read too, as the program's own limit: inside one, the
+program may come within an eighth of it. A file that cannot be read stops `zymbol` with
+status 2 before anything runs. `std/mem` gives a program the same numbers
+([§17](#standard-library-modules-std)). An executable made by `zymbol build` is watched the
+same way. A command run with `<\ … \>` is another process: it inherits `ulimit` and the
+container, not the reserve nor `--max-memory`.
+
+> Since v0.0.12 (D-35; `zymbol-design/MEMORY_LIMITS.md`).
 
 **Diagnostic tiers.** The same analyzers back every entry point, with one
 deliberate difference in coverage:
@@ -277,7 +315,7 @@ All scripts are allowed: `camelCase`, `snake_case`, `PascalCase`, `café`, `αβ
 `変数`, `متغير` are all valid identifiers, and so is any visible symbol the
 language has no token for — `€precio`, `a±b`, `§total`, `_🔑`.
 
-Three edges are decided rather than accidental:
+Four edges are decided rather than accidental:
 
 - **An invisible character is not a letter.** A zero-width space or a soft
   hyphen inside a name is refused, and the diagnostic names it by code point
@@ -289,6 +327,28 @@ Three edges are decided rather than accidental:
 - **A byte order mark is skipped when it is the first character of the file**,
   as editors on Windows write it. Anywhere else it is an ordinary invisible
   character, and therefore an error.
+- **A name is read in NFC**, Unicode's canonical composition. `й` can be typed
+  as one code point (U+0439) or as `и` followed by a combining breve
+  (U+0438 U+0306), and `ệ` with its two marks in either order; each is one
+  letter, so each spelling names the same variable, function, parameter, label,
+  module alias or error kind. Only canonical equivalence counts: `ﬁ` and `fi`,
+  or `x²` and `x2`, look different and are different names. Strings are data
+  and keep what was written — `"й"` typed decomposed has length 2 — and so does
+  a module path, which names a file: `<# ./ёж => m` looks for the file spelled
+  the way the path is (D-20).
+
+  ```zymbol
+  й = 2          // typed и + U+0306
+  >> й ¶         // typed U+0439 → 2
+  ```
+
+  Names that only *look* alike stay different: the Latin `a` and the Cyrillic
+  `а` are two variables. An editor says so — the language server and the
+  playground's problems panel warn when two names of one file have the same
+  confusable skeleton of Unicode (UTS #39) and are not the same name, as
+  `'а' looks like 'a' (line 1), a different name: it has U+0430 where 'a' has
+  U+0061`. `zymbol check` and `zymbol run` say nothing, so a program that mixes
+  scripts on purpose is never refused or nagged at in a terminal (D-21).
 
 Identifiers must not collide with symbolic operators (e.g., `$>`, `@`, `?` are
 not identifiers). The quotes and `°` are read before a name begins, so they
@@ -324,14 +384,25 @@ String literals are delimited by double quotes `"..."`.
 | `\n`   | newline (U+000A) |
 | `\t`   | horizontal tab (U+0009) |
 | `\r`   | carriage return (U+000D) |
-| `\"`   | double quote |
+| `\0`   | the character of code 0 (U+0000) |
 | `\\`   | backslash |
+| `\'`   | single quote |
+| `\"`   | double quote |
 | `\{`   | literal `{` (suppresses interpolation) |
 | `\}`   | literal `}` |
 
-Any other `\X` sequence passes `X` through unchanged.
+A Char takes the same escapes, and any other `\X` is an error before the program runs, in
+both. A backslash meant for another program — grep's `\s`, the shell's `\*` — is written
+`\\`: before v0.0.12 a String dropped the backslash of an escape it did not know without a
+word, and `"grep -c '^\s*//'"` reached grep as `^s*//` (D-30).
 
-There are no Unicode escape sequences (`\uXXXX` is not supported).
+```zymbol
+>> "grep -c '^\\s*//' f.zy" ¶                      // → grep -c '^\s*//' f.zy
+```
+
+There are no Unicode escape sequences (`\u{…}`, `\x…`), on purpose: an escape is for what
+cannot stand in a literal as it is, never a way to write a character. Any character is typed
+as it is — `"Привет"`, `'こ'` — or written by its code, `0x3053` or `|n|`.
 
 **String interpolation:**
 
@@ -789,6 +860,7 @@ Both engines run every primitive below, and run it the same way: the `tui` suite
 ```zymbol
 @~ 500        // pause execution for 500 milliseconds
 @~ 1000       // 1 second
+@~ 0          // no pause at all: inside >>| it shows what was drawn (see Frames, below)
 ```
 
 ### Clear Screen — `>>!`
@@ -840,6 +912,46 @@ pos = (10, 5)
 ANSI color indices (0–255): standard 16 system colors, then 6×6×6 cube (16–231),
 then grayscale (232–255). `0` = use terminal default.
 
+### The cursor — `>>~ (row, col)` with nothing to print
+
+`>>|` hides the terminal's cursor, which is what a game wants. A program that
+edits text wants it shown where the next character will go. `>>~` with a place
+and no `> items` does that: nothing is printed, and the terminal's cursor is
+shown there. `>>~ (0, 0)` hides it again.
+
+```zymbol
+>>| {
+    >>!
+    >>~ (1, 1) > "hello"
+    >>~ (1, 6)                     // the cursor, after "hello"
+    <<| k
+    >>~ (2, 1) > "status"          // drawing elsewhere does not move it
+    <<| k
+    >>~ (0, 0)                     // hidden
+    <<| k
+}
+```
+
+It stays where it was put until the program moves or hides it. Every frame shown
+in between ends with the cursor back at that place, whatever the frame drew,
+and clearing the screen with `>>!` does not hide it. Each `>>|` begins with the
+cursor hidden. It is the terminal's own cursor, so it blinks and has the shape
+and colour the user chose, and a screen reader follows it.
+
+- The place counts rows and columns from 1, like any other `>>~`. A place
+  outside that numbering, other than `(0, 0)`, is a `##Range`. A slot that is
+  not an Int is a `##Type`.
+- The place can be held in a variable: `at = (r, c)` then `>>~ at`. It must be a
+  tuple of two Ints.
+- Only a place is accepted. `>>~ (1, 6, 1)` with nothing to print is a syntax
+  error, because a style has nothing to apply to. The empty slot of `>>~ (1,)`
+  is refused too: a cursor is never left half where it was.
+- Outside `>>|` the cursor belongs to the shell, so `>>~ (row, col)` there is an
+  error.
+
+> Since v0.0.12 (D-16). Before that, a program that wanted a cursor drew its own,
+> one cell in inverted colours (DIS-ZYE-004 in `ZyEdit/HALLAZGOS.md`).
+
 ### Key Input
 
 `<<|` reads one keypress (blocking). `<<|?` polls without blocking.
@@ -862,27 +974,87 @@ Special keys are mapped to single-character symbols:
 | Arrow Down | `'↓'` (U+2193) |
 | Arrow Left | `'←'` (U+2190) |
 | Arrow Right | `'→'` (U+2192) |
+| Home | `'⇱'` (U+21F1) |
+| End | `'⇲'` (U+21F2) |
+| Page Up | `'⇞'` (U+21DE) |
+| Page Down | `'⇟'` (U+21DF) |
+| Delete | `'⌦'` (U+2326) |
+| Shift+Tab | `'⇤'` (U+21E4) |
+| F1 … F12 | `'①'` … `'⑫'` (U+2460 … U+246B) |
 | Enter | `'\n'` — a line feed, even though the keyboard sends a carriage return |
 | Escape | `0d27` |
 | Tab | `0d9` |
 | Backspace | `0d127` (DEL) — what the terminal sends for that key |
 | Ctrl + *letter* | its control character: Ctrl+A is `0d1`, Ctrl+S is `0d19` |
+| Any other key with no name (Insert, media keys) | `'\0'` |
+| The window changed size (not a key) | `'⤢'` (U+2922), with `m = 0` — see below |
 | Other | the character as-is |
 
-> The arrows come back as the arrow glyphs themselves, not as letters. Match
-> them directly — `? k == '↑' { }` — and note that this leaves every ASCII
-> letter free for commands, uppercase included.
+> The keys that are not text come back as glyphs, not as letters. Match them
+> directly, as in `? k == '↑' { }` or `? k == '⇱' { }`. Every letter stays free
+> for commands, uppercase included.
 
-**Control keys carry no separate modifier**, because they do not need one: what
-the terminal sends for Ctrl+A *is* the byte 1, and `0d1` writes it. So a
-shortcut is an ordinary comparison, and "is this a control key" is arithmetic on
-the code point:
+**Which modifiers were held: `<<| k, m`.** A second variable receives them as
+an Int: Shift = 1, Alt = 2, Ctrl = 4, added together. `<<|? k, m` does the same,
+and with no key pending it gives `'\0'` and `0`. `<<| k` alone is unchanged.
+
+```zymbol
+>>| {
+    <<| k, m
+    ? k == '→' && m == 1 { >> "Shift+→: extend the selection" ¶ }
+    _? k == '→' && m == 4 { >> "Ctrl+→: next word" ¶ }
+    _? k == '→' { >> "→: next character" ¶ }
+}
+```
+
+Shift is reported only for keys that are not text. A capital `'A'` arrives with
+`m = 0`, because the character already says Shift was held, and Caps Lock gives
+the same `'A'`. The same goes for `'!'` and every other character Shift
+produces. Shift+Tab is `'⇤'` with `m = 1`. AltGr reaches a program as Ctrl+Alt,
+so a character typed with it (`'@'` on a Spanish keyboard) also arrives with
+`m = 0`.
+
+> Since v0.0.12. Before that, Home, End, Page Up, Page Down, Delete and the
+> function keys all arrived as `'\0'`, the same value `<<|?` gives when no key
+> was pressed, and no modifier could be read at all (DIS-ZYE-001..003 in
+> `ZyEdit/HALLAZGOS.md`; decisions D-13, D-14 and D-15).
+
+**The window changed size: `'⤢'`.** A program waiting on `<<|` or polling with
+`<<|?` receives `'⤢'` when the terminal's window, or the playground's panel,
+changes size. It is not a key: it is the program's cue to ask `>>?` again and
+redraw. Before it was read, the screen has already taken the new size: what was
+drawn keeps its place, and what no longer fits is cut.
+
+```zymbol
+>>| {
+    @ {
+        (h, w) = >>?
+        dibujar(h, w)
+        <<| k, m
+        ? k == '⤢' { @> }              // redraw at the new size
+        ? k == 'q' { @! }
+    }
+}
+```
+
+A program that does not look for `'⤢'` treats it as any key it does not know:
+a "press any key" screen also goes on when the window is resized.
+
+> Since v0.0.12 (D-17). Before that a program blocked in `<<|` learned nothing
+> until the next key, so an editor had to poll `<<|?` and compare `>>?` every few
+> milliseconds (GAP-ZYE-012 in `ZyEdit/HALLAZGOS.md`).
+
+**Control keys are still their control characters.** What the terminal sends
+for Ctrl+A *is* the byte 1, and `0d1` writes it. So `<<| k` is enough for a
+shortcut, and `m` adds `4` to it when the program asks for `m`. A shortcut is an
+ordinary comparison, and "is this a control key" is arithmetic on the code
+point:
 
 ```zymbol
 <<| k
 ? k == 0d19 { guardar() }              // Ctrl+S
 ? k == 0d17 { salir() }                // Ctrl+Q
-es_control(t) { <~ (##!t < 32) || (##!t == 127) }
+es_control(t) { <~ (#|t| < 32) || (#|t| == 127) }
 ```
 
 > Until v0.0.9 this was not so: Ctrl+A arrived as the letter `a`, so no program
@@ -918,6 +1090,44 @@ Enters a full-screen TUI context: alternate screen + raw mode. Cleans up on exit
 > `>>|` errors if the process is not attached to a TTY (e.g. redirected output).
 > Use it only for interactive programs.
 
+### Frames — when the screen shows what was drawn
+
+Inside `>>|`, what a program draws (`>>`, `¶`, `>>!`, `>>~`) does not reach the screen as it
+is written. It is kept in a **frame**, and the frame is shown when the program waits:
+
+| The program | The frame is shown |
+|---|---|
+| `<<\|` or `<<\|?` | before the key is read |
+| `<<` | before the line is read |
+| `@~ n`, `@~ 0` included | before the pause |
+| leaves `>>\|` | however it leaves: at the end, by `@!` or by an error |
+
+So a whole screen appears at once, never half drawn. That includes a redraw that starts with
+`>>!`, which would otherwise flash the cleared screen first. A terminal that understands
+synchronized update (kitty, WezTerm, foot, iTerm2, Windows Terminal) paints the frame in one go.
+Any other terminal still receives it in a single write.
+
+**Show it now: `@~ 0`.** A program that draws and then computes without waiting, such as a
+game engine choosing its move, would show its screen only once the computing is over.
+`@~ 0` is a wait of no time, so it shows the frame:
+
+```zymbol
+>>| {
+    >>~ (1, 1) > "thinking…"
+    @~ 0                         // show it now: the search below waits for nothing
+    move = search(board)
+    >>~ (2, 1) > "played " move
+    <<| k
+}
+```
+
+A game loop needs nothing extra, because it waits on every turn (`<<|?` or `@~`). A frame that
+grows past 1 MiB without the program waiting is shown anyway. That limit guards memory and is
+not something a program should rely on.
+
+> Since v0.0.12. Before that, each `>>~` reached the terminal as a write of its own, so a
+> redraw could be seen while it was being drawn (GAP-ZYE-015 in `ZyEdit/HALLAZGOS.md`).
+
 ### Testing a full-screen program — `zymbol run --keys`
 
 A full-screen program can be run with no terminal at all, from a script of keys:
@@ -926,8 +1136,8 @@ A full-screen program can be run with no terminal at all, from a script of keys:
 zymbol run app.zy --keys app.keys
 ```
 
-`>>|` then draws on a virtual screen of 24 rows by 80 columns instead of taking
-over the terminal, `>>?` answers `(24, 80)`, `<<|` and `<<|?` read the keys from
+`>>|` then draws on a virtual screen of 24 rows by 80 columns (until a `RESIZE`
+step changes it) instead of taking over the terminal, `>>?` answers `(24, 80)`, `<<|` and `<<|?` read the keys from
 the file, `@~` does not wait, and when the block ends its **last frame** is
 written to the output as plain text — styles and colours dropped, columns as a
 terminal lays them out. So the screen can be held in a golden, and a test can
@@ -940,9 +1150,21 @@ The key file has one step per line (blank lines and `#` comments are ignored):
 | a single character | that character |
 | `SPACE` `ENTER` `ESC` `TAB` `BACKSPACE` | `' '`, `'\n'`, 27, `'\t'`, 127 — as a real keyboard gives them |
 | `UP` `DOWN` `LEFT` `RIGHT` | `↑` `↓` `←` `→` |
-| `CTRL+S` | the control character, 19 |
+| `HOME` `END` `PGUP` `PGDN` `DEL` `BACKTAB` | `⇱` `⇲` `⇞` `⇟` `⌦` `⇤` |
+| `F1` … `F12` | `①` … `⑫` |
+| `CTRL+S` | the control character, 19, with `m = 4` |
+| `SHIFT+RIGHT`, `ALT+x`, `CTRL+ALT+DEL` | the key with those modifiers in `m`. The prefixes go in any order, before any key |
 | `WAIT 10` | the next ten `<<|?` find no key — a running loop advances by polls, not by a clock |
 | `SHOW` | the current frame is written to the output — a menu the last frame no longer shows |
+| `RESIZE 10 30` | the window becomes 10 rows by 30 columns: the screen takes that size, `>>?` answers it, and `<<|` receives `'⤢'` |
+
+A frame with the cursor shown (`>>~ (row, col)`, above) ends with one more line
+that says where: `[cursor 1,6]`. A frame with the cursor hidden has no such
+line, which is every frame a program drew before v0.0.12.
+
+The names and prefixes give what a real keyboard gives, through the same rule:
+`SHIFT+A` and `A` are both `'A'` with `m = 0`, and `BACKTAB` and `SHIFT+TAB` are
+both `'⇤'` with `m = 1`.
 
 A blocking `<<|` with no key left is an error (`--keys: the key script ran out
 while the program waited for a key`): in a test, a program waiting for a key
@@ -1378,12 +1600,18 @@ a >= b    // greater than or equal
   ```
 
   No script is privileged: whatever ASCII digits do, every other script does.
-- **Lexicographic** when both sides are non-numeric text (`"abc" < "abd"` → `#1`).
+- **By code point** when two texts are not both numbers (`"abc" < "abd"` → `#1`,
+  `"Z" < "a"` → `#1`, `"10" < "1a"` → `#1`). Not by language: `Ё` (U+0401) goes
+  before `А` (U+0410), in every engine and on every machine.
 - **An error** when a number meets text that is not a number
   (`"abc" > 5` → *cannot compare string 'abc' with integer 5*), and its kind
   is `##Parse`: reading the text as a number is what failed.
 
 Chars compare by code point and Bools order `#0 < #1`.
+
+Mixed, the two readings of a text are not a total order: `"2" < "10"` (numbers),
+`"10" < "1a"` and `"1a" < "2"` (code points) is a cycle. That is why `$^+` and
+`$^-` do not sort by this rule — see [Sort](#sort).
 
 Equality is *not* part of this rule: `==` never coerces, so `"5" == 5` is `#0`
 in every engine, and so is `"५" == 5`.
@@ -2021,6 +2249,22 @@ i = 99
 
 @ i:0..10:3 { >> i " " }
 >> ¶    // → 0 3 6 9
+```
+
+### Arithmetic in the Ends
+
+Each end of a range, and its step, is a whole expression of arithmetic: `..` binds
+looser than `+ - * / ^`, so no parentheses are needed.
+
+```zymbol
+first = 1
+last = 4
+@ i:first + 1..last - 1 { >> i " " }
+>> ¶    // → 2 3
+
+n = 3
+@ i:0..n * 3:n - 1 { >> i " " }
+>> ¶    // → 0 2 4 6 8
 ```
 
 ### Reverse Range with Step
@@ -2853,12 +3097,40 @@ desc = arr$^-
 >> desc ¶   // → [9, 6, 5, 4, 3, 2, 1, 1]
 ```
 
-Works on strings too — lexicographic order:
+Works on texts and characters too — **by code point**, not by language: the same
+order in every engine and on every machine. Upper case goes before lower case, and
+`Ё` (U+0401) before `А` (U+0410):
 
 ```zymbol
 words = ["banana", "apple", "cherry", "date"]
 >> words$^+ ¶    // → [apple, banana, cherry, date]
 >> words$^- ¶    // → [date, cherry, banana, apple]
+>> ["b", "A", "a", "B"]$^+ ¶    // → [A, B, a, b]
+>> ['b', 'A', 'a']$^+ ¶         // → [A, a, b]
+```
+
+A text that is a number is still a text here: `$^+` does **not** use the numeric
+reading of `<`, because mixed with other texts that reading is not a total order
+(see [Comparison](#comparison)), and a sort over it would depend on the order its
+input came in. To order numbers, convert them first:
+
+```zymbol
+t = ["10", "9", "100"]
+>> t$^+ ¶                       // → [10, 100, 9]
+>> (t$> (s -> #|s|))$^+ ¶       // → [9, 10, 100]
+```
+
+The natural order exists between numbers (Int and Float together), between texts,
+between characters and between Bools. Anything else — arrays, tuples, dictionaries,
+or a `#[…]` that mixes kinds — is a `##Type` error, raised before anything moves,
+naming the first element and the first one that cannot meet it —
+*`$^+ cannot order Array and Array`*, with the guidance
+*`help: give the order with a comparator: $^ (a, b -> …)`* on the next line:
+
+```zymbol
+m = [[2, 0], [1, 5]]
+!? { >> m$^+ ¶ } :! ##Type { >> "refused" ¶ }   // → refused
+>> m$^ (a, b -> a[1] < b[1]) ¶                 // → [[1, 5], [2, 0]]
 ```
 
 **Custom comparator** — use `$^` (no `+`/`-`) with a two-argument lambda that returns
@@ -4026,7 +4298,7 @@ r6 = 7 |> (x -> x * factor)
 | `##Div` | Division by zero |
 | `##Index` | Index out of bounds |
 | `##Key` | Key not in a dictionary |
-| `##Range` | Outside the safe integer range — or a code that is no character, given to `##'` or read by `0x\|…\|` |
+| `##Range` | Outside the safe integer range — or a code that is no character, given to `0d\|n\|` or read by `0x\|…\|` |
 | `##Type` | Type mismatch |
 | `##Parse` | Data parsing failure — also a text read as a number that it is not: compared with one (`"a" < 10`), rounded, truncated or converted by base |
 | `##IO` | File / system operations |
@@ -4034,11 +4306,15 @@ r6 = 7 |> (x -> x * factor)
 | `##DB` | Database errors (`std/db`) |
 | `##Time` | A date that does not exist, an unknown zone or unit (`std/time`) |
 | `##Depth` | More than 10 000 calls active at once (v0.0.11) — a tail call does not count |
+| `##Memory` | The system would be left with less than its reserve of memory, or the program past its limit (v0.0.12) |
 | `##_` | Generic catch-all |
 
 `##Div` to `##Type` come from the operation that fails. `##Parse` to `##Time` are
 also the kinds of the soft error values the standard modules return, tested with
-`$!`. `##Depth` comes from the call that would go one past the limit. These are the twelve kinds an engine produces; the parser accepts any name
+`$!`. `##Depth` comes from the call that would go one past the limit. `##Memory` comes from
+the growth that would leave the system without its reserve — a `$*` whose size is known is
+refused before anything is built — or from the next call or turn of a loop after it
+([§1](#1-running-programs)). These are the thirteen kinds an engine produces; the parser accepts any name
 after `##`, and a name that is not one of them simply never matches.
 
 ```zymbol
@@ -4472,11 +4748,14 @@ the i18n pattern with no special handling:
 | `std/math` | `sqrt` `exp` `ln` `log` `pow` `abs` `ceil` `floor` `round` `min` `max` `sin` `cos` `tan` `asin` `acos` `atan` `atan2` `sinh` `cosh` `tanh` `sigmoid` · constants `PI`, `E` | v0.0.6 |
 | `std/random` | `entero` `rango` `peso_f64` · `semilla` (v0.0.11) | v0.0.6 |
 | `std/json` | `decode(text)` `decode_map(text, map)` `encode(value)` | v0.0.7 |
-| `std/io` | `read` `write` `append` `exists` `delete` `list` `mkdir` | v0.0.7 |
+| `std/io` | `read` `write` `append` `exists` `delete` `list` `mkdir` · `read_bytes` `write_bytes` `read_lines` `read_bytes_at` (v0.0.12) | v0.0.7 |
 | `std/net` | `get` `post` `post_json` `head` · `timeout` (v0.0.11) | v0.0.7 |
 | `std/db` | `connect` `disconnect` `exec` `query` `query_one` `query_value` `tx` `begin` `commit` `rollback` `savepoint` `release` `rollback_to` `exec_script` `table_exists` | v0.0.7 |
 | `std/term` | `width` `pad_left` `pad_right` `center` `truncate` | v0.0.8 |
 | `std/time` | `now` `today` `parts` `of` `format` `add` `diff` | v0.0.9 |
+| `std/text` | `upper` `lower` `fold` `graphemes` `utf8` `from_utf8` | v0.0.12 |
+| `std/bits` | `and` `or` `xor` `shl` `shr` `not` · `to_le` `to_be` `from_le` `from_be` `signed` | v0.0.12 |
+| `std/mem` | `available` `reserve` `used` `total` | v0.0.12 |
 
 **`std/random` — a seed repeats a run.** `entero(lo, hi)` is an Int in `[lo, hi]`,
 `rango(n)` one in `[0, n)`, `peso_f64()` a Float in `[-0.1, 0.1]`. Unseeded, a run draws a
@@ -4512,6 +4791,153 @@ right); `truncate` cuts to at most N columns without splitting a wide glyph.
 This is a **screen** metric. Operating on a string's *content* — split, slice, replace,
 repeat — stays in the language's symbols (`$/`, `$[..]`, `$~~`, `$*`); `std/term` never
 duplicates them.
+
+**`std/text` — upper case, lower case and case folding.** Case needs Unicode's tables, the
+way `width` needs its width tables, so it is a module and not a mark. The rules are
+Unicode's with no locale: a program answers the same on every machine, and in every engine,
+the playground's included.
+
+- `upper(s)` and `lower(s)` are the full mappings. They take a String or a Char and give a
+  String, whose length may change: `ß` upper-cases to `SS`. `lower` turns a capital sigma
+  into `ς` at the end of a word and into `σ` elsewhere.
+- `fold(s)` is for comparing, and keeps the length. Each code point becomes its simple
+  case folding, one code point for one, so a match found in the folded text is at the same
+  position in the original. It gives back a String for a String and a Char for a Char. `ß`
+  stays `ß` and so does not match `ss`.
+
+```zymbol
+<# std/text => tx
+>> tx::upper("straße") ¶                           // → STRASSE
+>> tx::lower("ТЕТРИС ΣΑΣ") ¶                        // → тетрис σας
+>> (tx::fold("Árbol") == tx::fold("áRBOL")) ¶       // → #1
+t = "Buscar en GRANDES textos"
+i = tx::fold(t) $?? tx::fold("grandes")
+>> i ¶                                             // → [11]
+```
+
+Anything that is not a String or a Char is a `##Type`. There is no title case and no
+locale-specific rule, such as the Turkish dotted `İ`: `upper("i")` is always `I`.
+
+**`graphemes(s)` — what a reader takes for one letter.** A `Char` is one code point, so
+`$#` counts code points: `é` written as `e` + U+0301 is 2, a flag is 2, a family joined by
+U+200D is 5. `graphemes` cuts a text into its extended grapheme clusters (Unicode's UAX
+#29) and gives them as an Array of Strings, one cluster each. Counting them is `$#` of the
+array, the third is `[3]`, and an editor moves and deletes over its elements.
+
+```zymbol
+<# std/text => tx
+bandera = "" |127466| |127480|                      // 🇪🇸, two code points
+texto = "a" bandera "b"
+g = tx::graphemes(texto)
+>> texto$# " " g$# ¶                               // → 4 3
+>> g[2] ¶                                          // → 🇪🇸
+```
+
+A Char gives an array of one. The clusters follow the same Unicode version as `std/term`'s
+`width` and `truncate`, so a cut and a measurement agree.
+
+**`utf8(s)` and `from_utf8(b)` — a text and its bytes, in memory.** `utf8` gives the bytes
+UTF-8 writes a String or a Char with, the same ones `io::write` would put in a file: a String
+of Chars from `0x00` to `0xFF`, one per byte, the form `io::read_bytes` gives. `from_utf8`
+reads such bytes back into the text they encode.
+
+```zymbol
+<# std/text => tx
+b = tx::utf8("こ🌕")
+>> b$# ¶                                           // → 7
+@ c:b { >> 0x|c| " " }                             // → 0xE3 0x81 0x93 0xF0 0x9F 0x8C 0x95
+>> ¶
+>> tx::from_utf8(b) ¶                              // → こ🌕
+```
+
+Bytes that are not UTF-8 come from outside the program, so `from_utf8` gives them back as a
+soft `##IO`, as `io::read` does for the same file, and counts how many were UTF-8 before the
+first that is not: `##IO(text::from_utf8: not UTF-8 after 2 valid bytes)`. Tested with `$!`,
+that is the whole of a Latin-1 fallback, because a byte is already the character of its own
+code:
+
+```zymbol
+<# std/text => tx
+leer(b) {
+    t = tx::from_utf8(b)
+    ? t$! { <~ b }                                 // not UTF-8: Latin-1, as it is
+    <~ t
+}
+>> leer("caf" |0xE9|) " " leer(tx::utf8("café")) ¶   // → café café
+```
+
+A Char past `0xFF` in what `from_utf8` is given is no byte, a `##Range`; anything that is not
+a String or a Char is a `##Type`. Since v0.0.12 (C-2 of `zymbol-design/CHARACTERS.md`):
+before, the only way from a text to its bytes was to write it to a file and read it back.
+
+> Since v0.0.12 (D-18). Before that, a program converted case by adding 32 to code
+> points one script at a time (GAP-ZYE-010 in `ZyEdit/HALLAZGOS.md`, GAP-TET-005 in
+> `ZyTetris/HALLAZGOS.md`).
+
+**`std/bits` — the bits of an integer, and words of several bytes.** An integer of Zymbol
+has no width: it goes from −(2⁵³ − 1) to 2⁵³ − 1, and an overflow is an error, not a wrap.
+So the bits are those of a **non-negative** integer, up to 2⁵³ − 1, and the two operations
+that need a width take one. A Char is its code, as `#|c|` reads it, so the byte literals
+go in as they are written.
+
+- `and(a, b)`, `or(a, b)`, `xor(a, b)` work bit by bit.
+- `shl(n, k)` and `shr(n, k)` shift by `k` places, `k` from 0. A `shl` past the range is
+  an overflow, as `*` past it is; a `shr` runs out to 0.
+- `not(n, w)` inverts the `w` low bits, `w` from 1 to 53: `not(0x0F, 8)` is 240.
+- `to_le(n, k)` and `to_be(n, k)` write `n` in `k` bytes, little or big end first: a
+  String of `k` Chars from `0x00` to `0xFF`, the form a buffer takes. `k` goes from 1 to 6.
+- `from_le(s)` and `from_be(s)` read the number those 1 to 6 bytes write.
+- `signed(n, w)` reads a `w`-bit word in two's complement: `signed(0xFF, 8)` is −1.
+
+```zymbol
+<# std/bits => b
+>> b::and(0xA5, 0x0F) " " b::or(0xA0, 0x05) " " b::xor(0xFF, 0x0F) ¶   // → 5 165 240
+>> b::shl(1, 4) " " b::shr(0xF0, 4) " " b::not(0x0F, 8) ¶              // → 16 15 240
+w = b::to_le(4660, 2)
+>> 0x|w[1]| " " 0x|w[2]| " " b::from_le(w) ¶                          // → 0x34 0x12 4660
+>> b::signed(0xFF, 8) " " b::signed(0x7F, 8) ¶                        // → -1 127
+```
+
+A negative operand, a width or a size outside its range, a number that does not fit, and
+a Char past `0xFF` in a word are `##Range`; an argument of the wrong type is a `##Type`.
+Six bytes is the widest word: seven could name a number past 2⁵³.
+
+> Since v0.0.12 (D-28; `zymbol-design/BYTES.md`, B-4 and B-5). Before that, bits were
+> arithmetic — `n / 2 ^ k % 2` — and `and` was a loop over eight of them.
+
+**`std/mem` — the memory a program has.** Four numbers, in bytes, read at the moment they
+are asked for — the ones the engine stops a program by ([§1](#1-running-programs)):
+
+- `available()` — what the system can still give this program: the RAM, the swap on disk if
+  the configuration counts it (if not, less what the system is paying with it), never more
+  than a container's limit or the program's own.
+- `reserve()` — what the system is never to be left without.
+- `used()` — what this program occupies, as the system sees it.
+- `total()` — the memory there is, never more than a limit set on the program.
+
+```zymbol
+<# std/mem => m
+>> (m::used() > 0) " " (m::available() <= m::total()) ¶   // → #1 #1
+```
+
+With them a program decides what to do before it is stopped, and after: wait, give
+something back, end something else.
+
+```text
+!? {
+    resultado = procesar(datos)
+} :! ##Memory {
+    >> "quedan " m::available() " bytes; la reserva es " m::reserve() ¶
+    <\ "pkill -f cache_temporal" \>
+    @~ 5000                                  // the next reading sees what was freed
+}
+```
+
+Reading `std/mem` is the effect `mem` (`zymbol check --effects`, `--deny mem`). In the
+browser a page cannot read the system's memory, and each function is a soft `##IO`; a text
+or a collection longer than the browser's engine allows is a `##Memory` there.
+
+> Since v0.0.12 (D-35; `zymbol-design/MEMORY_LIMITS.md` M-5).
 
 **`std/time` — the clock and the civil calendar.** Before v0.0.9 the only way to learn the
 date was to leave the language, `<\ "date +%F" \>`, which is absent on Windows, absent in a
@@ -4599,6 +5025,60 @@ mal = t::of(2026, 2, 30)
 `"local"` is the only part that asks the machine anything, and it is read **at the
 instant** rather than once, so a date in January and one in July get their own offsets.
 Where the zone cannot be determined it returns a soft error instead of guessing.
+
+**`std/io` — a file's bytes.** `read` gives a text and fails, softly, on a file that is not
+UTF-8: `##IO(stream did not contain valid UTF-8)`. `read_bytes(path)` reads any file: it gives
+a String with **one Char per byte**, from `0x00` to `0xFF`, and `write_bytes(path, bytes)`
+writes each Char back as that byte, so the round trip returns the file as it was (v0.0.12,
+D-22). There is no bytes type because none is needed: a byte is the Char of its code, the way
+the language already writes one — `0x01` is the byte Ctrl+A sends, `|n|` builds one from a
+number and `#|c|` reads it back. Everything a text does works on it: `$#` counts bytes, `b[i]`
+is one, `b[i] == 0xFF` compares it, `$?` finds a run of them. A Char past `0xFF` is no byte:
+`write_bytes` refuses it with a `##Range` and leaves the file alone.
+
+```zymbol
+<# std/io => io
+io::write_bytes("bad.txt", "bad " 0xFF 0xFE " utf8")
+>> io::read("bad.txt") ¶                 // → ##IO(stream did not contain valid UTF-8)
+b = io::read_bytes("bad.txt")
+>> b$# " " #|b[5]| " " (b[5] == 0xFF) ¶  // → 11 255 #1
+io::write_bytes("copy.txt", b)
+>> (io::read_bytes("copy.txt") == b) ¶   // → #1 — the same 11 bytes
+io::write("e.txt", "é")
+>> 0x|io::read_bytes("e.txt")[1]| ¶      // → 0xC3 — é is C3 A9 in UTF-8
+@ f:["bad.txt", "copy.txt", "e.txt"] { io::delete(f) }
+```
+
+**`std/io` — a file by parts (v0.0.12, D-36).** `read` and `read_bytes` hold the whole file
+at once; a file larger than the program may have is a `##Memory` that `!?` catches, raised
+before anything is read. To go through a file of any size, `read_lines(path, from, count)`
+reads up to `count` lines starting at the byte `from` and answers with a tuple `(lines,
+next)`: the lines, each without its `\n` or `\r\n`, and the byte the next line starts at —
+`-1` once the file has ended. `read_bytes_at(path, from, count)` does the same with bytes, one
+Char each, as `read_bytes`. Nothing stays open between two calls: the position is a number the
+program keeps, so what a call holds is bounded by its `count`, and a program that stops half
+way leaves nothing to close. A position counts bytes, not characters; one the function
+returned is always the start of a line. A last line with no `\n` is a line, and a final `\n`
+leaves no empty line after it — unlike `$/ "\n"`. A line that is not UTF-8 is the soft `##IO`
+of `read`; a position under 0 or a count under 1 is a `##Range`.
+
+```zymbol
+<# std/io => io
+io::write("data.csv", "a,1\nb,2\nc,3\n")
+(lines, next) = io::read_lines("data.csv", 0, 2)
+>> lines " " next ¶                      // → [a,1, b,2] 8
+(lines, next) = io::read_lines("data.csv", next, 2)
+>> lines " " next ¶                      // → [c,3] -1
+
+// The loop for a file of any size: here two lines at a time.
+total = 0
+from = 0
+@ { (lines, from) = io::read_lines("data.csv", from, 2)
+    @ l:lines { total = total + #|(l $/ ',')[2]| }
+    ? from < 0 { @! } }
+>> total ¶                               // → 6
+io::delete("data.csv")
+```
 
 **Error convention.** Type/arity mistakes raise a hard `RuntimeError` (the program is
 malformed). Recoverable environmental failures — file not found, network timeout, malformed
@@ -4798,6 +5278,7 @@ Anything that cannot be resolved statically becomes a **warning, not a failure**
 | `W009` | `std/db` imported — never packaged (the stdlib is synthetic), but it needs an ODBC driver at run time |
 | `W010` | The archive exceeds the recommended size ceiling |
 | `W011` | The same file was reached through two different lexical paths |
+| `W012` | `zyp.toml` has a key the manifest does not define — left out of `zyp.json` (the description is `desc`, not `description`) |
 
 The one **hard error** is a `[[script]]` that turns out to be a module file: a package whose
 entry point can't run isn't permissive, it's broken.
@@ -4948,51 +5429,24 @@ t0 = #!0|19.9|
 
 ### Type Conversion Casts
 
-Three prefix operators convert between Int and Float, and a fourth turns a
-code point into its character:
+Three prefix operators convert between Int and Float:
 
 | Operator | Name | Behaviour |
 |----------|------|-----------|
 | `##.expr` | ToFloat | Converts Int or Float to Float |
 | `###expr` | ToIntRound | Converts Float to Int, rounding (half away from zero) |
-| `##!expr` | ToIntTrunc | Converts Float to Int truncating toward zero; a `Char` to its code point |
-| `##'expr` | ToChar | Converts an Int code point to its `Char`; a `Char` stays itself |
+| `##!expr` | ToIntTrunc | Converts Float to Int truncating toward zero |
 
 > **Convention**: `##.` mirrors `#.N` (round/decimal), `##!` mirrors `#!N` (truncate).
 > `###` is a dedicated rounding cast with no decimal-precision argument.
 
-`##!` also accepts a `Char`, giving its Unicode code point — the only direct Char→Int
-route, and the way to classify a character by range (`Char` is otherwise neither
-comparable nor castable):
+None of the three takes a character. A character's code is `#|c|` and a code's character
+is `|n|` ([Base Literals and Conversions](#base-literals-and-conversions)): `#|'A'|` is `65`
+and `|65|` is `'A'`.
 
-```zymbol
->> ##!'A' ¶      // → 65
->> ##!'あ' ¶     // → 12354
-c = 'M'
-p = ##!c
-? p >= 65 && p <= 90 { >> "upper" ¶ }   // → upper
-```
-
-`##'` is the way back: an Int code point becomes the character with that code,
-computed at run time where a base literal (`0x41`) can only be written. Only an
-Int is a code — a Float, even a whole one, is a `##Type` error (write `##'###f`
-to round first) — and a code with no character, past `0x10FFFF`, a surrogate
-(`0xD800`–`0xDFFF`) or below 0, is a `##Range` error. Like its siblings it fails
-when it runs, and its operand is a postfix expression: `##'n#?` is `##'(n#?)`.
-
-```zymbol
->> ##'65 ¶               // → A
->> ##'(##!'a' + 1) ¶     // → b
-n = 12354
-c = ##'n
->> c ¶                   // → あ
->> ##!c ¶                // → 12354
-!? {
-    >> ##'1114112 ¶
-} :! ##Range {
-    >> "no character" ¶  // → no character
-}
-```
+> **Removed in v0.0.12** (D-24): `##'n`, the cast from a code to its character, and `##!`
+> on a `Char`. Both are refused before the program runs, with a line that names `|n|` and
+> `#|c|` (D-25).
 
 ```zymbol
 i = 42
@@ -5111,18 +5565,60 @@ c = 0o101       // octal → 'A'
 d = 0d65        // explicit decimal → 'A'
 e = 0xFF        // beyond ASCII, still a Char: 'ÿ'
 
->> a ¶    // → A
->> b ¶    // → A
->> e ¶    // → ÿ
->> ##!e ¶ // → 255
+>> a ¶       // → A
+>> b ¶       // → A
+>> e ¶       // → ÿ
+>> #|e| ¶   // → 255
 
-// Convert expression to base string
-hex = 0x|255|    // Int → hex string → "0x00FF"
-bin = 0b|65|     // Int → binary string → "0b1000001"
-oct = 0o|8|      // Int → octal string → "0o10"
-dec = 0d|255|    // Int → decimal string → "0d0255"
-neg = 0x|(0 - 255)|  // a negative one: the sign in front → "-0x00FF" (v0.0.11)
+// Three doors, one per result (D-25): a base gives the text in that base,
+// the bare bars |…| give the character, and #|…| gives the number
+caracter = 'A'
+numero = 65
+>> 0x|caracter| " " 0d|caracter| " " 0o|caracter| " " 0b|caracter| ¶   // → 0x41 0d65 0o101 0b01000001
+>> 0d|numero| " " 0d|"0b01000001"| " " 0d|0o101| ¶                    // → 0d65 0d65 0d65
+elemento = 0d|caracter|
+>> |elemento| " " |numero| " " |"0d{numero}"| " " |"0x41"| ¶           // → A A A A
+>> #|caracter| " " #|elemento| " " #|"0x41"| ¶                        // → 65 65 65
+>> |#|'a'| + 1| ¶                                                     // → b
+!? {
+    >> |1114112| ¶
+} :! ##Range {
+    >> "no character" ¶                                               // → no character
+}
+hex = 0x|255|    // Int → hex string → "0xFF"
+oct = 0o|8|      // Int → octal string → "0o010"
+neg = 0x|(0 - 255)|  // a negative one: the sign in front → "-0xFF" (v0.0.11)
+>> 0x|0| " " 0x|'€'| " " 0b|256| ¶                 // → 0x00 0x20AC 0b100000000
 ```
+
+**Three doors** (v0.0.12, D-25). A number has no base: a base is a way of writing it. So
+each prefix gives *the text in that base* — `0x|'A'|` is `"0x41"` and `0d|'A'|` is
+`"0d65"` — and the two other results have doors of their own: the bare bars `|…|` give the
+character, and `#|…|` gives the number. All three take a Char, an Int, or a text written in
+any base: the text may carry a sign and any of the four prefixes, so `0d|"0b01000001"|`,
+`|"0x41"|` and `#|"0x41"|` read it in binary or hexadecimal whatever door they go through.
+Without a prefix, the digits are read in the base of the door — `0x|"41"|` is `"0x41"` —
+and in decimal for `|…|` and `#|…|`. A character is a number, its code: `#|'7'|` is `55`;
+the value of a digit is the text's reading, `#|"{c}"|`, in any of the 69 scripts.
+
+For `|…|`, only a Char, an Int or a text is a code — a Float, even a whole one, is a
+`##Type` error — and a code with no character, past `0x10FFFF`, a surrogate
+(`0xD800`–`0xDFFF`) or below 0, is a `##Range` error. A text in a base whose number is past
+the integer range is a `##Range` error too, and digits that are not of the base a `##Parse`.
+
+Two bars together are one token, `||`: write `|(#|c| + 1)|`, or a name in between, when one
+door goes inside another and the inner one would close against the outer.
+
+The doors replaced `##'n` and `##!c`, removed in v0.0.12 (D-24). For a day of v0.0.12 the
+decimal was the one base whose result was not text — `0d|'A'|` was `65` — which is what D-25
+undid: the four bases now answer the same kind of thing.
+
+**Never fewer digits than a byte** (v0.0.12, D-23). The elements in hexadecimal, octal and
+binary are texts, and a Char or an Int written in them takes at least the digits of `0xFF`
+in that base — `0x00`…`0xFF`, `0o000`…`0o377`, `0b00000000`…`0b11111111` — so the 256 bytes
+line up in a column; a larger value takes the digits it needs. These are the forms a byte's
+literal already takes, and `|t|` reads any of them back as the Char. Until v0.0.11 `0x`
+and `0d` were padded to four, the width of a code point, and `0b` and `0o` not at all.
 
 ---
 

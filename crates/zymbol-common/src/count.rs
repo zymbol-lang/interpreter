@@ -28,11 +28,25 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+/// What the allocator touches on every request, in one thread-local: the two
+/// counters, and the count of bytes at which the memory guard reads the system
+/// next (D-35). Three separate thread-locals cost the tree-walker 2 % of its
+/// instructions (callgrind, 2026-12-15); one block of three cells costs what
+/// the counters alone did.
+struct Alloc {
+    allocs: Cell<u64>,
+    bytes:  Cell<u64>,
+    next:   Cell<u64>,
+}
+
 thread_local! {
     static STEPS:  Cell<u64> = const { Cell::new(0) };
     static CALLS:  Cell<u64> = const { Cell::new(0) };
-    static ALLOCS: Cell<u64> = const { Cell::new(0) };
-    static BYTES:  Cell<u64> = const { Cell::new(0) };
+    static ALLOC:  Alloc = const { Alloc {
+        allocs: Cell::new(0),
+        bytes:  Cell::new(0),
+        next:   Cell::new(crate::memory::STEP),
+    } };
     static COPIED: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -44,12 +58,26 @@ pub fn step() { STEPS.with(|c| c.set(c.get().wrapping_add(1))) }
 #[inline(always)]
 pub fn call() { CALLS.with(|c| c.set(c.get().wrapping_add(1))) }
 
-/// One request to the allocator, of `bytes` bytes.
+/// One request to the allocator, of `bytes` bytes. `true` when the memory
+/// guard is due to read the system again: every `memory::STEP` bytes asked for,
+/// and on any single request of that size or more.
 #[inline(always)]
-pub fn alloc(bytes: usize) {
+pub fn alloc(bytes: usize) -> bool {
     // `try_with`: the allocator also runs while a thread is being torn down.
-    let _ = ALLOCS.try_with(|c| c.set(c.get().wrapping_add(1)));
-    let _ = BYTES.try_with(|c| c.set(c.get().wrapping_add(bytes as u64)));
+    ALLOC
+        .try_with(|a| {
+            a.allocs.set(a.allocs.get().wrapping_add(1));
+            let total = a.bytes.get().wrapping_add(bytes as u64);
+            a.bytes.set(total);
+            total >= a.next.get()
+        })
+        .unwrap_or(false)
+}
+
+/// The memory guard has read the system: the next reading is `step` bytes on.
+#[inline]
+pub fn next_reading_in(step: u64) {
+    let _ = ALLOC.try_with(|a| a.next.set(a.bytes.get().saturating_add(step)));
 }
 
 /// `n` elements duplicated because the collection being written was shared.
@@ -62,7 +90,7 @@ pub fn copied(n: usize) { COPIED.with(|c| c.set(c.get().wrapping_add(n as u64)))
 /// clone is the cost this module exists to see. Every site of the engines that
 /// writes a collection goes through here instead of calling it directly.
 #[inline]
-pub fn make_mut<T: Clone>(rc: &mut Rc<Vec<T>>) -> &mut Vec<T> {
+pub fn make_mut<T: Clone + crate::Nest>(rc: &mut Rc<crate::Items<T>>) -> &mut crate::Items<T> {
     if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
         copied(rc.len());
     }
@@ -72,7 +100,7 @@ pub fn make_mut<T: Clone>(rc: &mut Rc<Vec<T>>) -> &mut Vec<T> {
 /// `make_mut` for a dictionary, counted the same way: a write to one with
 /// another owner copies every pair.
 #[inline]
-pub fn make_mut_dict<V: Clone>(rc: &mut Rc<crate::Dict<V>>) -> &mut crate::Dict<V> {
+pub fn make_mut_dict<V: Clone + crate::Nest>(rc: &mut Rc<crate::Dict<V>>) -> &mut crate::Dict<V> {
     if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
         copied(rc.len());
     }
@@ -128,8 +156,8 @@ pub fn now() -> Counts {
     Counts {
         steps:  STEPS.with(Cell::get),
         calls:  CALLS.with(Cell::get),
-        allocs: ALLOCS.with(Cell::get),
-        bytes:  BYTES.with(Cell::get),
+        allocs: ALLOC.with(|a| a.allocs.get()),
+        bytes:  ALLOC.with(|a| a.bytes.get()),
         copied: COPIED.with(Cell::get),
     }
 }
@@ -137,24 +165,39 @@ pub fn now() -> Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Items, Nest};
+
+    /// An element that never holds a collection.
+    #[derive(Clone, Debug, PartialEq)]
+    struct N(i64);
+    impl Nest for N {
+        fn owns_nest(&self) -> bool {
+            false
+        }
+        fn take_nested(&mut self, _: &mut Vec<N>) {}
+    }
+
+    fn items(v: &[i64]) -> Items<N> {
+        v.iter().map(|&n| N(n)).collect()
+    }
 
     #[test]
     fn a_sole_owner_is_written_in_place_and_copies_nothing() {
         let before = now();
-        let mut a = Rc::new(vec![1, 2, 3]);
-        make_mut(&mut a).push(4);
+        let mut a = Rc::new(items(&[1, 2, 3]));
+        make_mut(&mut a).push(N(4));
         assert_eq!(now().since(&before).copied, 0);
-        assert_eq!(*a, vec![1, 2, 3, 4]);
+        assert_eq!(*a, items(&[1, 2, 3, 4]));
     }
 
     #[test]
     fn a_shared_collection_is_copied_and_every_element_counts() {
         let before = now();
-        let mut a = Rc::new(vec![1, 2, 3]);
+        let mut a = Rc::new(items(&[1, 2, 3]));
         let b = Rc::clone(&a);
-        make_mut(&mut a).push(4);
+        make_mut(&mut a).push(N(4));
         assert_eq!(now().since(&before).copied, 3);
-        assert_eq!(*b, vec![1, 2, 3]);
+        assert_eq!(*b, items(&[1, 2, 3]));
     }
 
     #[test]

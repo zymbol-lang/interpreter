@@ -322,22 +322,43 @@ impl Parser {
         Ok(Statement::ClearScreen(ClearScreen::new(span)))
     }
 
-    /// Parse key input: <<| var (blocking) or <<|? var (non-blocking)
+    /// Parse key input: <<| var (blocking) or <<|? var (non-blocking), with an
+    /// optional second variable for the modifiers: <<| var, mods (D-14)
     pub(crate) fn parse_key_input(&mut self, blocking: bool) -> Result<Statement, Diagnostic> {
         let start_span = self.advance().span; // consume <<| or <<|?
+        let syntax = if blocking { "syntax: <<| var  or  <<| var, mods" } else { "syntax: <<|? var  or  <<|? var, mods" };
         let var_token = self.peek().clone();
         let variable = match &var_token.kind {
             TokenKind::Ident(name) => { self.advance(); name.clone() }
             _ => return Err(Diagnostic::error("expected variable name after key input operator")
                 .with_span(var_token.span)
-                .with_help(if blocking { "syntax: <<| var" } else { "syntax: <<|? var" })),
+                .with_help(syntax)),
         };
-        let span = start_span.to(&var_token.span);
-        Ok(Statement::KeyInput(KeyInput::new(variable, blocking, span)))
+        if !matches!(self.peek().kind, TokenKind::Comma) {
+            let span = start_span.to(&var_token.span);
+            return Ok(Statement::KeyInput(KeyInput::new(variable, blocking, span)));
+        }
+        self.advance(); // consume ,
+        let mods_token = self.peek().clone();
+        let modifiers = match &mods_token.kind {
+            TokenKind::Ident(name) => { self.advance(); name.clone() }
+            _ => return Err(Diagnostic::error("expected the modifiers' variable name after ','")
+                .with_span(mods_token.span)
+                .with_help(syntax)),
+        };
+        if modifiers == variable {
+            return Err(Diagnostic::error(format!(
+                "'{}' cannot receive both the key and its modifiers", variable))
+                .with_span(mods_token.span)
+                .with_help(syntax));
+        }
+        let span = start_span.to(&mods_token.span);
+        Ok(Statement::KeyInput(KeyInput::with_modifiers(variable, modifiers, blocking, span)))
     }
 
     /// Parse positioned output: >>~ (fila, col, BKS, fg, bg) > items
     /// Sparse inline: >>~(,,,15,0)> — commas as position markers, empty slot = absent
+    /// With no `>`: >>~ (fila, col) — the terminal's cursor (D-16)
     pub(crate) fn parse_output_pos(&mut self) -> Result<Statement, Diagnostic> {
         let start_span = self.advance().span; // consume >>~
 
@@ -357,9 +378,18 @@ impl Parser {
 
         let gt = self.peek().clone();
         if !matches!(gt.kind, TokenKind::Gt) {
-            return Err(Diagnostic::error("expected '>' after >>~ position")
-                .with_span(gt.span)
-                .with_help("syntax: >>~ (fila, col) > items"));
+            // Nothing to print: `>>~ (row, col)` shows the terminal's cursor
+            // there, and `>>~ (0, 0)` hides it (D-16, DIS-ZYE-004). A place is
+            // all it takes — a style or a colour has nothing to apply to.
+            let span = start_span.to(&self.last_consumed_span());
+            if parenthesized && (slots.len() != 2 || slots.iter().any(|s| s.is_none())) {
+                return Err(Diagnostic::error(
+                    "a cursor is placed by a row and a column only: >>~ (row, col)",
+                )
+                .with_span(span)
+                .with_help("to print, add '>' and what to print: >>~ (fila, col [, BKS [, fg [, bg]]]) > items"));
+            }
+            return Ok(Statement::OutputPos(OutputPos::cursor(slots, parenthesized, span)));
         }
         let gt_span = self.advance().span; // consume >
         let items = self.parse_output_items_same_line(gt_span.start.line)?;

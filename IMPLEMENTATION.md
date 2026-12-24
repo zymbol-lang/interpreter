@@ -114,6 +114,8 @@ The authoritative formal grammar is in [`zymbol-lang.ebnf`](zymbol-lang.ebnf) an
 | `std/random` seed `random::semilla(n)` | ✅ | ✅ | v0.0.11 — the same seed gives the same sequence in all three engines (AGENTIC.md G8) |
 | `std/net` time limit (`net::get(url, [], s)`, `net::timeout(s)`) | ✅ | ✅ | v0.0.11 — per request, and the process's own; `0` is none (ZethyCLI G1) |
 | Call depth limit `##Depth` | ✅ | ✅ | v0.0.11 — more than 10 000 active calls is a catchable error; a tail call does not count (GLB-133) |
+| Memory limit `##Memory`, `--max-memory`, `/etc/zymbol/zymbol.toml` | ✅ | ✅ | v0.0.12 — read live by the allocator (`zymbol_common::memory`, readers in `zymbol-host::memory`); checked at calls and loop turns (D-35) |
+| `std/mem` | ✅ | ✅ | v0.0.12 — `available`/`reserve`/`used`/`total`; builtin ids 1000–1003; effect `mem` (D-35) |
 | `std/term` (terminal display metrics) | ✅ | ✅ | v0.0.8 — `width`/`pad_*`/`center`/`truncate`; columns via `unicode-width`; builtin ids 600–604 |
 | Static undefined-function detection at `check` time | ✅ | — | v0.0.7 — semantic phase (`zymbol-semantic/type_check.rs`) |
 | Static argument-count check, all call forms | ✅ | — | v0.0.8 — `f()`, `alias::f()` and `std::f()` alike, fatal before execution; arity table from `zymbol-semantic/call_arity.rs` (REFERENCE.md L28) |
@@ -372,10 +374,10 @@ export_item =
 statement =
     output_stmt              (* >> *)
   | tui_block_stmt           (* >>| { } *)
-  | output_pos_stmt          (* >>~ (...) > items *)
+  | output_pos_stmt          (* >>~ (...) > items, or >>~ (row, col): the cursor *)
   | clear_screen_stmt        (* >>! *)
   | input_stmt               (* << var  or  << #|var| *)
-  | key_input_stmt           (* <<| var  or  <<|? var *)
+  | key_input_stmt           (* <<| var  or  <<|? var, + optional ", mods" *)
   | cli_args_capture         (* >< var *)
   | if_stmt                  (* ? cond { } *)
   | match_stmt               (* ?? expr { } *)
@@ -470,9 +472,13 @@ tui_block_stmt = ">>|" , block ;
   The position is a sparse tuple of up to 5 optional slots.
   Absent slots are indicated by bare commas.  Items follow  > .
   Alternative form: >>~ variable > items  (variable must eval to a dense tuple).
+  With no  >  it is the cursor (D-16, v0.0.12): nothing is printed and the
+  terminal's cursor is shown at (row, col), or hidden by (0, 0). Exactly two
+  slots, both written; a variable must eval to a tuple of two Ints.
 *)
 output_pos_stmt =
     ">>~" , ( sparse_pos_tuple | identifier ) , ">" , { output_item }
+  | ">>~" , ( "(" , expression , "," , expression , ")" | identifier )
   ;
 
 sparse_pos_tuple =
@@ -524,10 +530,12 @@ prompt_string = string_literal | interpolated_string ;
 (*
   Key input: captures a single keypress.
   <<|   blocking  — waits until a key is pressed.
-  <<|?  non-blocking — returns immediately with "" if no key is queued.
+  <<|?  non-blocking — returns immediately with '\0' if no key is queued.
+  The optional second identifier receives the modifiers held, as an Int:
+  Shift = 1, Alt = 2, Ctrl = 4 (D-14). It must differ from the first.
 *)
 key_input_stmt =
-    ( "<<|" | "<<|?" ) , identifier
+    ( "<<|" | "<<|?" ) , identifier , [ "," , identifier ]
   ;
 
 (*
@@ -959,10 +967,11 @@ juxtapose_token =
     2.  Logical OR     ||
     3.  Logical AND    &&
     4.  Comparison     ==  <>  <  >  <=  >=
-    5.  Addition       +  -
-    6.  Multiplication *  /  %
-    7.  Power          ^   (right-associative)
-    8.  Range          ..  (and ..  :step)
+    5.  Range          ..  (and ..  :step; each part an addition —
+                                    BUG-ZYE-009, 2026-12-07)
+    6.  Addition       +  -
+    7.  Multiplication *  /  %
+    8.  Power          ^   (right-associative)
     9.  Unary          !  -  +   (applies to the operand WITH its postfix:
                                     -v[1] is -(v[1]) — GLB-145, 2026-10-21)
     10. Postfix        []  .  ()  $ops  #ops  ::
@@ -990,9 +999,25 @@ logic_and_expr =
   ;
 
 comparison_expr =
-    addition_expr
-  | comparison_expr , ( "==" | "<>" | "<" | ">" | "<=" | ">=" ) , addition_expr
+    range_expr
+  | comparison_expr , ( "==" | "<>" | "<" | ">" | "<=" | ">=" ) , range_expr
   ;
+
+(*
+  Range expression: start..end  or  start..end:step
+  `..` binds looser than arithmetic and tighter than comparison: each of the
+  three parts is an addition, so  @ i:r1 + 1..r2 - 1  runs from r1 + 1 to
+  r2 - 1 (BUG-ZYE-009, decided by the author on 2026-12-07). Until then the
+  parts were postfix expressions, and the two Rust parsers read that loop as
+  r1 + (1..r2) - 1 and refused it; the browser engine read it as written.
+  A range is still only an iterable (D4): anywhere but the head of a for-each
+  loop it is refused, "ranges can only be used in for-each loops".
+*)
+range_expr =
+    addition_expr
+  | addition_expr , ".." , addition_expr , [ ":" , addition_expr ]
+  ;
+
 
 addition_expr =
     mul_expr
@@ -1009,18 +1034,8 @@ mul_expr =
 
 (*  Power is right-associative: 2^3^4 = 2^(3^4)  *)
 power_expr =
-    range_expr
-  | range_expr , "^" , power_expr
-  ;
-
-(*
-  Range expression: start..end  or  start..end:step
-  Both endpoints are parsed at postfix level.
-  Valid wherever a full expression is valid.
-*)
-range_expr =
     postfix_expr
-  | postfix_expr , ".." , postfix_expr , [ ":" , postfix_expr ]
+  | postfix_expr , "^" , power_expr
   ;
 
 (*
@@ -1184,16 +1199,16 @@ data_prefix =
     "##." , postfix_expr                   (* cast to Float *)
   | "###" , postfix_expr                   (* cast to Int  (round) *)
   | "##!" , postfix_expr                   (* cast to Int  (truncate) *)
-  | "##'" , postfix_expr                   (* cast to Char: an Int code point  (v0.0.10) *)
   ;
 
 (*
-  ##'expr  (GLB-109, v0.0.10) turns an Int code point into its Char:  ##'65  is
-  'A' and  ##'(64 + 1)  is too.  Like its three siblings it refuses nothing
-  statically: a Float is a ##Type and a code with no character a ##Range, both
-  at run time.  The same mark after  <<  is the typed-input form (one character
-  read from the keyboard); the two are told apart by where they stand.
-  Probe:  >> ##'(64 + 1) ##'65 ¶   → AA   (all three engines, 2026-10-11)
+  ##'expr  (GLB-109, v0.0.10) turned an Int code point into its Char.  REMOVED
+  in v0.0.12 (D-24), with  ##!  on a Char: a code becomes its character with
+  |n|  and a character its code with  #|c|  (D-25, base_conversion below).
+  Both are refused before the program
+  runs, with a help line that names it.  The mark after  <<  is still the
+  typed-input form — one character read from the keyboard.
+  Probe:  >> ##'65 ¶   → error: the cast '##'' does not exist  (four engines, 2026-11-24)
 *)
 
 (*
@@ -1220,9 +1235,12 @@ data_postfix =
   is NOT a maximum value.  They are the two number FORMATS.
 
     #|expr|          numeric eval / cast — parses text to Int/Float.  Reads a
-                     digit in ANY of the 69 supported scripts, and a Char too
-                     (v0.0.9): #|'७'| is 7.  Fail-safe: returns its input
-                     unchanged when it cannot convert.
+                     digit in ANY of the 69 supported scripts, and a text with a
+                     base prefix: #|"0x41"| is 65.  A Char is its code (D-25,
+                     v0.0.12): #|'A'| is 65 and #|'7'| is 55 — the digit's value
+                     is the text's, #|"{c}"| (from v0.0.9 to D-25 #|'७'| was 7).
+                     Fail-safe: returns its input unchanged when it cannot
+                     convert.
     #,|12345.678|    → 12,345.678     thousands separators
     #^|12345.678|    → 1.2345678e4    scientific notation
     #.2|x|           → round to 2 decimals
@@ -1238,6 +1256,35 @@ data_wrapped_expr =
   | "#^|" , expr , "|"                   (* scientific notation *)
   | "#." , integer_literal , "|" , expr , "|"  (* round to N decimals: #.N|expr| *)
   | "#!" , integer_literal , "|" , expr , "|"  (* truncate to N decimals: #!N|expr| *)
+  | base_conversion
+  ;
+
+(*
+  Base conversion — no rule in this file until 2026-11-24, though every engine
+  has parsed it since v0.0.4.  Three doors, one per result (D-25, decided by
+  the author 2026-11-24): a base gives the TEXT in that base, the bare bars
+  give the CHARACTER, and  #|…|  (above) gives the NUMBER.
+
+    operand            0x|…|    0d|…|    0o|…|    0b|…|          |…|
+    Char 'A'           "0x41"   "0d65"   "0o101"  "0b01000001"    'A'
+    Int 65             "0x41"   "0d65"   "0o101"  "0b01000001"    'A'
+    Text "0b01000001"  "0x41"   "0d65"   "0o101"  "0b01000001"    'A'
+    Text "41"          "0x41"   "0d41"   "0o041"  ##Parse         ')'
+
+  A text may carry a sign and any of the four prefixes; without one it is read
+  in the base of the door, or in decimal for the bare bars.  The texts never
+  have fewer digits than a byte takes in that base (D-23): 0x00, 0o000,
+  0b00000000; the decimal is unpadded, and a negative one has its sign in front.
+  A code with no character is ##Range; a text past the integer range is
+  ##Range; digits not of the base are ##Parse; a Float or a Bool is ##Type.
+  Two bars together lex as  ||  — write  |(#|c| + 1)|.  Outside every other
+  pair of bars,  |…|  opens an operand after a value on the same line, so
+  s = "a" |66|  is "aB"; inside one, a  |  closes it.
+  Probe:  >> 0d|'A'| |65| #|'A'| ¶   → 0d65A65  (four engines, 2026-11-24)
+*)
+base_conversion =
+    ( "0x" | "0o" | "0b" | "0d" ) , "|" , expr , "|"   (* the text in that base *)
+  | "|" , expr , "|"                                    (* the character (D-25) *)
   ;
 
 (*
@@ -1255,7 +1302,7 @@ base_literal =
   A base literal in the ASCII range is a CHARACTER literal, not an Int:
   0d65 == 'A'  is #1  and  0d65 == 65  is #0 .  All four bases spell the same
   character — 0d27, 0x1b, 0o33, 0b11011 are ESC.  This is the written form of
-  what  ##!'c'  reads back (a Char's code point).
+  what  |n|  builds from a code, and  #|c|  reads back (D-25).
 *)
 
 (*
@@ -1491,21 +1538,20 @@ unit_literal = "##_" ;
 
 (*
   String literal: delimited by double quotes.
-  Escape sequences: \n  \t  \r  \"  \\  \{  \}
-  There is NO \u{hex} escape sequence.                           [D10]
+  Escape sequences, the same for a String and a Char (D-30):
+    \n  \t  \r  \0  \\  \'  \"  \{  \}
+  Any other backslash is an error before the program runs: it used to be
+  kept without its backslash, so  "\s"  reached grep as  s .  An escape is
+  never a way to write a character — there is NO \u{hex} and no \x [D10]:
+  a character is typed as it is, or written by its code ( 0x3053 ,  |n| ).
   \{  and  \}  are replaced by sentinel bytes to escape interpolation braces.
 *)
 string_literal = '"' , { string_char } , '"' ;
 string_char =
     (* any Unicode character except  "  and  \ *)
-  | "\\n"
-  | "\\t"
-  | "\\r"
-  | '\\"'
-  | "\\\\"
-  | "\\{"
-  | "\\}"
+  | escape
   ;
+escape = "\\n" | "\\t" | "\\r" | "\\0" | "\\\\" | "\\'" | '\\"' | "\\{" | "\\}" ;
 
 (*
   Interpolated string: a string with  {variable}  substitutions.
@@ -1519,12 +1565,10 @@ interpolated_part =
 
 (*
   Char literal: delimited by single quotes, exactly one grapheme cluster.
-  Escape sequences: \n  \t  \r  \'  \\  \0
-  There is no \u{hex} escape for chars either.
+  Escape sequences: the String's  escape , all of them and nothing else (D-30).
 *)
-char_literal = "'" , ( char_char | char_escape ) , "'" ;
+char_literal = "'" , ( char_char | escape ) , "'" ;
 char_char    = (* any Unicode grapheme cluster except  '  and  \ *) ;
-char_escape  = "\\n" | "\\t" | "\\r" | "\\'" | "\\\\" | "\\0" ;
 
 (*
   Integer literal: decimal digits.  Underscores are allowed as separators.

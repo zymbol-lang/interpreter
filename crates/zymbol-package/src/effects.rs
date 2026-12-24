@@ -27,6 +27,8 @@ pub enum Effect {
     Db,
     Time,
     Random,
+    /// `std/mem`: what the memory of the system is, read live (D-35).
+    Mem,
     Shell,
     Sub,
     Stdin,
@@ -34,12 +36,13 @@ pub enum Effect {
 }
 
 impl Effect {
-    pub const ALL: [Effect; 9] = [
+    pub const ALL: [Effect; 10] = [
         Effect::Io,
         Effect::Net,
         Effect::Db,
         Effect::Time,
         Effect::Random,
+        Effect::Mem,
         Effect::Shell,
         Effect::Sub,
         Effect::Stdin,
@@ -54,6 +57,7 @@ impl Effect {
             Effect::Db => "db",
             Effect::Time => "time",
             Effect::Random => "random",
+            Effect::Mem => "mem",
             Effect::Shell => "shell",
             Effect::Sub => "sub",
             Effect::Stdin => "stdin",
@@ -69,6 +73,7 @@ impl Effect {
             Effect::Db => "<# std/db",
             Effect::Time => "<# std/time",
             Effect::Random => "<# std/random",
+            Effect::Mem => "<# std/mem",
             Effect::Shell => "<\\ … \\>",
             Effect::Sub => "</ … />",
             Effect::Stdin => "<<",
@@ -89,6 +94,7 @@ impl Effect {
             "std/db" => Some(Effect::Db),
             "std/time" => Some(Effect::Time),
             "std/random" => Some(Effect::Random),
+            "std/mem" => Some(Effect::Mem),
             _ => None,
         }
     }

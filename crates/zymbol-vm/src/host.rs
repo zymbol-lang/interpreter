@@ -54,9 +54,11 @@ pub trait Terminal {
     fn clear(&mut self);
     /// `>>?`: (columns, rows).
     fn size(&mut self) -> (u16, u16);
-    /// `<<|` (blocking) and `<<|?` (not). `out` is the VM's output, for a
-    /// terminal that reports there what the program drew.
-    fn read_key(&mut self, blocking: bool, out: &mut dyn Write) -> Result<char, TerminalError>;
+    /// `<<|` (blocking) and `<<|?` (not): the key's character and its
+    /// modifiers — Shift = 1, Alt = 2, Ctrl = 4, as `zymbol_common::keys::key`
+    /// decides them (D-14). `out` is the VM's output, for a terminal that
+    /// reports there what the program drew.
+    fn read_key(&mut self, blocking: bool, out: &mut dyn Write) -> Result<(char, i64), TerminalError>;
     /// One line for `<<`, after writing `prompt`. An empty string is the end
     /// of input; a typed blank line is `"\n"`. `Err` is raised.
     fn read_line(&mut self, prompt: Option<&str>) -> Result<String, String>;
@@ -64,14 +66,23 @@ pub trait Terminal {
     fn input_hint(&mut self, hint: &str);
     /// `>>~`: `at` is (row, column), counted from 1, as the program wrote them.
     fn print_at(&mut self, at: Option<(u16, u16)>, style: Style, text: &str);
-    /// The start of a `>>|` block. `Ok(true)` when this terminal is virtual
-    /// and a `>>` inside the block is drawn on it with [`Terminal::write`]
-    /// instead of going to the VM's output. `Err` is raised.
+    /// `>>~ (row, col)` with nothing to print, inside `>>|` (D-16): the
+    /// terminal's cursor is shown there from now on, and every frame shown ends
+    /// with it back there; `None` hides it, which is how `>>|` begins.
+    fn set_caret(&mut self, caret: Option<(u16, u16)>);
+    /// The start of a `>>|` block. `Ok(true)` when a `>>` inside the block is
+    /// drawn on this terminal with [`Terminal::write`] and [`Terminal::newline`]
+    /// instead of going to the VM's output: a virtual terminal, or one that
+    /// keeps a frame (GAP-ZYE-015). `Err` is raised.
     fn enter_tui(&mut self) -> Result<bool, String>;
     /// The end of a `>>|` block.
     fn exit_tui(&mut self, out: &mut dyn Write) -> std::io::Result<()>;
     /// A `>>` inside a block that [`Terminal::enter_tui`] said it draws.
     fn write(&mut self, text: &str);
+    /// A `¶` inside such a block.
+    fn newline(&mut self) {
+        self.write("\n");
+    }
     /// The run is over, however it ended: give the terminal back.
     fn release(&mut self);
 }
@@ -171,7 +182,7 @@ impl Terminal for BasicTerminal {
     fn size(&mut self) -> (u16, u16) {
         (80, 24)
     }
-    fn read_key(&mut self, _blocking: bool, _out: &mut dyn Write) -> Result<char, TerminalError> {
+    fn read_key(&mut self, _blocking: bool, _out: &mut dyn Write) -> Result<(char, i64), TerminalError> {
         Err(TerminalError::Abort("no terminal to read a key from".to_string()))
     }
     fn read_line(&mut self, prompt: Option<&str>) -> Result<String, String> {
@@ -180,6 +191,7 @@ impl Terminal for BasicTerminal {
     fn input_hint(&mut self, hint: &str) {
         stdout_hint(hint);
     }
+    fn set_caret(&mut self, _caret: Option<(u16, u16)>) {}
     fn print_at(&mut self, _at: Option<(u16, u16)>, _style: Style, text: &str) {
         print!("{}", text);
         std::io::stdout().flush().ok();
@@ -233,9 +245,9 @@ impl Terminal for Headless {
         self.state.screen.clear();
     }
     fn size(&mut self) -> (u16, u16) {
-        (zymbol_common::vscreen::COLS as u16, zymbol_common::vscreen::ROWS as u16)
+        self.state.size_cols_rows()
     }
-    fn read_key(&mut self, blocking: bool, out: &mut dyn Write) -> Result<char, TerminalError> {
+    fn read_key(&mut self, blocking: bool, out: &mut dyn Write) -> Result<(char, i64), TerminalError> {
         let (ch, frames) = if blocking {
             self.state.read_blocking()
         } else {
@@ -253,6 +265,10 @@ impl Terminal for Headless {
     fn input_hint(&mut self, hint: &str) {
         stdout_hint(hint);
     }
+    /// The cursor is a line after the frame (D-16).
+    fn set_caret(&mut self, caret: Option<(u16, u16)>) {
+        self.state.screen.set_caret(caret);
+    }
     /// Position and text on the virtual screen; no styles.
     fn print_at(&mut self, at: Option<(u16, u16)>, _style: Style, text: &str) {
         if let Some((r, c)) = at {
@@ -262,7 +278,7 @@ impl Terminal for Headless {
     }
     /// No terminal is taken over.
     fn enter_tui(&mut self) -> Result<bool, String> {
-        self.state.screen.clear();
+        self.state.screen.open();
         Ok(true)
     }
     fn exit_tui(&mut self, out: &mut dyn Write) -> std::io::Result<()> {

@@ -106,7 +106,13 @@ its own and not a copy in each engine:
 - `count` — the five counters behind `zymbol run --count` (`steps`, `calls`, `allocs`,
   `bytes`, `copied`): thread-local cells with constant initializers, always compiled, and
   `make_mut`, the one function every write to a shared collection goes through — the one
-  that counts `copied`.
+  that counts `copied`;
+- `memory` — the memory guard (D-35, `zymbol-design/MEMORY_LIMITS.md`): the two lines,
+  the reading the allocator asks for every 16 MiB, `##Memory`'s messages and `std/mem`;
+  the readers of each system are `zymbol-host`'s;
+- `nest` — `Items` and `Dict`, the contents of every collection of both engines: a
+  `Vec` and an `IndexMap` whose release never recurses (GLB-154). Past 256 nested
+  releases on a thread, a collection's last-owned collections are emptied from a list.
 
 **Dependencies**: none
 
@@ -117,9 +123,11 @@ its own and not a copy in each engine:
 #### `zymbol-lexer`
 Tokenizes source text into 100+ token types. Handles string interpolation
 (`StringInterpolated(Vec<StringPart>)`), all symbolic operators (`>>`, `<<`, `?`, `@`,
-`??`, `$#`, `$+`, `!?`, etc.), and Unicode identifiers.
+`??`, `$#`, `$+`, `!?`, etc.), and Unicode identifiers. Every name is put in NFC where it
+is read (`name_form`, D-20); a token keeps the spelling in `Token::written` when it differs,
+for a module path, which names a file.
 
-**Dependencies**: `zymbol-span`, `zymbol-common`, `zymbol-error`
+**Dependencies**: `zymbol-span`, `zymbol-common`, `zymbol-error`, `unicode-normalization`
 
 #### `zymbol-ast`
 Complete AST node definitions. Key types:
@@ -221,7 +229,8 @@ struct Interpreter {
 - Tail-call optimization (TCO): detects `<~ f(same_args)` and restarts without stack growth
 - Module system: file-based imports with alias resolution and circular dep detection
 - Native stdlib (`src/stdlib/`): `std/math`, `std/random` (v0.0.6); `std/json`, `std/io`,
-  `std/net`, `std/db` (v0.0.7); `std/term` (v0.0.8); `std/time` (v0.0.9). Each module registers
+  `std/net`, `std/db` (v0.0.7); `std/term` (v0.0.8); `std/time` (v0.0.9); `std/text` (v0.0.12,
+  its case rules in `zymbol-intrinsics::text`, shared with the VM). Each module registers
   `FunctionDef::Native` entries; `std/*` import paths resolve in-process (no filesystem
   lookup)
 - Auto-free (v0.0.8): a variable is destroyed right after the statement holding its last
@@ -246,7 +255,8 @@ struct Interpreter {
 ### Register VM Execution
 
 #### `zymbol-bytecode`
-Instruction set definition: 172 instruction variants (counted 2026-10-25); the table names the
+Instruction set definition: 174 instruction variants (counted 2026-11-23: `ReadKeyMods`, D-14,
+and `ShowCursor`, D-16, are the last before `Halt`); the table names the
 ones a reader meets first.
 
 | Category | Instructions |
@@ -422,7 +432,9 @@ traits in `zymbol_vm::host` — `Terminal` (the seven TUI primitives, `@~`, `<<`
 (the clock, `std/random`'s seed, `std/net`, `std/db`). This crate implements them for the
 machine the binary runs on: `NativeTerminal` with `crossterm`, `NativeHost` with `ureq`
 (feature `http`) and ODBC (feature `db`). The CLI and the executable `zymbol build` writes
-install both; `zymbol run --keys` replaces the terminal with `zymbol_vm::host::Headless`
+install both, and the memory guard of D-35 with them: `memory::Guarded`, the allocator
+over the system's (or mimalloc), `memory::arm`, which reads the administrator's and the
+user's configuration, and the readers of Linux, Windows and macOS. `zymbol run --keys` replaces the terminal with `zymbol_vm::host::Headless`
 and nothing else. A VM nobody gave a host has `BasicTerminal` and `BasicHost`: standard
 input and output, the system clock, and no network or database. That split is what lets
 `zymbol-vm` build for `wasm32-unknown-unknown`. The tree-walker keeps its own calls into
@@ -445,7 +457,7 @@ Unrelated to `zymbol-standalone` above, and with no dependency on it in either d
 - `closure`: the transitive-dependency closure from the declared entry scripts, following
   module imports and `</ file.zy />` targets. Strict about what it packages (an unreachable
   `.zy` is never included) and permissive about what it can't resolve statically — absolute
-  imports, `<\ shell \>`, parse errors all become warnings `W001`–`W011`, never hard
+  imports, `<\ shell \>`, parse errors all become warnings `W001`–`W012`, never hard
   failures.
 - `reader` / `writer`: ZIP I/O. The writer is deterministic (fixed 1980-01-01 timestamps,
   fixed entry order), so the same source tree always yields a byte-identical archive.
@@ -588,7 +600,7 @@ embeds the interpreter, `package` produces a `.zyp` archive of source that still
 | Native stdlib (`std/*`, incl. `std/term`) | ✓ | ✓ |
 | Auto-free (destruction at last use) | ✓ | ✓ (see note) |
 | Error values (`##Kind("…")`, `##Kind(m) =>`) | ✓ | ✓ |
-| Int → Char cast (`##'expr`) | ✓ | ✓ |
+| A character and its code, `0d\|…\|` both ways (the cast `##'expr` until v0.0.11) | ✓ | ✓ |
 | Virtual screen (`--keys`) and counters (`--count`) | ✓ | ✓ |
 
 Measured 2026-10-25 on the v0.0.11 branch: `zyq consensus --engines zytw,zyvm` (what

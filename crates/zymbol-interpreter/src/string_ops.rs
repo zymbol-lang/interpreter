@@ -19,10 +19,14 @@ impl<W: Write> Interpreter<W> {
         let s = match &string_val {
             Value::String(s) => s.clone(),
             Value::Char(c)   => c.to_string().into(),
-            _ => return Err(RuntimeError::Generic {
-                message: format!("$* requires a string, got {}", string_val.type_label()),
-                span: op.span,
-            }),
+            // `##Type`, declared: the words of the message name no type, so the
+            // word-based classifier answered `##_` and `:! ##Type` caught it in
+            // the VM and not here (found with D-27).
+            _ => return Err(RuntimeError::kinded(
+                "Type",
+                format!("$* requires a string or char, got {}", string_val.type_label()),
+                op.span,
+            )),
         };
         let n = match count_val {
             Value::Int(n) if n >= 0 => n as usize,
@@ -37,6 +41,12 @@ impl<W: Write> Interpreter<W> {
                 op.span,
             )),
         };
+        // The size is known before anything is built: a count that would
+        // leave the system under its reserve is a `##Memory`, not an abort
+        // (D-35). `s.len() * n` past usize is past any memory too.
+        if let Err(message) = zymbol_common::memory::admit(s.len().saturating_mul(n)) {
+            return Err(RuntimeError::kinded("Memory", message, op.span));
+        }
         Ok(Value::String(s.repeat(n).into()))
     }
 
@@ -173,14 +183,27 @@ impl<W: Write> Interpreter<W> {
             )),
         };
 
+        // One operation that can build millions of values: it looks for the
+        // `##Memory` the allocator left pending as it goes, and gives up with
+        // it (D-35) — the loop and the call where the engine raises one come
+        // only after it.
+        let collect = |parts: &mut dyn Iterator<Item = &str>| -> Result<Vec<Value>> {
+            let mut out = Vec::new();
+            for p in parts {
+                out.push(Value::String(p.to_string().into()));
+                zymbol_common::memory::within(out.len())
+                    .map_err(|message| RuntimeError::Generic { message, span: op.span })?;
+            }
+            Ok(out)
+        };
         let parts: Vec<Value> = match delimiter_value {
-            Value::Char(c) => string.split(c).map(|p| Value::String(p.to_string().into())).collect(),
+            Value::Char(c) => collect(&mut string.split(c))?,
             Value::String(ref s) if s.is_empty() => return Err(RuntimeError::kinded(
                 "Index",
                 "$/ delimiter must not be empty",
                 op.span,
             )),
-            Value::String(ref s) => string.split(s.as_str()).map(|p| Value::String(p.to_string().into())).collect(),
+            Value::String(ref s) => collect(&mut string.split(s.as_str()))?,
             _ => return Err(RuntimeError::kinded(
                 "Type",
                 format!("$/ delimiter must be a char or string, got {}", delimiter_value.type_label()),

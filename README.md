@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.0.11-informational?style=flat-square"/>
+  <img src="https://img.shields.io/badge/version-v0.0.12-informational?style=flat-square"/>
   <img src="https://img.shields.io/badge/language-Rust-orange?style=flat-square"/>
   <img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square"/>
   <img src="https://img.shields.io/badge/status-active-brightgreen?style=flat-square"/>
@@ -119,7 +119,7 @@ kind is a memorisation cost, so the design keeps counting it instead of assuming
 - **LSP server** — diagnostics, go-to-definition, hover (VS Code extension available)
 - **Formatter** — built-in code formatter (`zymbol fmt`)
 - **Shell integration** — `<\ cmd \>` bash execution, `</ script.zy />` sub-script
-- **Standard library** — `std/math`, `std/random`, `std/io`, `std/json`, `std/net`, `std/db` (ODBC), `std/term` (display width)
+- **Standard library** — `std/math`, `std/random`, `std/io`, `std/json`, `std/net`, `std/db` (ODBC), `std/term` (display width), `std/time`, `std/text` (case, graphemes, UTF-8 bytes), `std/bits` (bits and words of bytes)
 - **Packages** — `.zyp` archives bundle a multi-file program into one portable file (`zymbol package` / `zymbol run pkg.zyp`)
 - **Auto-free** — memory is released at a variable's last use, not at scope end; unobservable, lowers peak memory
 
@@ -166,7 +166,7 @@ zymbol repl
 # Check syntax without running
 zymbol check program.zy
 
-# What it can touch: io, net, db, time, random, shell, sub, stdin, argv — file and line
+# What it can touch: io, net, db, time, random, mem, shell, sub, stdin, argv — file and line
 zymbol check --effects program.zy
 
 # Refuse it, before anything runs, if anything it reaches uses a denied effect
@@ -174,6 +174,9 @@ zymbol run --deny net,shell program.zy
 
 # Stop it after 10 seconds whatever it is doing (exit status 124)
 zymbol run --timeout 10 program.zy
+
+# No more than 2 GiB for it: past that, a ##Memory error the program can catch
+zymbol run --max-memory 2GiB program.zy
 
 # Format code
 zymbol fmt program.zy --write
@@ -630,31 +633,31 @@ Or ask the whole question at once, from the zyquality checkout:
 ./zyq suite     # selftest + audit + reject + goldens + consensus, one verdict
 ```
 
-Current status (v0.0.11, released 2026-11-01).
-**Re-measured 2026-10-31 in a fresh clone** of the `v0.0.11` branches, `interpreter` at
-`5a95444`, with `./zyq suite` reporting **all gates pass**. Re-derive a count in a fresh
+Current status (v0.0.12, public alpha, 2026-12-24).
+**Re-measured 2026-12-23 in a fresh clone** of the `v0.0.12` branches, `interpreter` at
+`776edd9`, with `./zyq suite` reporting **all gates pass**. Re-derive a count in a fresh
 clone before quoting it in release notes — that is the rule that came out of the 544/536
 correction:
 
-- **1111 tests** across the 20 crates via `cargo test --release --features db` — 0 failed, 4 ignored.
-- Corpus: **722 `.zy`**, 716 with a golden, 6 excused for every engine by a written reason
+- **1211 tests** across the 20 crates via `cargo test --release --features db` — 0 failed, 5 ignored.
+- Corpus: **753 `.zy`**, 747 with a golden, 6 excused for every engine by a written reason
   in `corpus.toml`. `zyq audit` reports no hygiene problems.
-- Tree-walker vs VM: **716 agree, 0 diverge**.
+- Tree-walker vs VM: **747 agree, 0 diverge**.
 - All four engines — the two Rust ones and the playground's two, `zymbol.js` and
-  `zymbol_vm.js`: **716 agree, 0 diverge**. Against either browser engine alone,
-  **703 agree, 0 diverge** — the 19 in the difference are excused in `corpus.toml`
+  `zymbol_vm.js`: **747 agree, 0 diverge**. Against either browser engine alone,
+  **730 agree, 0 diverge** — the 23 in the difference are excused in `corpus.toml`
   (`std/db` is ODBC, `<\ cmd \>` has no browser equivalent, TUI needs a real TTY, and the
   6 excused for every engine).
-- Goldens: **685 of 685 match via `run`, 0 stale**; **31 of 31 via `check`**.
-- `zyq reject`: **57 forms refused in every engine**, 0 accepted anywhere.
-- Formatter properties: **772 PASS / 0 FAIL** over 820 files, 48 skipped — P1–P4 all zero.
+- Goldens: **714 of 714 match via `run`, 0 stale**; **33 of 33 via `check`**.
+- `zyq reject`: **64 forms refused in every engine**, 0 accepted anywhere.
+- Formatter properties: **800 PASS / 0 FAIL** over 851 files, 51 skipped — P1–P4 all zero.
 - Benchmarks: **16/16 within tolerance** of the recorded baseline, no regressions.
-- LSP against `zymbol check`: 722 files, 14 disagreements, **0 outside the baseline**.
-- ZyDDT: **46 axes, 1 768 cells, all agree, none KNOWN** — 194 of them checked
-  against an implementation that is not ours — and **no finding open**, 277 closed. The 29 premises of `zymbol-design/PREMISES.md` each have a cell or
+- LSP against `zymbol check`: 753 files, 14 disagreements, **0 outside the baseline**.
+- ZyDDT: **47 axes, 1 797 cells, all agree, none KNOWN** — 198 of them checked
+  against an implementation that is not ours — and **no finding open**, 293 closed. The 29 premises of `zymbol-design/PREMISES.md` each have a cell or
   are declared checked by review.
-- `LLM.md` behind **89 probes**, each quoting the sentence it stands behind; `GUIDE.md`
-  **135 of 135** executable examples; `zyquality/cost/` **25 cases**, every ratio within
+- `LLM.md` behind **90 probes**, each quoting the sentence it stands behind; `GUIDE.md`
+  **145 of 145** executable examples; `zyquality/cost/` **29 cases**, every ratio within
   its declared limit and none KNOWN.
 
 `ZYMBOL_BIN=/usr/bin/zymbol` still points the suite at an installed package
@@ -1281,6 +1284,10 @@ statements on one line (GLB-111). Then the program used what it asked for:
 ```zymbol
 == '.' => { salida = salida ##'cinta[p] }
 ```
+
+(v0.0.12 removed the cast again, with `##!` on a `Char`: the line is now
+`salida = salida |cinta[p]|`: the bare bars give a code's character and `#|c|` a character's
+code — D-24 and D-25.)
 
 — 75 lines without the table, the same 13 tests against an independent Python oracle, alike in
 the three engines. That the line needs no intermediate variable came from the same day: a prefix

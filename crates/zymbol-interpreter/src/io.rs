@@ -29,12 +29,12 @@ impl<W: Write> Interpreter<W> {
                     continue;
                 }
             }
+            // Inside `>>|`, into the frame, in the order it was written.
+            if self.tui_depth > 0 {
+                self.draw(s.as_bytes());
+                continue;
+            }
             write!(self.output, "{}", s)?;
-        }
-        // In TUI mode (raw mode active) stdout is line-buffered: text without \n stays
-        // invisible until the next flush. Force flush so >> output appears immediately.
-        if self.tui_depth > 0 {
-            self.output.flush()?;
         }
         Ok(())
     }
@@ -48,8 +48,9 @@ impl<W: Write> Interpreter<W> {
             }
         }
         // In raw mode (inside >>| TUI block) \n alone doesn't return to col 1 — need \r\n.
+        // The VM wrote \n until ZYVM-033.
         if self.tui_depth > 0 {
-            write!(self.output, "\r\n")?;
+            self.draw(b"\r\n");
         } else {
             writeln!(self.output)?;
         }
@@ -90,7 +91,13 @@ impl<W: Write> Interpreter<W> {
         // at EOF (a blank line the user typed comes back as "\n"); EOF aborts so a
         // failed constraint cannot spin forever on a closed pipe.
         loop {
-            if input.prompt.is_some() {
+            // A wait: inside `>>|` the prompt joins the frame, and the frame is shown.
+            if self.tui_depth > 0 && self.headless.is_none() {
+                if input.prompt.is_some() {
+                    self.draw(prompt_text.as_bytes());
+                }
+                self.show_frame();
+            } else if input.prompt.is_some() {
                 write!(self.output, "{}", prompt_text)?;
                 self.output.flush()?;
             }
@@ -106,7 +113,10 @@ impl<W: Write> Interpreter<W> {
             }
             let line_result = (self.input_fn)();
             if self.tui_depth > 0 {
-                crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide).ok();
+                // Back where the program left it: hidden, or at its `>>~ (row, col)`.
+                let mut out = std::io::stdout();
+                out.write_all(&zymbol_common::screen::caret_bytes(self.caret)).ok();
+                out.flush().ok();
                 crossterm::terminal::enable_raw_mode().map_err(|e| RuntimeError::Generic {
                     message: format!("input: failed to restore raw mode: {}", e),
                     span: input.span,
@@ -148,11 +158,14 @@ impl<W: Write> Interpreter<W> {
             h.screen.clear();
             return Ok(());
         }
-        crossterm::execute!(
-            std::io::stdout(),
+        let mut buf: Vec<u8> = Vec::new();
+        crossterm::queue!(
+            buf,
             crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
             crossterm::cursor::MoveTo(0, 0)
-        ).map_err(|e| RuntimeError::Generic { message: e.to_string(), span: cs.span })
+        ).map_err(|e| RuntimeError::Generic { message: e.to_string(), span: cs.span })?;
+        self.draw(&buf);
+        Ok(())
     }
 
     /// Terminal size query: >>?  — returns (rows, cols)
@@ -164,22 +177,22 @@ impl<W: Write> Interpreter<W> {
     /// returned a size under the other; identical in a real terminal, so the
     /// parity suite never saw it until it ran inside a container.
     pub(crate) fn eval_terminal_size(&mut self, _span: Span) -> Result<Value> {
-        let (cols, rows) = if self.headless.is_some() {
-            (zymbol_common::vscreen::COLS as u16, zymbol_common::vscreen::ROWS as u16)
+        let (cols, rows) = if let Some(h) = self.headless.as_ref() {
+            h.size_cols_rows()
         } else {
             crossterm::terminal::size().unwrap_or((80, 24))
         };
         Ok(Value::tuple(vec![Value::Int(rows as i64), Value::Int(cols as i64)]))
     }
 
-    /// Blocking / non-blocking key input: <<| var  or  <<|? var
+    /// Blocking / non-blocking key input: <<| var  or  <<|? var, and the
+    /// modifiers with <<| var, mods (D-14)
     pub(crate) fn execute_key_input(&mut self, ki: &KeyInput) -> Result<()> {
         use crossterm::event::{self, Event};
         // Under --keys the keys come from the script (D11).
         if let Some(h) = self.headless.as_mut() {
-            let (ch, frames) = if ki.blocking {
-                let (k, f) = h.read_blocking();
-                (k, f)
+            let (key, frames) = if ki.blocking {
+                h.read_blocking()
             } else {
                 let (k, f) = h.read_poll();
                 (Some(k), f)
@@ -187,18 +200,22 @@ impl<W: Write> Interpreter<W> {
             for frame in frames {
                 writeln!(self.output, "{}", frame)?;
             }
-            let ch = ch.ok_or_else(|| RuntimeError::Generic {
+            let key = key.ok_or_else(|| RuntimeError::Generic {
                 message: zymbol_common::vscreen::OUT_OF_KEYS.to_string(), span: ki.span,
             })?;
-            self.set_variable(&ki.variable, Value::Char(ch));
+            self.set_key(ki, key);
             return Ok(());
         }
-        let ch = if ki.blocking {
+        // A wait: the terminal gets the frame.
+        self.show_frame();
+        let key = if ki.blocking {
             loop {
                 match event::read().map_err(|e| RuntimeError::Generic {
                     message: e.to_string(), span: ki.span,
                 })? {
                     Event::Key(key) if is_key_press(&key) => break map_key_code(&key),
+                    // The window changed size: `⤢` (D-17, GAP-ZYE-012).
+                    Event::Resize(..) => break resized(),
                     _ => continue,
                 }
             }
@@ -214,13 +231,17 @@ impl<W: Write> Interpreter<W> {
             // lag whether the tick is 40 ms or 160 ms, which is what gives it away as
             // a queue and not a timing problem.
             //
-            // Draining also covers resize and focus events, which could waste a tick
-            // on any platform.
-            let mut found = '\0';
+            // Draining also covers focus events, which could waste a tick on any
+            // platform. A resize is not drained: it is `⤢` (D-17).
+            let mut found = ('\0', 0);
             while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
                 match event::read() {
                     Ok(Event::Key(key)) if is_key_press(&key) => {
                         found = map_key_code(&key);
+                        break;
+                    }
+                    Ok(Event::Resize(..)) => {
+                        found = resized();
                         break;
                     }
                     Ok(_) => continue,
@@ -229,13 +250,25 @@ impl<W: Write> Interpreter<W> {
             }
             found
         };
-        self.set_variable(&ki.variable, Value::Char(ch));
+        self.set_key(ki, key);
         Ok(())
+    }
+
+    /// The key into the first variable and, with `<<| k, m`, its modifiers
+    /// into the second.
+    fn set_key(&mut self, ki: &KeyInput, (ch, mods): (char, i64)) {
+        self.set_variable(&ki.variable, Value::Char(ch));
+        if let Some(m) = &ki.modifiers {
+            self.set_variable(m, Value::Int(mods));
+        }
     }
 
     /// Positioned output: >>~ (fila, col, BKS, fg, bg) > items
     /// Sparse syntax: >>~(,,,15,0)> — None slot = do not touch that parameter.
     pub(crate) fn execute_output_pos(&mut self, op: &OutputPos) -> Result<()> {
+        if op.caret {
+            return self.execute_caret(op);
+        }
         // Mode: single-slot variable → dense tuple evaluated at runtime
         if op.slots.len() == 1 {
             if let Some(expr) = &op.slots[0] {
@@ -258,8 +291,10 @@ impl<W: Write> Interpreter<W> {
                         return Ok(());
                     }
                     let text = self.positioned_text(&op.items)?;
-                    return emit_positioned(at, get_int(2).unwrap_or(0), get_int(3), get_int(4), &text)
-                        .map_err(|e| RuntimeError::Generic { message: e.to_string(), span: op.span });
+                    let bytes = positioned(at, get_int(2).unwrap_or(0), get_int(3), get_int(4), &text)
+                        .map_err(|e| RuntimeError::Generic { message: e.to_string(), span: op.span })?;
+                    self.draw(&bytes);
+                    return Ok(());
                 }
             }
         }
@@ -308,8 +343,72 @@ impl<W: Write> Interpreter<W> {
             _ => None,
         };
         let text = self.positioned_text(&op.items)?;
-        emit_positioned(at, get(2).unwrap_or(0), get(3), get(4), &text)
-            .map_err(|e| RuntimeError::Generic { message: e.to_string(), span: op.span })
+        let bytes = positioned(at, get(2).unwrap_or(0), get(3), get(4), &text)
+            .map_err(|e| RuntimeError::Generic { message: e.to_string(), span: op.span })?;
+        self.draw(&bytes);
+        Ok(())
+    }
+
+    /// Bytes for the real terminal: inside `>>|`, into the frame; outside it,
+    /// written at once, as they always were.
+    fn draw(&mut self, bytes: &[u8]) {
+        if self.tui_depth > 0 {
+            zymbol_common::screen::put(&mut self.frame, bytes, self.caret);
+        } else {
+            let mut out = std::io::stdout();
+            out.write_all(bytes).ok();
+            out.flush().ok();
+        }
+    }
+
+    /// `>>~ (row, col)` with nothing to print: the terminal's cursor is shown
+    /// there, and `>>~ (0, 0)` hides it (D-16, DIS-ZYE-004). It is a place on
+    /// the full screen, so it is refused outside `>>|`, where the cursor is
+    /// the shell's. The VM's `ShowCursor` says the same, in the same words.
+    fn execute_caret(&mut self, op: &OutputPos) -> Result<()> {
+        let mut place: Vec<i64> = Vec::with_capacity(2);
+        let lone = op.slots.len() == 1;
+        for slot in op.slots.iter().flatten() {
+            let v = self.eval_expr(slot)?;
+            match (v, lone) {
+                (Value::Int(n), false) => place.push(n),
+                (Value::Tuple(ref items), true) if items.len() == 2 => {
+                    for it in items.iter() {
+                        match it {
+                            Value::Int(n) => place.push(*n),
+                            other => return Err(RuntimeError::kinded("Type",
+                                format!(">>~ slot expects Int, got {}", other.type_ident()), op.span)),
+                        }
+                    }
+                }
+                (other, true) => return Err(RuntimeError::kinded("Type",
+                    format!("{}, got {}", zymbol_common::screen::CARET_SHAPE, other.type_ident()), op.span)),
+                (other, false) => return Err(RuntimeError::kinded("Type",
+                    format!(">>~ slot expects Int, got {}", other.type_ident()), op.span)),
+            }
+        }
+        let caret = zymbol_common::screen::caret(place[0], place[1])
+            .map_err(|m| RuntimeError::kinded("Range", m.to_string(), op.span))?;
+        if self.tui_depth == 0 {
+            return Err(RuntimeError::Generic {
+                message: zymbol_common::screen::CARET_OUTSIDE.to_string(),
+                span: op.span,
+            });
+        }
+        self.caret = caret;
+        if let Some(h) = self.headless.as_mut() {
+            h.screen.set_caret(caret);
+            return Ok(());
+        }
+        let bytes = zymbol_common::screen::caret_bytes(caret);
+        self.draw(&bytes);
+        Ok(())
+    }
+
+    /// The program waits, or its `>>|` ends: the terminal gets the frame
+    /// (GAP-ZYE-015). The VM's native terminal does the same at the same points.
+    pub(crate) fn show_frame(&mut self) {
+        zymbol_common::screen::show(&mut self.frame, self.caret);
     }
 
     /// The items of a `>>~`, evaluated and joined before anything is written — as the VM
@@ -332,7 +431,7 @@ impl<W: Write> Interpreter<W> {
         // its error, and the VM, which unwinds past the end of the block, could
         // not print a frame there — the two engines must agree.
         if self.headless.is_some() {
-            if let Some(h) = self.headless.as_mut() { h.screen.clear(); }
+            if let Some(h) = self.headless.as_mut() { h.screen.open(); }
             self.tui_depth += 1;
             let result = self.execute_block(&tb.body);
             self.tui_depth -= 1;
@@ -354,6 +453,8 @@ impl<W: Write> Interpreter<W> {
                 });
             }
         }
+        // A `>>|` inside another: what the outer one drew is shown first.
+        self.show_frame();
         terminal::enable_raw_mode().map_err(|e| RuntimeError::Generic {
             message: format!("failed to enable raw mode: {}", e), span: tb.span,
         })?;
@@ -363,7 +464,13 @@ impl<W: Write> Interpreter<W> {
             })?;
         self.tui_depth += 1;
         zymbol_common::screen::opened();
+        // A `>>|` begins with the cursor hidden; an outer one gets its own back.
+        let outer_caret = self.caret.take();
         let result = self.execute_block(&tb.body);
+        // However the block ended — normally, by `@!`, by an error — what it
+        // drew reaches the terminal before the terminal is given back.
+        self.show_frame();
+        self.caret = outer_caret;
         self.tui_depth -= 1;
         let _ = execute!(std::io::stdout(), terminal::LeaveAlternateScreen, cursor::Show);
         let _ = terminal::disable_raw_mode();
@@ -372,14 +479,14 @@ impl<W: Write> Interpreter<W> {
     }
 }
 
-/// One `>>~` on the real terminal: the move, the style, the text and the reset are
-/// queued into one buffer and reach the terminal in a single write.
+/// One `>>~` on the real terminal: the move, the style, the text and the reset, as one
+/// piece — into the frame inside `>>|`, one write outside it.
 ///
 /// Each piece used to be an `execute!` of its own, and every `execute!` flushes, so one
 /// `>>~` with colours was four writes and the terminal was free to show every state in
 /// between — a redraw was seen while it was drawn (GAP-ZYE-015, ZyEdit/HALLAZGOS.md). The
 /// VM's host writes the same bytes the same way; the two must stay alike.
-fn emit_positioned(at: Option<(i64, i64)>, bks: i64, fg: Option<i64>, bg: Option<i64>, text: &str) -> std::io::Result<()> {
+fn positioned(at: Option<(i64, i64)>, bks: i64, fg: Option<i64>, bg: Option<i64>, text: &str) -> std::io::Result<Vec<u8>> {
     use crossterm::{queue, cursor, style};
     let mut buf: Vec<u8> = Vec::new();
     if let Some((r, c)) = at { queue!(buf, cursor::MoveTo(c as u16 - 1, r as u16 - 1))?; }
@@ -392,9 +499,14 @@ fn emit_positioned(at: Option<(i64, i64)>, bks: i64, fg: Option<i64>, bg: Option
     if bks & 7 != 0 || fg.is_some() || bg.is_some() {
         queue!(buf, style::SetAttribute(style::Attribute::Reset))?;
     }
-    let mut out = std::io::stdout();
-    out.write_all(&buf)?;
-    out.flush()
+    Ok(buf)
+}
+
+/// What `<<|` hands a program when the window changed size: `⤢`, with no
+/// modifiers (D-17). The VM's host gives the same, from the same rule.
+fn resized() -> (char, i64) {
+    use zymbol_common::keys::{self, Code, Mods};
+    keys::key(Code::Resize, Mods::default())
 }
 
 /// Is this a key going *down*, as opposed to coming back up?
@@ -419,46 +531,37 @@ fn is_key_press(key: &crossterm::event::KeyEvent) -> bool {
 /// The tree-walker's copy; `zymbol-vm`'s `vm_map_key_code` must stay identical
 /// or the two engines disagree about the keyboard, which no pipe-based suite
 /// can see — only `zyquality/tui/run.sh`, through a real pty.
-fn map_key_code(key: &crossterm::event::KeyEvent) -> char {
-    use crossterm::event::{KeyCode::*, KeyModifiers};
-
-    // Ctrl+letter is a control character, and that is what the terminal puts on
-    // the wire: Ctrl+A is 0x01, Ctrl+S is 0x13. crossterm hands it over
-    // decoded — `Char('a')` with CONTROL set — and this function used to read
-    // the code and drop the modifiers, so Ctrl+A arrived as the letter `a`
-    // (BUG-ZYB-006). Not "the combination never arrived": it arrived wearing
-    // another key's clothes, which is worse — a Ctrl+X shortcut fired when the
-    // user typed an x into a text field, and no full-screen program could offer
-    // Ctrl+S, Ctrl+Q or Ctrl+C at all.
-    //
-    // Handing back the control character adds nothing to the language: `0d1`
-    // already writes it, and `##!t < 32` already asks the question.
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        if let Char(c) = key.code {
-            let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_lowercase() {
-                return (lower as u8 - b'a' + 1) as char;
-            }
-        }
-    }
-
-    match key.code {
-        Char(c) => c,
-        Up      => '\u{2191}',
-        Down    => '\u{2193}',
-        Left    => '\u{2190}',
-        Right   => '\u{2192}',
-        Enter   => '\n',
-        Esc     => '\x1B',
-        // Tab and Backspace used to fall through to `'\0'` together, so a
-        // program could not tell them apart — harmless in a numeric field,
-        // which is why ZyBank treated both as "delete", and impossible in a
-        // form where Tab moves between fields: every jump would erase a
-        // character. Both now carry what the terminal sends for them.
-        Tab       => '\t',      // 0d9
-        Backspace => '\x7F',    // 0d127 — DEL, which is what a terminal sends
-        _         => '\0',
-    }
+fn map_key_code(key: &crossterm::event::KeyEvent) -> (char, i64) {
+    use crossterm::event::{KeyCode as K, KeyModifiers as M};
+    use zymbol_common::keys::{self, Code, Mods};
+    // What each key is, and which modifiers `m` reports, is decided once in
+    // `zymbol_common::keys` (D-13, D-14, D-15): this only names crossterm's
+    // event in its terms.
+    let code = match key.code {
+        K::Char(c) => Code::Char(c),
+        K::Up => Code::Up,
+        K::Down => Code::Down,
+        K::Left => Code::Left,
+        K::Right => Code::Right,
+        K::Enter => Code::Enter,
+        K::Esc => Code::Esc,
+        K::Tab => Code::Tab,
+        K::BackTab => Code::BackTab,
+        K::Backspace => Code::Backspace,
+        K::Home => Code::Home,
+        K::End => Code::End,
+        K::PageUp => Code::PageUp,
+        K::PageDown => Code::PageDown,
+        K::Delete => Code::Delete,
+        K::F(n) => Code::F(n),
+        _ => Code::Other,
+    };
+    let mods = Mods {
+        shift: key.modifiers.contains(M::SHIFT),
+        alt: key.modifiers.contains(M::ALT),
+        ctrl: key.modifiers.contains(M::CONTROL),
+    };
+    keys::key(code, mods)
 }
 
 

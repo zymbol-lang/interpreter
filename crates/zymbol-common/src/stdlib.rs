@@ -57,6 +57,18 @@ const fn f(name: &'static str, arity: i32) -> StdFunction {
 /// Every `std/` module, in import-path order.
 pub const MODULES: &[StdModule] = &[
     StdModule {
+        path: "std/mem",
+        // D-35 (MEMORY_LIMITS.md M-5): bytes, read live.
+        functions: &[
+            f("available", 0),
+            f("reserve", 0),
+            f("used", 0),
+            f("total", 0),
+        ],
+        constants: &[],
+        feature_gated: false,
+    },
+    StdModule {
         path: "std/math",
         functions: &[
             f("sqrt", 1),
@@ -107,6 +119,12 @@ pub const MODULES: &[StdModule] = &[
             f("delete", 1),
             f("list", 1),
             f("mkdir", 1),
+            // A file's bytes, one Char 0x00–0xFF each (D-22).
+            f("read_bytes", 1),
+            f("write_bytes", 2),
+            // A file by parts, from a position the program keeps (D-36).
+            f("read_lines", 3),
+            f("read_bytes_at", 3),
         ],
         constants: &[],
         feature_gated: false,
@@ -125,6 +143,41 @@ pub const MODULES: &[StdModule] = &[
             f("pad_right", 2),
             f("center", 2),
             f("truncate", 2),
+        ],
+        constants: &[],
+        feature_gated: false,
+    },
+    StdModule {
+        path: "std/bits",
+        // The bits of an integer and words of several bytes (D-28). The arities
+        // are `zymbol_intrinsics::bits::FUNCTIONS`'.
+        functions: &[
+            f("and", 2),
+            f("or", 2),
+            f("xor", 2),
+            f("shl", 2),
+            f("shr", 2),
+            f("not", 2),
+            f("to_le", 2),
+            f("to_be", 2),
+            f("from_le", 1),
+            f("from_be", 1),
+            f("signed", 2),
+        ],
+        constants: &[],
+        feature_gated: false,
+    },
+    StdModule {
+        path: "std/text",
+        // Upper case, lower case and case folding (D-18); clusters (D-19);
+        // a text's UTF-8 bytes and back (C-2).
+        functions: &[
+            f("upper", 1),
+            f("lower", 1),
+            f("fold", 1),
+            f("graphemes", 1),
+            f("utf8", 1),
+            f("from_utf8", 1),
         ],
         constants: &[],
         feature_gated: false,

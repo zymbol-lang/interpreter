@@ -3,7 +3,7 @@
 //! Walks the AST and emits formatted code.
 
 use zymbol_ast::{
-    ArrayLiteralExpr, Assignment, BasePrefix, BinaryExpr, Block, Break, CatchClause,
+    ArrayLiteralExpr, Assignment, BinaryExpr, Block, Break, CatchClause,
     CollectionAppendExpr, CollectionContainsExpr, CollectionFilterExpr, CollectionLengthExpr,
     CollectionFindAllExpr, CollectionInsertExpr, CollectionMapExpr, CollectionReduceExpr, CollectionSortExpr,
     CollectionRemoveAllExpr, CollectionRemoveAtExpr, CollectionRemoveRangeExpr,
@@ -438,17 +438,19 @@ impl<'a> FormatVisitor<'a> {
             }
             Statement::ClearScreen(_) => self.output.write(">>!"),
             Statement::KeyInput(ki) => {
-                if ki.blocking {
-                    self.output.write(&format!("<<| {}", ki.variable));
-                } else {
-                    self.output.write(&format!("<<|? {}", ki.variable));
+                let op = if ki.blocking { "<<|" } else { "<<|?" };
+                match &ki.modifiers {
+                    None => self.output.write(&format!("{} {}", op, ki.variable)),
+                    Some(m) => self.output.write(&format!("{} {}, {}", op, ki.variable, m)),
                 }
             }
             // Same rule as `>>`: the statement ends at the line, so nothing
             // inside it may wrap. See `no_wrap`.
             Statement::OutputPos(op) => self.format_output_pos(op),
             Statement::TuiBlock(tb) => {
-                self.output.write(">>| ");
+                // `format_block` writes the space before `{`: a trailing one
+                // here printed `>>|  {`, in every program with a TUI block.
+                self.output.write(">>|");
                 self.format_block(&tb.body);
             }
         }
@@ -464,14 +466,15 @@ impl<'a> FormatVisitor<'a> {
                 first = false;
                 if let Some(expr) = slot { self.format_expr(expr); }
             }
-            self.output.write(") >");
+            // The cursor (D-16) has no `>`: nothing is printed.
+            self.output.write(if op.caret { ")" } else { ") >" });
         } else {
             // Bare-variable form: >>~ pos > items
             self.output.write(">>~ ");
             if let Some(Some(expr)) = op.slots.first() {
                 self.format_expr(expr);
             }
-            self.output.write(" >");
+            if !op.caret { self.output.write(" >"); }
         }
         for item in &op.items {
             self.output.write(" ");
@@ -1008,7 +1011,6 @@ impl<'a> FormatVisitor<'a> {
                     zymbol_ast::CastKind::ToFloat    => "##.",
                     zymbol_ast::CastKind::ToIntRound => "###",
                     zymbol_ast::CastKind::ToIntTrunc => "##!",
-                    zymbol_ast::CastKind::ToChar     => "##'",
                 };
                 self.output.write(prefix);
                 let needs_parens = matches!(op.expr.as_ref(), Expr::Binary(_));
@@ -1320,6 +1322,14 @@ impl<'a> FormatVisitor<'a> {
             },
             Expr::Identifier(ident) => ident.name.len(),
             Expr::ArrayLiteral(arr) => self.estimate_array_length(arr),
+            // `-1` is a unary minus over a literal, not a literal: estimated as
+            // a complex expression, two of them pushed `[0, 0, -1, 0, 1, 0, 0, -1]`
+            // past the inline limit, one element a line (IDEA-TET-008). The
+            // operator, the operand, and the parentheses `format_unary` adds.
+            Expr::Unary(unary) => {
+                let parens = if matches!(unary.operand.as_ref(), Expr::Binary(_)) { 2 } else { 0 };
+                1 + parens + self.estimate_expr_length(&unary.operand)
+            }
             _ => 20, // Conservative estimate for complex expressions
         }
     }
@@ -1919,12 +1929,9 @@ impl<'a> FormatVisitor<'a> {
 
     /// Format base conversion expression
     fn format_base_conversion(&mut self, op: &zymbol_ast::BaseConversionExpr) {
-        match op.prefix {
-            BasePrefix::Binary => self.output.write("0b|"),
-            BasePrefix::Octal => self.output.write("0o|"),
-            BasePrefix::Decimal => self.output.write("0d|"),
-            BasePrefix::Hex => self.output.write("0x|"),
-        }
+        // The bare bars `|…|` (D-25) are `BasePrefix::Char`, spelled "".
+        self.output.write(op.prefix.spelling());
+        self.output.write("|");
         self.format_expr(&op.expr);
         self.output.write("|");
     }
@@ -2187,6 +2194,9 @@ fn escape_string(s: &str) -> String {
             '\n'   => result.push_str("\\n"),
             '\r'   => result.push_str("\\r"),
             '\t'   => result.push_str("\\t"),
+            // The character of code 0 has an escape of its own (D-30);
+            // written raw it would be invisible in the file.
+            '\0'   => result.push_str("\\0"),
             '\\'   => result.push_str("\\\\"),
             '"'    => result.push_str("\\\""),
             // \x01/\x02 are sentinels for \{ and \} — restore to source form
@@ -2206,6 +2216,7 @@ fn escape_char(c: char) -> String {
         '\n' => "\\n".to_string(),
         '\r' => "\\r".to_string(),
         '\t' => "\\t".to_string(),
+        '\0' => "\\0".to_string(),
         '\\' => "\\\\".to_string(),
         '\'' => "\\'".to_string(),
         _ => c.to_string(),
