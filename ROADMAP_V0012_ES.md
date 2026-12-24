@@ -1,6 +1,6 @@
 # Mapa de ruta — v0.0.12: Alpha pública — terminal y texto
 
-> **Estado: lista para salir el 2026-12-24**, la fecha que fijó el autor el 2026-12-22. Abierta desde el 2026-11-22. Rama `v0.0.12` en los 23 repositorios (los 22 de la v0.0.11 y ZyTetris),
+> **Estado: publicada el 2026-12-24** con el tag `v0.0.12`. Abierta desde el 2026-11-22. Rama `v0.0.12` en los 23 repositorios (los 22 de la v0.0.11 y ZyTetris),
 > empujada al abrirla; primer commit, el de versión (`b910446`). Es un plan, no un registro: lo hecho, con su
 > verificación, irá a `IMPL_V0012.md`; los hallazgos, a su origen (`ZyDDT/HALLAZGOS/`, el `HALLAZGOS.md` de cada
 > aplicación), y lo que quede abierto, a `ZyDDT/PENDIENTES.md`.

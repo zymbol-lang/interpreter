@@ -1,8 +1,8 @@
 # Implementation Plan — v0.0.12: public alpha — the terminal and text
 
-> **Status: ready, not released.** The author set the release for 2026-12-24. Drafted on 2026-12-17 from the `v0.0.12` branch at
+> **Status: released on 2026-12-24 as the tag `v0.0.12`.** Drafted on 2026-12-17 from the `v0.0.12` branch at
 > `7292db2`, the day the last decision of the plan (D-36) landed. Part I is what has landed,
-> Part II what remains before the tag. When the tag exists, this block says so and names it.
+> Part II what remains before the tag. What was left for the day itself is the installers and the site.
 >
 > **The plan is `ROADMAP_V0012_ES.md`** (in Spanish, the author's working language for it):
 > the theme, the author's decisions D-01…D-38 with what each one turned down, and what is
