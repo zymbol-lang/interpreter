@@ -458,7 +458,7 @@ impl<W: Write> Interpreter<W> {
                 } else {
                     match (self.get_variable_mut(name), &rhs_val) {
                         (Some(Value::Int(curr)), Value::Int(rhs)) => {
-                            // The i53 range is checked before the write.
+                            // The integer range is checked before the write.
                             // This path existed to skip the dispatch and
                             // skipped the range check with it, so
                             // `s = s + 1000000` in a loop walked straight

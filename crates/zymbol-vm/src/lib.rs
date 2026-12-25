@@ -62,7 +62,7 @@ fn map_numeral_number(s: String, block_base: u32) -> String {
 }
 
 fn numeral_int(value: i64, base: u32) -> String { map_numeral_number(value.to_string(), base) }
-fn numeral_float(value: f64, base: u32) -> String { map_numeral_number(value.to_string(), base) }
+fn numeral_float(value: f64, base: u32) -> String { map_numeral_number(num::float_text(value), base) }
 fn numeral_bool(value: bool, base: u32) -> String { format!("#{}", numeral_int(if value { 1 } else { 0 }, base)) }
 
 /// Append `n` to `s` in the active script. In ASCII mode — the default, and the
@@ -173,7 +173,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Int(n) => write!(f, "{}", n),
-            Value::Float(n) => write!(f, "{}", n),
+            Value::Float(n) => f.write_str(&num::float_text(*n)),
             Value::String(s) => write!(f, "{}", s.as_ref()),
             Value::Char(c) => write!(f, "{}", c),
             Value::Bool(b) => write!(f, "{}", if *b { "#1" } else { "#0" }),
@@ -459,7 +459,7 @@ impl Value {
     fn type_metadata(&self) -> (&'static str, i64) {
         let count = match self {
             Value::Int(n) => n.to_string().len() as i64,
-            Value::Float(fl) => fl.to_string().len() as i64,
+            Value::Float(fl) => num::float_text(*fl).len() as i64,
             Value::String(s) => s.as_ref().chars().count() as i64,
             Value::Char(_) | Value::Bool(_) => 1,
             Value::Array(a) => a.as_ref().len() as i64,
@@ -483,8 +483,7 @@ impl Value {
             (Value::Float(a), Value::Float(b)) => a == b,
             // Int/Float promotion, to match the ordering comparisons and the
             // tree-walker. See zymbol-interpreter::values_equal_static.
-            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
-            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => num::cmp_int_float(*a, *b) == Some(std::cmp::Ordering::Equal),
             (Value::String(a), Value::String(b)) => a.as_ref() == b.as_ref(),
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
@@ -753,7 +752,6 @@ fn fmt_comma_digits(digits: &str) -> String {
     out
 }
 
-/// Format with thousands separators: prec_kind 0=none, 1=round, 2=truncate
 /// The decimal count held in a register, for the `*Dyn` format opcodes.
 fn vm_precision_from(v: &Value) -> Result<u32, VmError> {
     match v {
@@ -781,8 +779,30 @@ fn vm_number_from(v: &Value) -> Result<f64, VmError> {
     }
 }
 
-/// Map the ASCII digits of a formatted number into the active numeral script.
-fn vm_fmt_thousands(num: f64, prec_kind: u8, prec_n: u32) -> String {
+/// The number `#,` and `#^` write: an Int stays an Int, so that its own digits
+/// are written and not those of the nearest double. `None` is not a number.
+fn vm_written_from(v: &Value) -> Option<num::Num> {
+    match v {
+        Value::Int(n) => Some(num::Num::Int(*n)),
+        Value::Float(f) => Some(num::Num::Float(*f)),
+        other => {
+            let text = other.to_string();
+            let text = ascii_digits(text.trim());
+            match text.parse::<i64>() {
+                Ok(n) if num::in_int_range(n) => Some(num::Num::Int(n)),
+                _ => text.parse::<f64>().ok().map(num::Num::Float),
+            }
+        }
+    }
+}
+
+/// Format with thousands separators: prec_kind 0=none, 1=round, 2=truncate
+fn vm_fmt_thousands(v: num::Num, prec_kind: u8, prec_n: u32) -> String {
+    let num = match v {
+        num::Num::Int(n) => return num::thousands_int(n, if prec_kind == 0 { 0 } else { prec_n }),
+        num::Num::Float(f) => f,
+        num::Num::None => return String::new(),
+    };
     let num = match prec_kind {
         1 => num::round_written(num, prec_n),
         2 => num::trunc_written(num, prec_n),
@@ -795,7 +815,7 @@ fn vm_fmt_thousands(num: f64, prec_kind: u8, prec_n: u32) -> String {
     let mut s = fmt_comma_digits(&format!("{int_part}"));
     match prec_kind {
         0 => {
-            let full_s = format!("{}", abs_f);
+            let full_s = num::float_text(abs_f);
             if let Some(dot_pos) = full_s.find('.') {
                 s.push_str(&full_s[dot_pos..]);
             }
@@ -815,9 +835,15 @@ fn vm_fmt_thousands(num: f64, prec_kind: u8, prec_n: u32) -> String {
 }
 
 /// Format in scientific notation: prec_kind 0=none, 1=round, 2=truncate
-fn vm_fmt_scientific(num: f64, prec_kind: u8, prec_n: u32) -> String {
+fn vm_fmt_scientific(v: num::Num, prec_kind: u8, prec_n: u32) -> String {
+    let num = match v {
+        num::Num::Int(n) if prec_kind == 0 => return format!("{n:e}"),
+        num::Num::Int(n) => return num::sci_written_int(n, prec_n, prec_kind == 1),
+        num::Num::Float(f) => f,
+        num::Num::None => return String::new(),
+    };
     match prec_kind {
-        0 => format!("{:e}", num),
+        0 => num::sci_text(num),
         1 => num::sci_written(num, prec_n, true),
         _ => num::sci_written(num, prec_n, false),
     }
@@ -831,7 +857,7 @@ fn vm_fmt_scientific(num: f64, prec_kind: u8, prec_n: u32) -> String {
 fn num_eq_imm(v: &Value, imm: i64) -> Option<bool> {
     match v {
         Value::Int(n) => Some(*n == imm),
-        Value::Float(f) => Some(*f == imm as f64),
+        Value::Float(f) => Some(num::cmp_int_float(imm, *f) == Some(std::cmp::Ordering::Equal)),
         _ => None,
     }
 }
@@ -857,17 +883,22 @@ fn cmp_order(va: &Value, vb: &Value) -> Option<i32> {
     // NaN has no ordering against anything, itself included. Folding that into
     // `Equal` made `nan <= 1.0` and `nan >= 1.0` both true.
     fn f_ord(x: f64, y: f64) -> i32 { x.partial_cmp(&y).map_or(INCOMPARABLE, ord) }
+    // An Int against a Float, exactly (D-16): `as f64` rounds above 2⁵³.
+    fn if_ord(x: i64, y: f64) -> i32 { num::cmp_int_float(x, y).map_or(INCOMPARABLE, ord) }
+    fn fi_ord(x: f64, y: i64) -> i32 { num::cmp_int_float(y, x).map_or(INCOMPARABLE, |o| ord(o.reverse())) }
 
     match (va, vb) {
         (Value::Int(x), Value::Int(y))     => Some(ord(x.cmp(y))),
         (Value::Float(x), Value::Float(y)) => Some(f_ord(*x, *y)),
-        (Value::Int(x), Value::Float(y))   => Some(f_ord(*x as f64, *y)),
-        (Value::Float(x), Value::Int(y))   => Some(f_ord(*x, *y as f64)),
+        (Value::Int(x), Value::Float(y))   => Some(if_ord(*x, *y)),
+        (Value::Float(x), Value::Int(y))   => Some(fi_ord(*x, *y)),
         (Value::Char(x), Value::Char(y))   => Some(ord(x.cmp(y))),
         (Value::Bool(x), Value::Bool(y))   => Some(ord(x.cmp(y))),
         (Value::String(x), Value::String(y)) => {
             match (as_int(x.as_str()), as_int(y.as_str())) {
                 (Some(a), Some(b)) => Some(ord(a.cmp(&b))),
+                (Some(a), None) if as_f64(y.as_str()).is_some() => as_f64(y.as_str()).map(|f| if_ord(a, f)),
+                (None, Some(b)) if as_f64(x.as_str()).is_some() => as_f64(x.as_str()).map(|f| fi_ord(f, b)),
                 _ => match (as_f64(x.as_str()), as_f64(y.as_str())) {
                     (Some(a), Some(b)) => Some(f_ord(a, b)),
                     _ => Some(ord(x.as_str().cmp(y.as_str()))),
@@ -876,14 +907,20 @@ fn cmp_order(va: &Value, vb: &Value) -> Option<i32> {
         }
         (Value::String(s), Value::Int(i)) => match as_int(s.as_str()) {
             Some(n) => Some(ord(n.cmp(i))),
-            None => as_f64(s.as_str()).map(|f| f_ord(f, *i as f64)),
+            None => as_f64(s.as_str()).map(|f| fi_ord(f, *i)),
         },
         (Value::Int(i), Value::String(s)) => match as_int(s.as_str()) {
             Some(n) => Some(ord(i.cmp(&n))),
-            None => as_f64(s.as_str()).map(|f| f_ord(*i as f64, f)),
+            None => as_f64(s.as_str()).map(|f| if_ord(*i, f)),
         },
-        (Value::String(s), Value::Float(f)) => as_f64(s.as_str()).map(|n| f_ord(n, *f)),
-        (Value::Float(f), Value::String(s)) => as_f64(s.as_str()).map(|n| f_ord(*f, n)),
+        (Value::String(s), Value::Float(f)) => match as_int(s.as_str()) {
+            Some(n) => Some(if_ord(n, *f)),
+            None => as_f64(s.as_str()).map(|n| f_ord(n, *f)),
+        },
+        (Value::Float(f), Value::String(s)) => match as_int(s.as_str()) {
+            Some(n) => Some(fi_ord(*f, n)),
+            None => as_f64(s.as_str()).map(|n| f_ord(*f, n)),
+        },
         // ZYVM-001: a tuple used to compare element by element here, so
         // `(1, 2) < (3, 4)` answered `#1` under the VM and was refused by the
         // tree-walker. The tuple is positional and heterogeneous — `(1, "a") <
@@ -993,8 +1030,8 @@ fn cmp_direct(va: &Value, vb: &Value) -> i32 {
         // false and `!=` is true — which is what IEEE-754 says about NaN, and
         // what the other three engines already did.
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).map_or(INCOMPARABLE, ord),
-        (Value::Int(x), Value::Float(y))   => (*x as f64).partial_cmp(y).map_or(INCOMPARABLE, ord),
-        (Value::Float(x), Value::Int(y))   => x.partial_cmp(&(*y as f64)).map_or(INCOMPARABLE, ord),
+        (Value::Int(x), Value::Float(y))   => num::cmp_int_float(*x, *y).map_or(INCOMPARABLE, ord),
+        (Value::Float(x), Value::Int(y))   => num::cmp_int_float(*y, *x).map_or(INCOMPARABLE, |o| ord(o.reverse())),
         (Value::String(x), Value::String(y)) => ord(x.as_str().cmp(y.as_str())),
         (Value::Char(x), Value::Char(y))   => ord(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y))   => ord(x.cmp(y)),
@@ -2548,13 +2585,11 @@ impl<W: Write> VM<W> {
                             rreg!(cnt).type_label(), rreg!(end).type_label()
                         ))),
                     };
-                    // Both within ±(2^53−1), so neither sum leaves an i64.
+                    // A step that leaves an i64 has left the range too.
                     let again = if matches!(rreg!(fwd), Value::Bool(true)) {
-                        let next = c + s;
-                        (next <= e).then_some(next)
+                        c.checked_add(s).filter(|next| *next <= e)
                     } else {
-                        let next = c - s;
-                        (next >= e).then_some(next)
+                        c.checked_sub(s).filter(|next| *next >= e)
                     };
                     if let Some(next) = again {
                         wreg!(cnt, Value::Int(next));
@@ -3278,7 +3313,7 @@ impl<W: Write> VM<W> {
                     let (lo, hi) = match len_of {
                         Some(len) => {
                             let start = lo_raw - 1;
-                            let end = start + n;
+                            let end = start.saturating_add(n);
                             if start > len as i64 || end > len as i64 {
                                 raise!(VmError::IndexMsg(format!(
                                     "$-[{}:{}] out of bounds for collection of length {}", lo_raw, n, len)));
@@ -4807,11 +4842,13 @@ impl<W: Write> VM<W> {
                         Ok(n) => n,
                         Err(e) => raise!(e),
                     };
-                    let f = match vm_number_from(rreg!(src)) {
-                        Ok(f) => f,
-                        Err(e) => raise!(e),
+                    let v = match vm_written_from(rreg!(src)) {
+                        Some(v) => v,
+                        // The tree-walker rejects a non-number here; returning
+                        // 0.0 silently made the two engines disagree.
+                        None => raise!(VmError::TypeMsg(format!("format expressions only work with numbers, got {}", rreg!(src).type_label()))),
                     };
-                    let s = map_numeral_number(vm_fmt_thousands(f, prec_kind, n), self.numeral_mode);
+                    let s = map_numeral_number(vm_fmt_thousands(v, prec_kind, n), self.numeral_mode);
                     wreg!(dst, Value::String(ZyStr::new(s)));
                 }
                 &Instruction::FmtScientificDyn(dst, src, prec_kind, prec_reg) => {
@@ -4819,11 +4856,13 @@ impl<W: Write> VM<W> {
                         Ok(n) => n,
                         Err(e) => raise!(e),
                     };
-                    let f = match vm_number_from(rreg!(src)) {
-                        Ok(f) => f,
-                        Err(e) => raise!(e),
+                    let v = match vm_written_from(rreg!(src)) {
+                        Some(v) => v,
+                        // The tree-walker rejects a non-number here; returning
+                        // 0.0 silently made the two engines disagree.
+                        None => raise!(VmError::TypeMsg(format!("format expressions only work with numbers, got {}", rreg!(src).type_label()))),
                     };
-                    let s = map_numeral_number(vm_fmt_scientific(f, prec_kind, n), self.numeral_mode);
+                    let s = map_numeral_number(vm_fmt_scientific(v, prec_kind, n), self.numeral_mode);
                     wreg!(dst, Value::String(ZyStr::new(s)));
                 }
                 &Instruction::RoundFloatDyn(dst, src, prec_reg) => {
@@ -4849,29 +4888,23 @@ impl<W: Write> VM<W> {
                     wreg!(dst, Value::Float(num::trunc_written(f, n)));
                 }
                 &Instruction::FmtThousands(dst, src, prec_kind, prec_n) => {
-                    let f = match rreg!(src) {
-                        Value::Int(n) => *n as f64,
-                        Value::Float(f) => *f,
-                        other => match ascii_digits(other.to_string().trim()).parse::<f64>() {
-                            Ok(f) => f,
-                            // The tree-walker rejects a non-number here; returning
-                            // 0.0 silently made the two engines disagree.
-                            Err(_) => raise!(VmError::TypeMsg(format!("format expressions only work with numbers, got {}", other.type_label()))),
-                        },
+                    let v = match vm_written_from(rreg!(src)) {
+                        Some(v) => v,
+                        // The tree-walker rejects a non-number here; returning
+                        // 0.0 silently made the two engines disagree.
+                        None => raise!(VmError::TypeMsg(format!("format expressions only work with numbers, got {}", rreg!(src).type_label()))),
                     };
-                    let s = map_numeral_number(vm_fmt_thousands(f, prec_kind, prec_n), self.numeral_mode);
+                    let s = map_numeral_number(vm_fmt_thousands(v, prec_kind, prec_n), self.numeral_mode);
                     wreg!(dst, Value::String(ZyStr::new(s)));
                 }
                 &Instruction::FmtScientific(dst, src, prec_kind, prec_n) => {
-                    let f = match rreg!(src) {
-                        Value::Int(n) => *n as f64,
-                        Value::Float(f) => *f,
-                        other => match ascii_digits(other.to_string().trim()).parse::<f64>() {
-                            Ok(f) => f,
-                            Err(_) => raise!(VmError::TypeMsg(format!("format expressions only work with numbers, got {}", other.type_label()))),
-                        },
+                    let v = match vm_written_from(rreg!(src)) {
+                        Some(v) => v,
+                        // The tree-walker rejects a non-number here; returning
+                        // 0.0 silently made the two engines disagree.
+                        None => raise!(VmError::TypeMsg(format!("format expressions only work with numbers, got {}", rreg!(src).type_label()))),
                     };
-                    let s = map_numeral_number(vm_fmt_scientific(f, prec_kind, prec_n), self.numeral_mode);
+                    let s = map_numeral_number(vm_fmt_scientific(v, prec_kind, prec_n), self.numeral_mode);
                     wreg!(dst, Value::String(ZyStr::new(s)));
                 }
 
@@ -5609,7 +5642,7 @@ fn count_span(lo: i64, n: i64, len: usize) -> Result<(usize, usize), VmError> {
     if n < 0 {
         return Err(VmError::IndexMsg(format!("slice count must be non-negative, got {}", n)));
     }
-    let end = start + n;
+    let end = start.saturating_add(n);
     if start < 0 || start > l || end > l {
         return Err(VmError::IndexMsg(format!(
             "slice indices out of bounds: [{}:{}] for collection of length {}", lo, n, len)));
@@ -5913,8 +5946,8 @@ fn vm_natural_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
         (Value::Int(x), Value::Int(y))       => x.cmp(y),
         (Value::Float(x), Value::Float(y))   => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Int(x), Value::Float(y))     => (*x as f64).partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Float(x), Value::Int(y))     => x.partial_cmp(&(*y as f64)).unwrap_or(std::cmp::Ordering::Equal),
+        (Value::Int(x), Value::Float(y))     => num::cmp_int_float(*x, *y).unwrap_or(std::cmp::Ordering::Equal),
+        (Value::Float(x), Value::Int(y))     => num::cmp_int_float(*y, *x).unwrap_or(std::cmp::Ordering::Equal).reverse(),
         (Value::String(x), Value::String(y)) => x.cmp(y),
         (Value::Char(x), Value::Char(y))     => x.cmp(y),
         (Value::Bool(x), Value::Bool(y))     => x.cmp(y),

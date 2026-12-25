@@ -1574,7 +1574,7 @@ Related operators:
 - Index out of bounds: `arr[99]` when array has fewer elements
 - Division by zero: `x / 0`, `x /! 0`; modulo by zero: `x % 0`
 - `/!` with a Float: `7.5 /! 2` — `##Type`; it divides two Ints (v0.0.13)
-- Integer overflow: any result outside ±(2⁵³ − 1) — see [Numeric limits](#numeric-limits)
+- Integer overflow: any result outside ±(2⁶³ − 1) — see [Numeric limits](#numeric-limits)
 - Dictionary key not found: `d.nonexistent` — `##Key`
 - More than 10 000 calls active at once — `##Depth` (below)
 - A growth that would leave the system without its reserve of memory — `##Memory` (below)
@@ -1643,7 +1643,7 @@ r = leer_regla("")
 
 | Type | Range | Leaving it |
 | --- | --- | --- |
-| `Int` | −9007199254740991 … 9007199254740991, i.e. ±(2⁵³ − 1) | `##Range` error |
+| `Int` | −9223372036854775807 … 9223372036854775807, i.e. ±(2⁶³ − 1) | `##Range` error |
 | `Float` | IEEE-754 binary64 | `inf` / `-inf` — a value, not an error |
 
 **Float semantics** are IEEE-754 throughout, which is narrower than "whatever the
@@ -1651,10 +1651,10 @@ host language does" and had to be made so in all four engines:
 
 | | Rule |
 | --- | --- |
-| `==` | **Exact.** No tolerance. `0.1 + 0.2 == 0.3` is `#0`. Int/Float promotion applies first, so `1.0 == 1` is `#1`. Collections compare **by value** (a dictionary by keys and values, order irrelevant); a function compares **by identity** — two names for one function are equal, two functions with the same body are not (v0.0.9). `==` **never coerces and never constrains**: `"5" == 5` is `#0`, and a parameter compared against a known type is not thereby that type. |
+| `==` | **Exact.** No tolerance. `0.1 + 0.2 == 0.3` is `#0`. An Int and a Float are compared by their exact values, so `1.0 == 1` is `#1` and `9007199254740993 == 9007199254740992.0` is `#0` (D-16, v0.0.13). Collections compare **by value** (a dictionary by keys and values, order irrelevant); a function compares **by identity** — two names for one function are equal, two functions with the same body are not (v0.0.9). `==` **never coerces and never constrains**: `"5" == 5` is `#0`, and a parameter compared against a known type is not thereby that type. |
 | `NaN` | False in **every** direction, itself included: `n == n`, `n < 1.0`, `n <= 1.0` and `n >= 1.0` are all `#0`; only `n <> n` is `#1`. |
 | `-0.0` | Keeps its sign in output: prints `-0`. |
-| Output | Always plain digits, never an exponent — `1.0e21` prints `1000000000000000000000`. Ask for scientific notation with `#^`. |
+| Output | Always plain digits, never an exponent — `1.0e21` prints `1000000000000000000000`. Ask for scientific notation with `#^`. The digits are the fewest that read back as the same value; of two equally near, the even one (`1250000000000003.25` prints `1250000000000003.2`, D-19, v0.0.13). |
 
 > The tree-walker used to compare floats with an **absolute** tolerance
 > (`|a−b| < f64::EPSILON`), which called `1e-20` and `-5e-20` equal, broke
@@ -1665,17 +1665,14 @@ host language does" and had to be made so in all four engines:
 > collapsed NaN into *equal* somewhere. `<`, `<=`, `>`, `>=` now test an
 > `INCOMPARABLE` code rather than the sign of a comparison result.
 
-The integer bound is the mantissa of a double, chosen so that **every engine
-represents every Zymbol integer exactly and natively**: `i64` in the tree-walker
-and the register VM, a `Number` in the browser, and — when the bound was
-chosen — OCaml's 63-bit `int` in `zyml`. Nothing is boxed, nothing is a
-`BigInt`, and no engine is approximating, which is why an integer means one
-thing across all of them.
+**Every engine holds every Zymbol integer exactly.** The tree-walker and the
+register VM use an `i64`, all of it but its one asymmetric value, `i64::MIN`. The
+browser engines use a `Number` while the value is within ±(2⁵³ − 1) and a
+`BigInt` outside (`web/src/zymbol/int64.js`), so that small integers cost what
+they did.
 
-**The browser is the constraint that binds**, and it still does: `Number` is an
-f64, so 2⁵³−1 is where exactness ends. OCaml's 63-bit `int` was the looser of
-the two and would have allowed more; `zyml` was retired on 2026-08-17 and the
-bound does not move, because the engine that set it is the one still shipping.
+From v0.0.9 to v0.0.12 the range was ±(2⁵³ − 1), the integers a double holds
+exactly, because the browser engines had only `Number` (D-03, v0.0.13).
 
 Before v0.0.9 there was no rule at all and each engine used its host's. The same
 program gave four answers — this is the observation the rule exists to answer,
@@ -1693,20 +1690,20 @@ kept verbatim although `zyml` has since been retired:
 
 | Source | Example |
 | --- | --- |
-| `+`, `-`, `*`, `^` | `9007199254740991 + 1` → `integer overflow: 9007199254740991 + 1` |
-| An integer literal | `9223372036854775807` → `integer literal out of range` (lexical, not runtime) |
+| `+`, `-`, `*`, `^` | `9223372036854775807 + 1` → `integer overflow: 9223372036854775807 + 1` |
+| An integer literal | `9223372036854775808` → `integer literal out of range` (lexical, not runtime) |
 | `###` / `##!` on a float | `###1.0e300` → `integer overflow: ### cannot represent this float` |
 | `\|n\|` on an Int that is no character | `\|1114112\|`, `\|55296\|`, `\|(0 - 1)\|` → `character out of range: \|…\| cannot represent this code` |
 | `\|…\|` reading a text whose code is no character | `\|"0x110000"\|`, `\|"55296"\|` → `character out of range: \|…\| cannot represent this code` |
-| a text in a base past the integer range | `0x\|"0x20000000000000"\|` → `integer overflow: '20000000000000' is past the integer range` |
+| a text in a base past the integer range | `0x\|"0x8000000000000000"\|` → `integer overflow: '8000000000000000' is past the integer range` |
 
 Operations that **cannot** raise it: unary `-` (the range is symmetric), `/` and
 `%` on integers (a quotient or remainder of in-range operands is in range), and
 anything on floats.
 
 Readers of outside data do not raise it either — they degrade, because the data
-is not the program's mistake. A JSON number past the range becomes a `Float`; a
-`BIGINT` column past it stays the `String` the driver sent, like `DECIMAL`; `#|x|`
+is not the program's mistake. A JSON number past the range becomes a `Float`; an
+unsigned `BIGINT` column past it stays the `String` the driver sent, like `DECIMAL`; `#|x|`
 on digits past it returns the string unchanged rather than a rounded number.
 
 > A quantity that may exceed the range — a position hash, an accumulator over a

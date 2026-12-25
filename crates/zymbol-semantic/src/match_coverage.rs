@@ -22,6 +22,7 @@
 //! zyjs mirrors this pass in `matchCoverage` (web/src/zymbol/zymbol.js), with
 //! the same rules, message and positions.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use zymbol_ast::{Expr, LambdaBody, MatchExpr, Pattern, Program, Statement};
 use zymbol_common::{BinaryOp, Literal};
@@ -146,11 +147,11 @@ fn complete(mx: &MatchExpr) -> bool {
     if bools.len() == 2 {
         return true;
     }
-    let cmps: Vec<(BinaryOp, f64)> = alts
+    let cmps: Vec<(BinaryOp, Const)> = alts
         .iter()
         .filter_map(|p| match p {
             Pattern::Comparison(op, x, _) => match fold(x) {
-                Some(Const::Num(k)) => Some((op.clone(), k)),
+                Some(k @ (Const::Int(_) | Const::Float(_))) => Some((op.clone(), k)),
                 _ => None,
             },
             _ => None,
@@ -159,9 +160,13 @@ fn complete(mx: &MatchExpr) -> bool {
     cmps.iter().any(|(lo, a)| {
         cmps.iter().any(|(hi, b)| match (lo, hi) {
             (BinaryOp::Lt | BinaryOp::Le, BinaryOp::Gt | BinaryOp::Ge) => {
-                b < a || (b == a && (matches!(lo, BinaryOp::Le) || matches!(hi, BinaryOp::Ge)))
+                match b.order(*a) {
+                    Some(Ordering::Less) => true,
+                    Some(Ordering::Equal) => matches!(lo, BinaryOp::Le) || matches!(hi, BinaryOp::Ge),
+                    _ => false,
+                }
             }
-            (BinaryOp::Eq, BinaryOp::Neq) => a == b,
+            (BinaryOp::Eq, BinaryOp::Neq) => a.order(*b) == Some(Ordering::Equal),
             _ => false,
         })
     })

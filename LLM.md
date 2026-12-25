@@ -40,7 +40,7 @@ retired on 2026-08-17; it appears in this document only as history.
 12. **`<~` on a parameter is written at the signature AND the call site**, and required in both: `bump(b<~)` → `bump(y<~)`. `bump(y)` is a semantic error. A `<~` slot needs a variable, never an expression.
 13. **The last name of a destructuring pattern absorbs the remainder** (see §7). `(a,b,c) = (1,2,3,4,5)` gives `c = (3,4,5)`.
 14. **Bracket shape is typed:** `[…]` destructures only arrays, `(…)` only tuples. `>>?` returns a **tuple** → `(H, W) = >>?`.
-15. **`Int` is ±(2⁵³−1), fail-closed.** Overflow is a catchable `##Range` error, never a wrap, never a promotion to Float.
+15. **`Int` is ±(2⁶³−1), fail-closed.** Overflow is a catchable `##Range` error, never a wrap, never a promotion to Float.
 
 ---
 
@@ -48,7 +48,7 @@ retired on 2026-08-17; it appears in this document only as history.
 
 | Type | Literal | `#?` symbol | Notes |
 | --- | --- | --- | --- |
-| Int | `42` | `###` | safe integer ±(2⁵³−1); `/!` is its division, `/` leaves the type |
+| Int | `42` | `###` | 64-bit integer ±(2⁶³−1); `/!` is its division, `/` leaves the type |
 | Float | `3.14`, `1.0e10` | `##.` | IEEE-754 double; overflow → `inf` (a value, not an error); `==` exact; NaN false in every direction; prints as digits, never exponent |
 | String | `"hi"`, `"Hi {name}"` | `##"` | interpolation works everywhere; escapes `\n \t \r \0 \\ \' \" \{ \}` (a Char takes the same), any other is an error — a backslash for grep or the shell is `\\`; no `\u{…}`: type the character, or `0x…` |
 | Char | `'A'`, `'↑'`, `0x41`, `0b1010`, `0o17`, `0d99` | `##'` | a base-prefixed literal is a character code, in any range: `0x41` is `'A'`, `0xFF` is `'ÿ'`; its Int is `#|0x41|` |
@@ -308,8 +308,8 @@ locale; `upper`/`lower` may change the length, `ß` → `SS`; `fold` keeps it, f
 `utf8(s)` — the UTF-8 bytes, a String of Chars `0x00`–`0xFF`; `from_utf8(b)` back, a soft `##IO`
 when they are not UTF-8) ·
 `std/bits` (`and or xor shl shr not to_le to_be from_le from_be signed` — the bits of a
-non-negative Int up to 2⁵³ − 1, a Char taken as its code; `not(n, w)` and `signed(n, w)` take
-a width; `to_le(n, k)` writes `k` bytes, 1 to 6). `std/mem` (`available reserve used total` —
+non-negative Int up to 2⁶³ − 1, a Char taken as its code; `not(n, w)` and `signed(n, w)` take
+a width; `to_le(n, k)` writes `k` bytes, 1 to 8). `std/mem` (`available reserve used total` —
 bytes, read live; a soft `##IO` in the browser).
 
 `std/time`: an instant is **milliseconds** since the epoch, always UTC; a date is a

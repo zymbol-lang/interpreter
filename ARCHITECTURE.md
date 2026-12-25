@@ -94,7 +94,7 @@ the compiler's builtin table, and this list.
 It also holds what every engine has to say the same way, which is why it is a crate of
 its own and not a copy in each engine:
 
-- `num` — the numeric model: the safe integer ±(2⁵³ − 1), checked in every engine;
+- `num` — the numeric model: the integer ±(2⁶³ − 1), checked in every engine;
 - `errkind` — which `##` family a runtime error belongs to, read from its message, so
   that `:! ##Div` catches the same failures in the tree-walker, the VM and the browser
   engine;
@@ -184,9 +184,8 @@ Walks the AST directly and evaluates it. It was the default execution mode until
 
 **Runtime `Value` enum**:
 
-> `Int` is stored in an `i64`, but the *language's* integer is narrower: the
-> safe-integer range ±(2⁵³ − 1) defined in `zymbol-common/src/num.rs`. The ten
-> spare bits are headroom for the checks, not range a program can use — every
+> `Int` is stored in an `i64`, and the *language's* integer is all of it but
+> `i64::MIN`: ±(2⁶³ − 1), defined in `zymbol-common/src/num.rs`. Every
 > operation that could produce a value outside it raises `##Range`. See
 > REFERENCE.md § Numeric limits.
 

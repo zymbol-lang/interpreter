@@ -187,7 +187,7 @@ impl<W: Write> Interpreter<W> {
         let type_symbol = crate::type_symbol_of(&value);
         let count: i64 = match &value {
             Value::Int(n) => n.to_string().len() as i64,
-            Value::Float(f) => f.to_string().len() as i64,
+            Value::Float(f) => num::float_text(*f).len() as i64,
             // Code points, as `$#` counts them and as the VM and the browser
             // engine answer `#?`. It was bytes: `"vacía"#?` said 6 here and 5
             // in the other two engines (found by BUG-GOL-015).
@@ -255,9 +255,11 @@ impl<W: Write> Interpreter<W> {
 
         let value = self.eval_expr(&op.expr)?;
 
-        let f: f64 = match value {
-            Value::Int(n) => n as f64,
-            Value::Float(f) => f,
+        // An Int is written by its own digits (v0.0.13): the double nearest
+        // to one above 2⁵³ writes others.
+        let read = match value {
+            Value::Int(n) => num::Num::Int(n),
+            Value::Float(f) => num::Num::Float(f),
             // A string that reads as a number is formatted, as `#.` and `#!`
             // already take one and the VM always did (GLB-029, decided
             // 2026-09-15). Digits in any script, as there.
@@ -266,8 +268,10 @@ impl<W: Write> Interpreter<W> {
                 normalized.parse::<i64>().is_ok() || normalized.parse::<f64>().is_ok()
             } => {
                 let normalized = ascii_digits(s.trim());
-                normalized.parse::<i64>().map(|n| n as f64)
-                    .unwrap_or_else(|_| normalized.parse::<f64>().unwrap_or(0.0))
+                match normalized.parse::<i64>() {
+                    Ok(n) if num::in_int_range(n) => num::Num::Int(n),
+                    _ => num::Num::Float(normalized.parse::<f64>().unwrap_or(0.0)),
+                }
             }
             _ => {
                 return Err(RuntimeError::kinded(
@@ -283,8 +287,18 @@ impl<W: Write> Interpreter<W> {
 
         let precision = self.eval_precision_op(&op.precision, op.span)?;
         let formatted = match op.kind {
-            FormatKind::Thousands => interp_fmt_thousands(f, precision),
-            FormatKind::Scientific => interp_fmt_scientific(f, precision),
+            FormatKind::Thousands => match read {
+                num::Num::Int(n) => num::thousands_int(n, precision.map_or(0, decimals_of)),
+                num::Num::Float(f) => interp_fmt_thousands(f, precision),
+                num::Num::None => unreachable!("read above"),
+            },
+            FormatKind::Scientific => match (read, precision) {
+                (num::Num::Int(n), None) => format!("{n:e}"),
+                (num::Num::Int(n), Some(zymbol_ast::ResolvedPrecision::Round(d))) => num::sci_written_int(n, d, true),
+                (num::Num::Int(n), Some(zymbol_ast::ResolvedPrecision::Truncate(d))) => num::sci_written_int(n, d, false),
+                (num::Num::Float(f), p) => interp_fmt_scientific(f, p),
+                (num::Num::None, _) => unreachable!("read above"),
+            },
         };
 
         // Digits *and* separators follow the active numeral mode, as `>>` and
@@ -467,6 +481,12 @@ impl<W: Write> Interpreter<W> {
 
 // ── Format helpers (free functions) ──────────────────────────────────────────
 
+fn decimals_of(p: zymbol_ast::ResolvedPrecision) -> u32 {
+    match p {
+        zymbol_ast::ResolvedPrecision::Round(n) | zymbol_ast::ResolvedPrecision::Truncate(n) => n,
+    }
+}
+
 /// Format number with thousands separators and optional precision.
 fn interp_fmt_thousands(num: f64, precision: Option<zymbol_ast::ResolvedPrecision>) -> String {
     use zymbol_ast::ResolvedPrecision as PrecisionOp;
@@ -499,7 +519,7 @@ fn interp_fmt_thousands(num: f64, precision: Option<zymbol_ast::ResolvedPrecisio
     match precision {
         None => {
             // No precision: derive fractional part from float's natural representation
-            let full_s = format!("{}", abs_f);
+            let full_s = num::float_text(abs_f);
             if let Some(dot_pos) = full_s.find('.') {
                 s.push_str(&full_s[dot_pos..]);
             }
@@ -524,7 +544,7 @@ fn interp_fmt_thousands(num: f64, precision: Option<zymbol_ast::ResolvedPrecisio
 fn interp_fmt_scientific(num: f64, precision: Option<zymbol_ast::ResolvedPrecision>) -> String {
     use zymbol_ast::ResolvedPrecision as PrecisionOp;
     match precision {
-        None => format!("{:e}", num),
+        None => zymbol_common::num::sci_text(num),
         Some(PrecisionOp::Round(n)) => zymbol_common::num::sci_written(num, n, true),
         Some(PrecisionOp::Truncate(n)) => zymbol_common::num::sci_written(num, n, false),
     }

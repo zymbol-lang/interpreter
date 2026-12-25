@@ -42,7 +42,7 @@ notation of its own, `#(…)`, and `#?` tells the four collections apart — `##
 ([§12b](#12b-dictionaries), [§Type Metadata](#type-metadata-expr)); `std/time`, the clock and the
 civil calendar ([§17](#standard-library-modules-std)); the chained index `m[i][j]` is refused for
 reading as well as writing ([§11c](#refused-chained-arrij)); a top-level `<~` is the program's exit
-status ([§3](#3-output-and-input)); `Int` is a safe integer, fail-closed in every engine
+status ([§3](#3-output-and-input)); `Int` is a 64-bit integer, fail-closed in every engine
 ([§2](#2-data-types)); a module must declare what it exports ([§17](#17-modules)); `@ <expr>` takes
 a count or a condition and never a truthy value ([§8](#8-loops)); and `#|c|` reads a digit in any of
 the 69 supported scripts, while `#,` and `#^` write theirs in the active one ([§18b](#18b-numeral-modes)).
@@ -479,7 +479,7 @@ The following identifiers have conventional meaning but are not reserved: `_err`
 
 | Type | Literal / source | `#?` symbol | Notes |
 |------|-----------------|-------------|-------|
-| Int | `42`, `-7` | `###` | Safe integer: ±(2⁵³ − 1). Leaving the range is a `##Range` error — see [The number model](#the-number-model) |
+| Int | `42`, `-7` | `###` | 64-bit integer: ±(2⁶³ − 1). Leaving the range is a `##Range` error — see [The number model](#the-number-model) |
 | Float | `3.14`, `1.5e10` | `##.` | IEEE-754 double. Scientific notation supported; overflow yields `inf`, which is a value |
 | String | `"text"` | `##"` | Interpolation: `"Hello {name}"` |
 | Char | `'A'` | `##'` | Single Unicode character |
@@ -497,15 +497,15 @@ The following identifiers have conventional meaning but are not reserved: `_err`
 
 Zymbol has two numeric types and one rule each.
 
-**`Int` is a safe integer: −9007199254740991 … 9007199254740991**, that is
-±(2⁵³ − 1). Leaving that range — by arithmetic, by a literal, or by a cast — is a
+**`Int` goes from −9223372036854775807 to 9223372036854775807**, that is
+±(2⁶³ − 1). Leaving that range — by arithmetic, by a literal, or by a cast — is a
 `##Range` error. It is never a wrapped value, never a rounded one, and never a
 silent promotion to `Float`.
 
 ```zymbol
 >>(10 ^ 20) ¶                    // ✗ integer overflow: 10 ^ 20
->>(9007199254740991 + 1) ¶       // ✗ integer overflow: 9007199254740991 + 1
->>(9223372036854775807) ¶        // ✗ integer literal out of range
+>>(9223372036854775807 + 1) ¶    // ✗ integer overflow: 9223372036854775807 + 1
+>>(9223372036854775808) ¶        // ✗ integer literal out of range
 >>(###1.0e300) ¶                 // ✗ integer overflow: ### cannot represent this float
 ```
 
@@ -520,15 +520,26 @@ can say so:
 }
 ```
 
-The bound is the mantissa of a double, not the width of any one implementation.
-That is what makes it *one* rule: every engine — the tree-walker, the register
-VM and the browser engine — holds this range exactly and natively, so an integer
-means the same thing in all three. A wider `Int` would
-have to be approximated somewhere, and an approximation that only shows up past
-2⁵³ is the kind of disagreement nobody finds until it matters.
+It is *one* rule: every engine holds the whole range exactly, the browser's
+included, so an integer means the same thing in all of them.
 
 Negation is total: the range is symmetric, so `-x` is the one integer operation
-that can never overflow.
+that can never overflow. The price is one value: −2⁶³, which an `i64` has, is not
+an `Int`.
+
+*An `Int` is compared with a `Float` exactly.* Neither is rounded to look like the
+other, although a `Float` holds only some of the integers past 2⁵³. An operation
+between the two does give a `Float`, the nearest one:
+
+```zymbol
+n = 9007199254740993              // 2⁵³ + 1: no Float holds it
+>>(n == 9007199254740992.0) ¶     // → #0
+>>(n > 9007199254740992.0) ¶      // → #1
+>>(n * 1.0) ¶                     // → 9007199254740992
+```
+
+> Since v0.0.13 (D-03, D-16). Before, the range was ±(2⁵³ − 1), the integers a
+> double holds exactly, and `n` was refused as a literal.
 
 **`Float` is an IEEE-754 double**, and keeps IEEE-754 semantics — all of them,
 not just the arithmetic.
@@ -4318,7 +4329,7 @@ r6 = 7 |> (x -> x * factor)
 | `##Div` | Division by zero |
 | `##Index` | Index out of bounds |
 | `##Key` | Key not in a dictionary |
-| `##Range` | Outside the safe integer range — or a code that is no character, given to `0d\|n\|` or read by `0x\|…\|` |
+| `##Range` | Outside the integer range — or a code that is no character, given to `0d\|n\|` or read by `0x\|…\|` |
 | `##Type` | Type mismatch |
 | `##Parse` | Data parsing failure — also a text read as a number that it is not: compared with one (`"a" < 10`), rounded, truncated or converted by base |
 | `##IO` | File / system operations |
@@ -4895,18 +4906,18 @@ before, the only way from a text to its bytes was to write it to a file and read
 > `ZyTetris/HALLAZGOS.md`).
 
 **`std/bits` — the bits of an integer, and words of several bytes.** An integer of Zymbol
-has no width: it goes from −(2⁵³ − 1) to 2⁵³ − 1, and an overflow is an error, not a wrap.
-So the bits are those of a **non-negative** integer, up to 2⁵³ − 1, and the two operations
+has no width: it goes from −(2⁶³ − 1) to 2⁶³ − 1, and an overflow is an error, not a wrap.
+So the bits are those of a **non-negative** integer, up to 2⁶³ − 1, and the two operations
 that need a width take one. A Char is its code, as `#|c|` reads it, so the byte literals
 go in as they are written.
 
 - `and(a, b)`, `or(a, b)`, `xor(a, b)` work bit by bit.
 - `shl(n, k)` and `shr(n, k)` shift by `k` places, `k` from 0. A `shl` past the range is
   an overflow, as `*` past it is; a `shr` runs out to 0.
-- `not(n, w)` inverts the `w` low bits, `w` from 1 to 53: `not(0x0F, 8)` is 240.
+- `not(n, w)` inverts the `w` low bits, `w` from 1 to 63: `not(0x0F, 8)` is 240.
 - `to_le(n, k)` and `to_be(n, k)` write `n` in `k` bytes, little or big end first: a
-  String of `k` Chars from `0x00` to `0xFF`, the form a buffer takes. `k` goes from 1 to 6.
-- `from_le(s)` and `from_be(s)` read the number those 1 to 6 bytes write.
+  String of `k` Chars from `0x00` to `0xFF`, the form a buffer takes. `k` goes from 1 to 8.
+- `from_le(s)` and `from_be(s)` read the number those 1 to 8 bytes write.
 - `signed(n, w)` reads a `w`-bit word in two's complement: `signed(0xFF, 8)` is −1.
 
 ```zymbol
@@ -4920,9 +4931,11 @@ w = b::to_le(4660, 2)
 
 A negative operand, a width or a size outside its range, a number that does not fit, and
 a Char past `0xFF` in a word are `##Range`; an argument of the wrong type is a `##Type`.
-Six bytes is the widest word: seven could name a number past 2⁵³.
+Eight bytes is the widest word. Read, one with its first bit set names a number past the
+range, and is a `##Range`.
 
-> Since v0.0.12 (D-28; `zymbol-design/BYTES.md`, B-4 and B-5). Before that, bits were
+> Since v0.0.12 (D-28; `zymbol-design/BYTES.md`, B-4 and B-5); words of 7 and 8 bytes and
+> widths from 54 to 63 since v0.0.13 (D-17). Before v0.0.12, bits were
 > arithmetic — `n /! 2 ^ k % 2` — and `and` was a loop over eight of them.
 
 **`std/mem` — the memory a program has.** Four numbers, in bytes, read at the moment they

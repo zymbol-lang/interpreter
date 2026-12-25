@@ -25,9 +25,10 @@
 //! zyjs mirrors this pass in `unreachableCode` (web/src/zymbol/zymbol.js),
 //! with the same shapes, the same folding and the same positions.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use zymbol_ast::{Block, Expr, LambdaBody, Program, Statement};
-use zymbol_common::{BinaryOp, Literal, UnaryOp};
+use zymbol_common::{num, BinaryOp, Literal, UnaryOp};
 use zymbol_error::Diagnostic;
 
 use crate::last_use::walk_sub_exprs;
@@ -54,22 +55,38 @@ const HELP_CONSTANT: &str = "remove the dead code, or make the condition depend 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Const {
     Bool(bool),
-    Num(f64),
+    Int(i64),
+    Float(f64),
+}
+
+impl Const {
+    /// The order of two numbers, exactly, as the engines compare them (D-16).
+    /// `None` when either is not a number, or is NaN.
+    pub(crate) fn order(self, other: Const) -> Option<Ordering> {
+        match (self, other) {
+            (Const::Int(x), Const::Int(y)) => Some(x.cmp(&y)),
+            (Const::Float(x), Const::Float(y)) => x.partial_cmp(&y),
+            (Const::Int(x), Const::Float(y)) => num::cmp_int_float(x, y),
+            (Const::Float(x), Const::Int(y)) => num::cmp_int_float(y, x).map(Ordering::reverse),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn fold(e: &Expr) -> Option<Const> {
     match e {
         Expr::Literal(lit) => match lit.value {
             Literal::Bool(b) => Some(Const::Bool(b)),
-            Literal::Int(n) => Some(Const::Num(n as f64)),
-            Literal::Float(x) => Some(Const::Num(x)),
+            Literal::Int(n) => Some(Const::Int(n)),
+            Literal::Float(x) => Some(Const::Float(x)),
             _ => None,
         },
         Expr::Group(g) => fold(&g.expr),
         Expr::Unary(u) => match (u.op, fold(&u.operand)?) {
             (UnaryOp::Not, Const::Bool(b)) => Some(Const::Bool(!b)),
-            (UnaryOp::Neg, Const::Num(n)) => Some(Const::Num(-n)),
-            (UnaryOp::Pos, Const::Num(n)) => Some(Const::Num(n)),
+            (UnaryOp::Neg, Const::Int(n)) => Some(Const::Int(-n)),
+            (UnaryOp::Neg, Const::Float(n)) => Some(Const::Float(-n)),
+            (UnaryOp::Pos, n @ (Const::Int(_) | Const::Float(_))) => Some(n),
             _ => None,
         },
         Expr::Binary(b) => {
@@ -79,12 +96,13 @@ pub(crate) fn fold(e: &Expr) -> Option<Const> {
                 (BinaryOp::Or, Const::Bool(x), Const::Bool(y)) => Some(Const::Bool(x || y)),
                 (BinaryOp::Eq, Const::Bool(x), Const::Bool(y)) => Some(Const::Bool(x == y)),
                 (BinaryOp::Neq, Const::Bool(x), Const::Bool(y)) => Some(Const::Bool(x != y)),
-                (BinaryOp::Eq, Const::Num(x), Const::Num(y)) => Some(Const::Bool(x == y)),
-                (BinaryOp::Neq, Const::Num(x), Const::Num(y)) => Some(Const::Bool(x != y)),
-                (BinaryOp::Lt, Const::Num(x), Const::Num(y)) => Some(Const::Bool(x < y)),
-                (BinaryOp::Le, Const::Num(x), Const::Num(y)) => Some(Const::Bool(x <= y)),
-                (BinaryOp::Gt, Const::Num(x), Const::Num(y)) => Some(Const::Bool(x > y)),
-                (BinaryOp::Ge, Const::Num(x), Const::Num(y)) => Some(Const::Bool(x >= y)),
+                (_, Const::Bool(_), _) | (_, _, Const::Bool(_)) => None,
+                (BinaryOp::Eq, x, y) => Some(Const::Bool(x.order(y) == Some(Ordering::Equal))),
+                (BinaryOp::Neq, x, y) => Some(Const::Bool(x.order(y) != Some(Ordering::Equal))),
+                (BinaryOp::Lt, x, y) => Some(Const::Bool(x.order(y).is_some_and(Ordering::is_lt))),
+                (BinaryOp::Le, x, y) => Some(Const::Bool(x.order(y).is_some_and(Ordering::is_le))),
+                (BinaryOp::Gt, x, y) => Some(Const::Bool(x.order(y).is_some_and(Ordering::is_gt))),
+                (BinaryOp::Ge, x, y) => Some(Const::Bool(x.order(y).is_some_and(Ordering::is_ge))),
                 _ => None,
             }
         }

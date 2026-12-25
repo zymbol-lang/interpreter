@@ -114,13 +114,13 @@ impl<W: Write> Interpreter<W> {
                             BinaryOp::Ge  => return Ok(Value::Bool(l >= r)),
                             BinaryOp::Eq  => return Ok(Value::Bool(l == r)),
                             BinaryOp::Neq => return Ok(Value::Bool(l != r)),
-                            // The i53 range is checked here, not only on the
+                            // The integer range is checked here, not only on the
                             // slow path. These arms used to wrap, so
                             // `>>(9007199254740991 + 1)` raised ##Range on a
                             // literal — constant-folded — and answered
                             // 9007199254740992 the moment the same value came
                             // from a variable, which is the shape every real
-                            // program has (DM-01).
+                            // program has (DM-01; the range was ±(2^53 − 1) then).
                             BinaryOp::Add => return int_result(num::add(l, r), l, "+", r, &binary.span),
                             BinaryOp::Sub => return int_result(num::sub(l, r), l, "-", r, &binary.span),
                             BinaryOp::Mul => return int_result(num::mul(l, r), l, "*", r, &binary.span),

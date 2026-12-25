@@ -19,6 +19,9 @@
 | `#.2\|1.005\|` is `1` | `1.01`: it rounds the digits as written, a half away from zero | — |
 | `#!2\|0.29\|` is `0.28` | `0.29`: it cuts the digits as written | — |
 | an error in `:>` replaces the one already leaving | the first one is the one that comes out | — |
+| `9007199254740991 + 1` is `##Range` | `9007199254740992`: an Int goes to ±(2⁶³ − 1) | a program that used the old limit as its own compares with it |
+| a JSON integer past 2⁵³ is a rounded Float; a `BIGINT` past it, a String | both are an Int, exact | — |
+| `1250000000000003.25` prints `…3.3` in the Rust engines | `…3.2`, as in Python and the browser | — |
 
 ## What landed
 
@@ -53,6 +56,34 @@ answer the old `85` was hiding.
 Of the 751 programs of the corpus that the engines are compared on, only the 8 whose subject is
 `/` changed their output.
 
+### Integers of 64 bits (D-03, D-16 to D-19; 2026-12-25)
+
+- **The range is ±(2⁶³ − 1).** `zymbol_common::num` holds the rule for the Rust engines: an `i64`, all of it but
+  `i64::MIN`, so that `-x` never fails. `web/src/zymbol/int64.js` holds it for the browser's: a `Number` within ±(2⁵³ − 1)
+  and a `BigInt` outside, one form for each value, so that small integers never meet a `BigInt`. It replaces `intdiv.js`.
+- **`/` of two Ints is rounded once.** Turning both operands into Floats first rounds twice when they are large; the
+  quotient is computed exactly and rounded at the end, as Python does.
+- **An Int against a Float is exact** (D-16), in the comparisons, `==`, `$?`, `??`, the natural order of `$^` and the
+  checker's constant conditions.
+- **`#,` and `#^` write an Int by its own digits.** `std/bits` takes words of 8 bytes and widths of 63 bits (D-17).
+  `std/time` keeps its own limit, ±(2⁵³ − 1) ms, which is ±287 396 years (D-18).
+- **The text of a Float** is the even one of two equally near (D-19, GLB-165), which the comparison with Python found.
+
+**How it was checked.** A generator writes programs of 1 500 random operations —arithmetic, comparisons of Int and Float,
+casts, formats—, weighted towards the edges of 2⁵³ and 2⁶³, and Python says what each must print: 16 500 operations, no
+difference in any of the four engines. Two cells of ZyDDT keep the edges, with the same oracle. Three differences that
+v0.0.12 already had came out on the way: GLB-165, ZYJS-079 and ZYJS-080.
+
+**The dispatch loop of the browser's VM was 1 500 bytes from a cliff.** V8 compiles a function only up to 61 440 bytes of
+bytecode; `exec` had 59 941, and with this step's changes it reached 61 639. Every answer stayed right and a loop of `%`
+ran 8.7 times slower. The instructions that walk a whole value went to a function of their own, `exec` has 47 155 bytes,
+and `web/tests/test_vm_size.mjs` fails before the limit.
+
 ## What is measured
 
-Pending: it is filled in when the plan is closed.
+**The cost of the 64-bit integer in the browser** (2026-12-25; CPU time, the previous engine and the new one in turn, the
+best of three runs, on `zyquality/bench/big/`): `zymbol_vm.js`, ×0.967 over eight programs, from ×0.90 (`collatz`) to
+×1.02 (`loop_mod`); `zymbol.js`, ×0.99 over three. Not slower.
+
+
+The rest is filled in when the plan is closed.

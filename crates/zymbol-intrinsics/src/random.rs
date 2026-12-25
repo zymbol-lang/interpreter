@@ -58,8 +58,10 @@ pub fn next(entropy: impl FnOnce() -> u64) -> u64 {
 
 /// `random::entero(lo, hi)`: an Int in `[lo, hi]`, with `hi >= lo`.
 pub fn entero(lo: i64, hi: i64, entropy: impl FnOnce() -> u64) -> i64 {
-    let range = (hi - lo + 1) as u64;
-    lo + (next(entropy) % range) as i64
+    // Two's complement throughout: the whole range of the integers, 2⁶⁴ − 1
+    // values, fits in the u64, and the sum comes back inside `[lo, hi]`.
+    let range = hi.wrapping_sub(lo).wrapping_add(1) as u64;
+    lo.wrapping_add((next(entropy) % range) as i64)
 }
 
 /// `random::rango(n)`: an Int in `[0, n)`, with `n > 0`.

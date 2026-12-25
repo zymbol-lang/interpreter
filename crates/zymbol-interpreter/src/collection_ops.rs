@@ -25,7 +25,7 @@ use zymbol_ast::{
 use crate::{Interpreter, Result, RuntimeError, Value};
 use std::io::Write;
 use std::rc::Rc;
-use zymbol_common::Items;
+use zymbol_common::{num, Items};
 
 /// The refusal of a positional address on a dictionary, in one place.
 ///
@@ -767,7 +767,7 @@ impl<W: Write> Interpreter<W> {
         };
 
         // count_based: end field holds count → actual_end = start + count
-        let end = if op.count_based { start + raw_end } else { raw_end };
+        let end = if op.count_based { start.saturating_add(raw_end) } else { raw_end };
 
         // Validate indices
         if start < 0 || end < 0 || start > length as i64 || end > length as i64 {
@@ -1641,8 +1641,8 @@ fn natural_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y))       => Some(x.cmp(y)),
         (Value::Float(x), Value::Float(y))   => x.partial_cmp(y),
-        (Value::Int(x), Value::Float(y))     => (*x as f64).partial_cmp(y),
-        (Value::Float(x), Value::Int(y))     => x.partial_cmp(&(*y as f64)),
+        (Value::Int(x), Value::Float(y))     => num::cmp_int_float(*x, *y),
+        (Value::Float(x), Value::Int(y))     => num::cmp_int_float(*y, *x).map(std::cmp::Ordering::reverse),
         (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
         (Value::Char(x), Value::Char(y))     => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y))     => Some(x.cmp(y)),

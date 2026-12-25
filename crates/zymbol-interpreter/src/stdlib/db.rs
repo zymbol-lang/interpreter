@@ -185,10 +185,9 @@ fn cell_from_text(text: String, dt: &DataType) -> Value {
         | DataType::SmallInt
         | DataType::BigInt
         | DataType::TinyInt
-        // A BIGINT column is 64-bit at the database and wider than a Zymbol
-        // integer, so a value past the range stays the String the driver sent —
-        // the same fail-safe DECIMAL already gets, and lossless either way. It
-        // must not become an Int that only one engine could hold.
+        // A BIGINT column holds one value more than a Zymbol integer, −2^63, and
+        // an unsigned one holds many: past the range the value stays the String
+        // the driver sent — the fail-safe DECIMAL already gets, and lossless.
         | DataType::Bit => text
             .parse::<i64>()
             .ok()

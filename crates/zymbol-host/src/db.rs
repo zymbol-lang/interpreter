@@ -133,7 +133,7 @@ fn db_cell_from_text(text: String, dt: &DataType) -> Value {
         | DataType::SmallInt
         | DataType::BigInt
         | DataType::TinyInt
-        // A BIGINT column is wider than a Zymbol integer; past the range the
+        // Past the integer range (−2^63, an unsigned BIGINT) the
         // value stays the String the driver sent (as the tree-walker does).
         | DataType::Bit => match num::parse(text.trim()) {
             num::Num::Int(n) => Value::Int(n),

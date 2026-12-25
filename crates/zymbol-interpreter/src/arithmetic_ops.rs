@@ -26,6 +26,12 @@ pub(crate) fn str_as_float(s: &str) -> Option<f64> {
     ascii_digits(s.trim()).parse::<f64>().ok()
 }
 
+/// An order as the pair a float comparison takes: it against `0.0`. No order at
+/// all — a NaN — is NaN, which every comparison but `<>` answers `#0` to.
+fn ord_f64(o: Option<std::cmp::Ordering>) -> f64 {
+    o.map_or(f64::NAN, |o| o as i8 as f64)
+}
+
 /// Lift an in-range integer into a `Value`, or report the overflow the way all
 /// four engines report it. The operands are echoed because `integer overflow`
 /// on its own tells a reader nothing about which of the operations on the line
@@ -311,8 +317,7 @@ impl<W: Write> Interpreter<W> {
             // exactly, and `1.0 == 1` is still true. A program that wants a
             // tolerance should name it: `(a - b)$abs < 0.001`.
             (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Int(a), Value::Float(b)) => *a as f64 == *b,
-            (Value::Float(a), Value::Int(b)) => *a == *b as f64,
+            (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => num::cmp_int_float(*a, *b) == Some(std::cmp::Ordering::Equal),
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| Self::values_equal_static(x, y))
@@ -371,9 +376,9 @@ impl<W: Write> Interpreter<W> {
             (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(int_compare(*a, *b))),
             // Float comparison
             (Value::Float(a), Value::Float(b)) => Ok(Value::Bool(float_compare(*a, *b))),
-            // Type promotion for comparison
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Bool(float_compare(*a as f64, *b))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Bool(float_compare(*a, *b as f64))),
+            // An Int against a Float, exactly (D-16): `as f64` rounds above 2⁵³.
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Bool(float_compare(ord_f64(num::cmp_int_float(*a, *b)), 0.0))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Bool(float_compare(0.0, ord_f64(num::cmp_int_float(*b, *a))))),
             // Chars and Bools order by code point / #0 < #1. The VM has always
             // compared them; the tree-walker used to answer with an error, so
             // `'a' < 'b'` meant two different things depending on the engine.
@@ -387,6 +392,10 @@ impl<W: Write> Interpreter<W> {
             (Value::String(a), Value::String(b)) => {
                 if let (Some(a_int), Some(b_int)) = (str_as_int(a), str_as_int(b)) {
                     Ok(Value::Bool(int_compare(a_int, b_int)))
+                } else if let (Some(n), Some(f)) = (str_as_int(a), str_as_float(b)) {
+                    Ok(Value::Bool(float_compare(ord_f64(num::cmp_int_float(n, f)), 0.0)))
+                } else if let (Some(f), Some(n)) = (str_as_float(a), str_as_int(b)) {
+                    Ok(Value::Bool(float_compare(0.0, ord_f64(num::cmp_int_float(n, f)))))
                 } else if let (Some(a_f), Some(b_f)) = (str_as_float(a), str_as_float(b)) {
                     Ok(Value::Bool(float_compare(a_f, b_f)))
                 } else {
@@ -410,7 +419,7 @@ impl<W: Write> Interpreter<W> {
                 if let Some(s_int) = str_as_int(s) {
                     Ok(Value::Bool(int_compare(s_int, *i)))
                 } else if let Some(s_f) = str_as_float(s) {
-                    Ok(Value::Bool(float_compare(s_f, *i as f64)))
+                    Ok(Value::Bool(float_compare(0.0, ord_f64(num::cmp_int_float(*i, s_f)))))
                 } else {
                     Err(RuntimeError::kinded(
                         "Parse",
@@ -430,7 +439,7 @@ impl<W: Write> Interpreter<W> {
                 if let Some(s_int) = str_as_int(s) {
                     Ok(Value::Bool(int_compare(*i, s_int)))
                 } else if let Some(s_f) = str_as_float(s) {
-                    Ok(Value::Bool(float_compare(*i as f64, s_f)))
+                    Ok(Value::Bool(float_compare(ord_f64(num::cmp_int_float(*i, s_f)), 0.0)))
                 } else {
                     Err(RuntimeError::kinded(
                         "Parse",
@@ -447,7 +456,9 @@ impl<W: Write> Interpreter<W> {
                 }
             }
             (Value::String(s), Value::Float(f)) => {
-                if let Some(s_f) = str_as_float(s) {
+                if let Some(n) = str_as_int(s) {
+                    Ok(Value::Bool(float_compare(ord_f64(num::cmp_int_float(n, *f)), 0.0)))
+                } else if let Some(s_f) = str_as_float(s) {
                     Ok(Value::Bool(float_compare(s_f, *f)))
                 } else {
                     Err(RuntimeError::kinded(
@@ -465,7 +476,9 @@ impl<W: Write> Interpreter<W> {
                 }
             }
             (Value::Float(f), Value::String(s)) => {
-                if let Some(s_f) = str_as_float(s) {
+                if let Some(n) = str_as_int(s) {
+                    Ok(Value::Bool(float_compare(0.0, ord_f64(num::cmp_int_float(n, *f)))))
+                } else if let Some(s_f) = str_as_float(s) {
                     Ok(Value::Bool(float_compare(*f, s_f)))
                 } else {
                     Err(RuntimeError::kinded(

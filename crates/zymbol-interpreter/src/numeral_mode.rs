@@ -33,7 +33,7 @@ pub fn to_numeral_int(value: i64, block_base: u32) -> String {
 /// The digit groups are converted and so is the decimal separator, where the
 /// script encodes one. Any `e`/`E` exponent marker remains ASCII.
 pub fn to_numeral_float(value: f64, block_base: u32) -> String {
-    map_numeral_number(value.to_string(), block_base)
+    map_numeral_number(zymbol_common::num::float_text(value), block_base)
 }
 
 /// Converts a `bool` to `"#0"` or `"#1"` in the active numeral system.

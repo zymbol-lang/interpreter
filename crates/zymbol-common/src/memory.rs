@@ -470,9 +470,9 @@ pub fn std_call(name: &str) -> Option<Result<i64, String>> {
     })
 }
 
-/// A number of bytes as a Zymbol Int, which holds up to 2^53 − 1 (8 PiB).
+/// A number of bytes as a Zymbol Int, which holds up to 2^63 − 1.
 fn clamp(bytes: u64) -> i64 {
-    bytes.min((1u64 << 53) - 1) as i64
+    bytes.min(i64::MAX as u64) as i64
 }
 
 /// What a `##Memory` says was asked for.

@@ -24,8 +24,9 @@
 //! minutes east of UTC.
 //!
 //! Milliseconds and not nanoseconds: an epoch in nanoseconds is ~1.7e18 and the
-//! integer is ±(2⁵³−1) ≈ 9.007e15, so it would not fit. In milliseconds it is
-//! ~1.7e12, with room until the year 287396.
+//! integer was ±(2⁵³−1) ≈ 9.007e15 until v0.0.12, so it did not fit. In
+//! milliseconds it is ~1.7e12. The integer is wider since v0.0.13 and the
+//! instants are not (D-18): ±(2⁵³−1) ms already reach the year 287396.
 //!
 //! # Below a day it is duration, from a day up it is calendar
 //!
@@ -90,8 +91,8 @@ pub const MS_PER_MINUTE: i64 = 60 * MS_PER_SECOND;
 pub const MS_PER_HOUR: i64 = 60 * MS_PER_MINUTE;
 pub const MS_PER_DAY: i64 = 24 * MS_PER_HOUR;
 
-/// The largest integer the language carries, ±(2⁵³−1). Kept here rather than
-/// imported so this crate stays dependency-free apart from the clock.
+/// The furthest instant this module works with, in milliseconds: ±(2⁵³−1), the
+/// years ±287 396 (D-18).
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
 /// What a unit name means to [`add`] and [`diff`].
@@ -494,11 +495,20 @@ fn day_of_year(p: &Parts) -> i64 {
 // ── Range ────────────────────────────────────────────────────────────────────
 
 fn overflow() -> String {
-    "the result leaves the integer range, ±(2^53 − 1)".to_string()
+    "the result leaves the instants of std/time, ±(2^53 − 1) ms".to_string()
 }
 
-/// Keep every produced instant inside the language's integer range, so an
-/// overflow is a soft `##Time` rather than a number that wraps.
+/// An instant the program handed over: an Int can lie outside the ones this
+/// module works with.
+fn instant(ms: i64) -> Result<i64, String> {
+    if ms.abs() > MAX_SAFE {
+        return Err(format!("{ms} is outside the instants of std/time, ±(2^53 − 1) ms"));
+    }
+    Ok(ms)
+}
+
+/// Keep every produced instant inside the module's range, so an overflow is a
+/// soft `##Time` rather than a number that wraps.
 fn guard(ms: i64) -> Result<i64, String> {
     if ms.abs() > MAX_SAFE {
         Err(overflow())
@@ -594,6 +604,7 @@ pub fn call_parts(epoch_ms: i64, zone: Option<&str>) -> Result<Parts, String> {
 
 /// [`call_parts`], reading `clock`.
 pub fn call_parts_with(clock: &dyn Clock, epoch_ms: i64, zone: Option<&str>) -> Result<Parts, String> {
+    let epoch_ms = instant(epoch_ms)?;
     Ok(parts_at(epoch_ms, offset_of(clock, zone_or_utc(zone)?, epoch_ms)?))
 }
 
@@ -628,6 +639,7 @@ pub fn call_format(epoch_ms: i64, pattern: &str, zone: Option<&str>) -> Result<S
 
 /// [`call_format`], reading `clock`.
 pub fn call_format_with(clock: &dyn Clock, epoch_ms: i64, pattern: &str, zone: Option<&str>) -> Result<String, String> {
+    let epoch_ms = instant(epoch_ms)?;
     format(epoch_ms, pattern, offset_of(clock, zone_or_utc(zone)?, epoch_ms)?)
 }
 
@@ -638,6 +650,11 @@ pub fn call_add(epoch_ms: i64, count: i64, unit: &str, zone: Option<&str>) -> Re
 
 /// [`call_add`], reading `clock`.
 pub fn call_add_with(clock: &dyn Clock, epoch_ms: i64, count: i64, unit: &str, zone: Option<&str>) -> Result<i64, String> {
+    let epoch_ms = instant(epoch_ms)?;
+    // No instant is this many units of anything from another.
+    if count.abs() > MAX_SAFE {
+        return Err(overflow());
+    }
     add(clock, epoch_ms, count, parse_unit(unit)?, zone_or_utc(zone)?)
 }
 
@@ -648,7 +665,7 @@ pub fn call_diff(a: i64, b: i64, unit: &str, zone: Option<&str>) -> Result<i64, 
 
 /// [`call_diff`], reading `clock`.
 pub fn call_diff_with(clock: &dyn Clock, a: i64, b: i64, unit: &str, zone: Option<&str>) -> Result<i64, String> {
-    diff(clock, a, b, parse_unit(unit)?, zone_or_utc(zone)?)
+    diff(clock, instant(a)?, instant(b)?, parse_unit(unit)?, zone_or_utc(zone)?)
 }
 
 /// The dictionary `parts` answers with, as `(key, value)` in the order the

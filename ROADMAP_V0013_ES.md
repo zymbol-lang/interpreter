@@ -13,7 +13,7 @@
 ## Decisiones tomadas
 
 El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). **Construidas:**
-D-01, D-02, D-06 a D-11 y D-14 (2026-12-25). El resto, sin construir. La cuenta de lo hecho está en `IMPL_V0013.md`.
+D-01 a D-03, D-06 a D-11, D-14 y D-16 a D-19 (2026-12-25). El resto, sin construir. La cuenta de lo hecho está en `IMPL_V0013.md`.
 
 | Id | La pregunta | Decisión | Descartado |
 |---|---|---|---|
@@ -37,6 +37,15 @@ recomendado»), y que lo que surja se resuelva con la recomendación:
 | D-12 | ¿Qué contesta el servidor sin que el programa se entere? | 400 (petición mal escrita), 413 (cuerpo demasiado grande) y 503 (sin memoria), como la regla R11-51 de ZEBOL | |
 | D-13 | ¿Cómo se para un servidor? | `w::close(nombre)`, y siempre al acabar el programa, como en `std/proc` (P-7) | |
 | D-14 | `/=` deja un Float (D-01): ¿cómo se escribe la compuesta entera? | `/!=`, como todos los operadores aritméticos, que tienen la suya. Está libre: «distinto» es `<>` | hecho |
+
+Al construir D-03 salieron cuatro más, resueltas con la recomendación:
+
+| Id | La pregunta | Decisión | Descartado |
+|---|---|---|---|
+| D-16 | ¿Cómo se compara un Int con un Float por encima de 2⁵³? | **Exacto**: `9007199254740993 == 9007199254740992.0` es `#0`. Operar entre los dos sí da un Float, el más cercano | Convertir el Int a Float: lo redondea, y dos valores distintos saldrían iguales |
+| D-17 | `std/bits` con 64 bits | Palabras de 1 a **8** bytes y anchos de 1 a **63** bits. Leer 8 bytes con el primer bit a 1 es `##Range`: nombran un número que no cabe | Leerlos con signo: `signed` ya lo dice cuando se quiere |
+| D-18 | ¿Crecen las fechas con el Int? | No: `std/time` conserva su límite, ±(2⁵³ − 1) ms, ±287 396 años | Años de nueve cifras, que ningún calendario usa |
+| D-19 | `1250000000000003.25` tiene dos textos mínimos, `…3.2` y `…3.3`: ¿cuál? | El par, `…3.2`, como Python y JavaScript (GLB-165) | El mayor, como hacía Rust |
 
 `std/proc` ya estaba decidido el 2026-12-08 (D-32 de la v0.0.12, `zymbol-design/PROCESSES.md`).
 
@@ -84,7 +93,10 @@ hay unas 370 divisiones en el corpus, 690 en los ejemplos de la web, 115 en las 
 - **Los paquetes**: un `.zyp` con `engine = ">=0.0.9"` arrancaría en la 0.0.13 y calcularía otra cosa. Los que dividen
   enteros se regeneran con `/!` y piden `>=0.0.13`.
 
-### 3. Enteros de 64 bits (D-03)
+### 3. Enteros de 64 bits (D-03, D-16 a D-19) — HECHO el 2026-12-25
+
+En los cuatro motores y el verificador. 16 500 operaciones al azar salen iguales que en Python. En el navegador no cuesta
+tiempo: ×0,97 en `zymbol_vm.js` y ×0,99 en `zymbol.js`. Lo que sigue es lo que se dijo antes de construirlo.
 
 Va después de `/!`, porque sin división entera propia no hay forma exacta de dividir por encima de 2⁵³.
 

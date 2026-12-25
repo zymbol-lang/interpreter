@@ -288,7 +288,7 @@ impl<W: Write> Interpreter<W> {
         match value {
             Value::String(s) => Ok(s.to_string()),
             Value::Int(n) => Ok(n.to_string()),
-            Value::Float(f) => Ok(f.to_string()),
+            Value::Float(f) => Ok(zymbol_common::num::float_text(*f)),
             Value::Bool(b) => Ok(if *b { "#1" } else { "#0" }.to_string()),
             Value::Char(c) => Ok(c.to_string()),
             Value::Array(arr) => {

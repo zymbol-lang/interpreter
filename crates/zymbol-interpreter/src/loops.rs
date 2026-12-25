@@ -210,7 +210,12 @@ impl<W: Write> Interpreter<W> {
 
                     if self.handle_loop_control(&loop_stmt.label) { break; }
 
-                    if forward { current += step; } else { current -= step; }
+                    // A step that leaves the integers has left the range too.
+                    let next = if forward { current.checked_add(step) } else { current.checked_sub(step) };
+                    match next {
+                        Some(next) => current = next,
+                        None => break,
+                    }
                 }
                 return Ok(());
             }

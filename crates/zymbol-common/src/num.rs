@@ -10,14 +10,17 @@
 //! to be exact — and the parity gate never noticed, because the corpus held no
 //! program that could overflow.
 //!
-//! The type is now **the safe integer**: the widest range every engine can
-//! represent exactly and natively, which is the range a `f64` mantissa holds.
-//! No engine pays for boxing (`Int64` in OCaml) or for `BigInt` in the browser,
-//! and no engine can silently disagree, because none of them is approximating.
+//! From v0.0.9 to v0.0.12 the type was the *safe integer*, ±(2⁵³ − 1), the range
+//! a double holds exactly, so that no engine paid for anything wider. Since
+//! v0.0.13 (D-03) it is **±(2⁶³ − 1)**: an identifier of a database, a counter of
+//! nanoseconds or a number of a JSON document fits. The two Rust engines hold it
+//! in an `i64`; the browser's hold it in a `Number` while it is a safe integer
+//! and in a `BigInt` outside, so the small numbers of every program cost what
+//! they did.
 //!
 //! # The rules
 //!
-//! - An integer is in `[ZY_INT_MIN, ZY_INT_MAX]` = ±(2⁵³ − 1). Anything outside
+//! - An integer is in `[ZY_INT_MIN, ZY_INT_MAX]` = ±(2⁶³ − 1). Anything outside
 //!   is not a Zymbol integer, whether it arrives from a literal, an arithmetic
 //!   result, a cast, or a database column.
 //! - Leaving the range is a **`##Range` error**, never a wrapped value and never
@@ -25,6 +28,10 @@
 //!   crossing it is observable.
 //! - Floats are IEEE-754 doubles and keep IEEE-754 semantics: overflow yields
 //!   `inf`, which is a value, not an error.
+//! - An Int above 2⁵³ has no exact Float in general. Arithmetic with a Float
+//!   takes the nearest one, as Python does; a **comparison is exact** (D-16),
+//!   see [`cmp_int_float`], or `9007199254740993 == 9007199254740992.0` would be
+//!   true.
 //!
 //! The engine that is not Rust reimplements these same rules — see
 //! `web/src/zymbol/zymbol.js`. The error messages are spelled identically,
@@ -32,38 +39,33 @@
 //! such reimplementation; that engine was retired on 2026-08-17 and its
 //! repository is archived, so nothing here has to stay in step with it.)
 
-/// The largest Zymbol integer: 2⁵³ − 1.
-///
-/// The bound is the f64 mantissa, not a Rust type: it is the last integer that
-/// `zyjs` can hold with no rounding, so it is the last one all the engines
-/// agree on. `i64` and OCaml's 63-bit `int` both have room to spare, which is
-/// what makes the check below cheap everywhere.
-pub const ZY_INT_MAX: i64 = 9_007_199_254_740_991;
+use std::cmp::Ordering;
 
-/// The smallest Zymbol integer: −(2⁵³ − 1).
+/// The largest Zymbol integer: 2⁶³ − 1.
+pub const ZY_INT_MAX: i64 = i64::MAX;
+
+/// The smallest Zymbol integer: −(2⁶³ − 1).
 ///
-/// Deliberately symmetric. `f64` can represent −2⁵³ exactly, but `-ZY_INT_MAX`
-/// keeps negation total: every integer's negation is an integer, so `-x` is the
-/// one arithmetic operation that can never raise `##Range`.
+/// Deliberately symmetric. An `i64` holds −2⁶³ too, but `-ZY_INT_MAX` keeps
+/// negation total: every integer's negation is an integer, so `-x` and `abs(x)`
+/// can never raise `##Range`.
 pub const ZY_INT_MIN: i64 = -ZY_INT_MAX;
 
 /// The range as it is spelled to users. Kept next to the constants so a
 /// message can never drift from the bound it is quoting.
-pub const ZY_INT_RANGE_HELP: &str = "integers range from -9007199254740991 to 9007199254740991 (±2⁵³−1)";
+pub const ZY_INT_RANGE_HELP: &str = "integers range from -9223372036854775807 to 9223372036854775807 (±(2⁶³−1))";
 
 /// True when `v` is a Zymbol integer.
 #[inline(always)]
 pub const fn in_int_range(v: i64) -> bool {
-    v >= ZY_INT_MIN && v <= ZY_INT_MAX
+    v != i64::MIN
 }
 
 /// The result of an integer operation, or `None` if it left the range.
 ///
-/// Takes the `i64` the operation would have produced. `i64` has 10 bits of
-/// headroom over `ZY_INT_MAX`, so `+`, `-` and unary `-` cannot themselves
-/// overflow `i64` on in-range operands and can be computed first and checked
-/// after. Multiplication and exponentiation can, so those callers must use the
-/// `checked_*` family and treat `None` as out of range — see [`mul`] and [`pow`].
+/// Takes the `i64` the operation produced without overflowing: there is no
+/// headroom over `ZY_INT_MAX`, so every caller goes through the `checked_*`
+/// family first, and what is left to refuse here is −2⁶³ alone.
 #[inline(always)]
 pub const fn checked(v: i64) -> Option<i64> {
     if in_int_range(v) { Some(v) } else { None }
@@ -112,7 +114,7 @@ pub fn pow(base: i64, exp: u32) -> Option<i64> {
     // Settle the three bases whose powers never leave the range first. Without
     // this, `1 ^ 4000000000` would spin through four billion multiplications to
     // arrive at 1. Every other base has |base| ≥ 2, so the loop below leaves
-    // the range within 53 steps.
+    // the range within 63 steps.
     match base {
         0 => return Some(if exp == 0 { 1 } else { 0 }),
         1 => return Some(1),
@@ -137,14 +139,15 @@ pub fn from_f64(v: f64) -> Option<i64> {
         return None;
     }
     let t = v.trunc();
-    if t < ZY_INT_MIN as f64 || t > ZY_INT_MAX as f64 {
+    // `ZY_INT_MAX as f64` rounds up to 2⁶³, which is already outside.
+    if t.abs() >= TWO_63 {
         return None;
     }
     Some(t as i64)
 }
 
 /// The message an out-of-range binary operation reports, spelled the same way
-/// in all four engines: `integer overflow: 9007199254740991 + 1`.
+/// in all four engines: `integer overflow: 9223372036854775807 + 1`.
 pub fn overflow_msg(a: i64, op: &str, b: i64) -> String {
     format!("integer overflow: {} {} {}", a, op, b)
 }
@@ -168,7 +171,7 @@ pub enum Num {
 /// Text that spells an integer is judged by the integer rules alone. Out of
 /// range it is [`Num::None`] and is **not** retried as a float, because a
 /// fail-safe reader must never answer with a value the text did not hold:
-/// `"9007199254740993"` is not 9007199254740992.0. Text with a point or an
+/// `"9223372036854775809"` is not 9223372036854775808.0. Text with a point or an
 /// exponent is a float, where the range does not apply.
 ///
 /// `text` should already be trimmed, and already normalised to ASCII digits if
@@ -187,9 +190,49 @@ pub fn parse(text: &str) -> Num {
     }
 }
 
-/// `a / b` of two Ints, `b` not zero: always a Float (D-01).
+/// 2⁶³, the first double past the integers.
+const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// Every integer up to here is a double, exactly: 2⁵³.
+const TWO_53: u64 = 1 << 53;
+
+/// `a / b` of two Ints, `b` not zero: always a Float (D-01), and the one nearest
+/// the quotient. Rounding both operands first would round twice above 2⁵³.
 pub fn div(a: i64, b: i64) -> f64 {
-    a as f64 / b as f64
+    let (n, d) = (a.unsigned_abs(), b.unsigned_abs());
+    if n <= TWO_53 && d <= TWO_53 {
+        return a as f64 / b as f64;
+    }
+    // A quotient of 55 bits or more, whose last bit says whether anything is
+    // left over: the conversion to `f64` then rounds once, and rightly.
+    let bits = |x: u64| 64 - x.leading_zeros();
+    let shift = (55 + bits(d)).saturating_sub(bits(n));
+    let (n, d) = ((n as u128) << shift, d as u128);
+    let q = (n / d) | u128::from(n % d != 0);
+    let q = q as f64 / 2f64.powi(shift as i32);
+    if (a < 0) != (b < 0) { -q } else { q }
+}
+
+/// The order of an Int and a Float, exactly: `a as f64` rounds above 2⁵³ and
+/// would call 9007199254740993 equal to 9007199254740992.0 (D-16). `None` when
+/// `f` is NaN.
+#[inline]
+pub fn cmp_int_float(a: i64, f: f64) -> Option<Ordering> {
+    if a.unsigned_abs() <= TWO_53 {
+        return (a as f64).partial_cmp(&f);
+    }
+    if f.is_nan() {
+        return None;
+    }
+    if f >= TWO_63 {
+        return Some(Ordering::Less);
+    }
+    if f <= -TWO_63 {
+        return Some(Ordering::Greater);
+    }
+    // In range, so its whole part is an `i64`. What that cuts never decides: a
+    // Float past 2⁵³, the only one that can tie with this `a`, has no fraction.
+    Some(a.cmp(&(f as i64)))
 }
 
 /// `a /! b`, `b` not zero: the quotient cut toward zero, so that `%` is what is
@@ -207,7 +250,42 @@ pub fn int_div_refusal(left: &str, right: &str) -> String {
 /// The shortest digits that read back as `x` — the ones `>>` prints — and the
 /// power of ten of the first one. `x` is finite and not zero.
 fn written_digits(x: f64) -> (Vec<u8>, i64) {
-    let text = format!("{:e}", x.abs());
+    let (mut digits, exp) = split_scientific(&format!("{:e}", x.abs()));
+    if tie_went_up(x, &digits) {
+        *digits.last_mut().expect("a digit") -= 1;
+    }
+    (digits, exp)
+}
+
+/// Whether `digits`, the shortest that read back as `x`, are the odd one of two
+/// equally near: Rust's formatter takes the higher, and Python and JavaScript
+/// the even one — `1250000000000003.25` was `…3.3` in two engines and `…3.2` in
+/// the other two (D-19, v0.0.13). Below fifteen digits the shortest is exact.
+fn tie_went_up(x: f64, digits: &[u8]) -> bool {
+    if digits.len() < 15 || digits.last().is_none_or(|d| d % 2 == 0) {
+        return false;
+    }
+    let exact = format!("{:.*e}", digits.len() + 19, x.abs());
+    let mut rest = exact.bytes().filter(|b| *b != b'.').take_while(|b| *b != b'e').skip(digits.len());
+    rest.next() == Some(b'5') && rest.all(|b| b == b'0')
+}
+
+/// A Float as Zymbol writes it: every digit laid out, never an exponent, the
+/// shortest that read back as the same value.
+pub fn float_text(f: f64) -> String {
+    let mut text = f.to_string();
+    if text.len() > 15 && f.is_finite() {
+        let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_digit).skip_while(|d| *d == b'0').collect();
+        if tie_went_up(f, &digits) {
+            let last = text.pop().expect("a digit") as u8;
+            text.push(char::from(last - 1));
+        }
+    }
+    text
+}
+
+/// The digits and the exponent of what `{:e}` wrote.
+fn split_scientific(text: &str) -> (Vec<u8>, i64) {
     let (mantissa, exp) = text.split_once('e').expect("LowerExp writes an exponent");
     let digits = mantissa.bytes().filter(|b| *b != b'.').collect();
     (digits, exp.parse().expect("the exponent is an integer"))
@@ -280,6 +358,15 @@ pub fn trunc_written(x: f64, n: u32) -> f64 {
     decimals_written(x, n, false)
 }
 
+/// `#^|x|`: scientific notation with the digits `x` is written with.
+pub fn sci_text(x: f64) -> String {
+    if !x.is_finite() || x == 0.0 {
+        return format!("{x:e}");
+    }
+    let (digits, _) = written_digits(x);
+    sci_written(x, digits.len() as u32 - 1, true)
+}
+
 /// `#^.N|x|` (`round`) and `#^!N|x|`: scientific notation with `n` decimals,
 /// from the written digits, by the same two rules (D-08, D-09). Mirrored by
 /// `sciWritten` in `format.js`.
@@ -287,8 +374,39 @@ pub fn sci_written(x: f64, n: u32, round: bool) -> String {
     if !x.is_finite() {
         return format!("{x:e}");
     }
+    let written = if x == 0.0 { (vec![b'0'], 0) } else { written_digits(x) };
+    sci_digits(x < 0.0, written, n, round)
+}
+
+/// [`sci_written`] of an Int, from its own digits: above 2⁵³ the nearest double
+/// writes others.
+pub fn sci_written_int(v: i64, n: u32, round: bool) -> String {
+    sci_digits(v < 0, split_scientific(&format!("{:e}", v.unsigned_abs())), n, round)
+}
+
+/// `#,|v|` of an Int: its digits in threes, and `decimals` zeros after the point.
+pub fn thousands_int(v: i64, decimals: u32) -> String {
+    let digits = v.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() * 4 / 3 + 3 + decimals as usize);
+    if v < 0 {
+        out.push('-');
+    }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if decimals > 0 {
+        out.push('.');
+        out.extend(std::iter::repeat_n('0', decimals as usize));
+    }
+    out
+}
+
+fn sci_digits(negative: bool, written: (Vec<u8>, i64), n: u32, round: bool) -> String {
     let n = n as usize;
-    let (mut digits, mut exp) = if x == 0.0 { (vec![b'0'], 0) } else { written_digits(x) };
+    let (mut digits, mut exp) = written;
     if digits.len() > n + 1 {
         let kept = cut_digits(&digits, n + 1, round);
         if kept[0] == b'0' {
@@ -300,7 +418,7 @@ pub fn sci_written(x: f64, n: u32, round: bool) -> String {
     }
     digits.resize(n + 1, b'0');
     let mut out = String::with_capacity(n + 8);
-    if x < 0.0 {
+    if negative {
         out.push('-');
     }
     out.push(digits[0] as char);
@@ -317,22 +435,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounds_are_the_f64_mantissa() {
-        assert_eq!(ZY_INT_MAX, (1i64 << 53) - 1);
+    fn the_range_is_symmetric_and_64_bits_wide() {
+        assert_eq!(ZY_INT_MAX, 9_223_372_036_854_775_807);
         assert_eq!(ZY_INT_MIN, -ZY_INT_MAX);
-        // The defining property: every bound survives the round trip through a
-        // double, which is what makes zyjs able to hold it.
-        assert_eq!(ZY_INT_MAX as f64 as i64, ZY_INT_MAX);
-        assert_eq!(ZY_INT_MIN as f64 as i64, ZY_INT_MIN);
-        assert_ne!((ZY_INT_MAX + 1) as f64 as i64, ZY_INT_MAX + 1 + 1);
+        assert!(in_int_range(ZY_INT_MAX));
+        assert!(in_int_range(ZY_INT_MIN));
+        // The one i64 that is not a Zymbol integer: it has no negation.
+        assert!(!in_int_range(i64::MIN));
     }
 
     #[test]
-    fn edges_are_in_range_and_one_past_is_not() {
-        assert!(in_int_range(ZY_INT_MAX));
-        assert!(in_int_range(ZY_INT_MIN));
-        assert!(!in_int_range(ZY_INT_MAX + 1));
-        assert!(!in_int_range(ZY_INT_MIN - 1));
+    fn comparing_with_a_float_does_not_round() {
+        use std::cmp::Ordering::*;
+        let p53 = 9_007_199_254_740_992i64;
+        assert_eq!(cmp_int_float(p53 + 1, p53 as f64), Some(Greater));
+        assert_eq!(cmp_int_float(p53, p53 as f64), Some(Equal));
+        assert_eq!(cmp_int_float(-p53 - 1, -(p53 as f64)), Some(Less));
+        assert_eq!(cmp_int_float(ZY_INT_MAX, ZY_INT_MAX as f64), Some(Less));
+        assert_eq!(cmp_int_float(ZY_INT_MIN, ZY_INT_MIN as f64), Some(Greater));
+        assert_eq!(cmp_int_float(ZY_INT_MAX, f64::NEG_INFINITY), Some(Greater));
+        assert_eq!(cmp_int_float(3, 3.5), Some(Less));
+        assert_eq!(cmp_int_float(-3, -3.5), Some(Greater));
+        assert_eq!(cmp_int_float(1, f64::NAN), None);
+        assert_eq!(cmp_int_float(ZY_INT_MAX, f64::NAN), None);
+    }
+
+    #[test]
+    fn dividing_large_ints_rounds_once() {
+        // Python's `int / int`, which is correctly rounded.
+        assert_eq!(div(10, 3), 10.0 / 3.0);
+        assert_eq!(div(9_007_199_254_740_993, 1), 9_007_199_254_740_992.0);
+        assert_eq!(div(ZY_INT_MAX, ZY_INT_MAX), 1.0);
+        assert_eq!(div(ZY_INT_MAX, ZY_INT_MIN), -1.0);
+        assert_eq!(div(9_007_199_254_740_993, 9_007_199_254_740_993), 1.0);
+        assert_eq!(div(1, ZY_INT_MAX), 1.084_202_172_485_504_4e-19);
+        assert_eq!(div(0, ZY_INT_MAX), 0.0);
+    }
+
+    #[test]
+    fn a_tie_between_two_shortest_texts_is_even() {
+        // `repr` in Python.
+        assert_eq!(float_text(1_250_000_000_000_003.25), "1250000000000003.2");
+        assert_eq!(float_text(-271_359_666_802_062.125), "-271359666802062.12");
+        assert_eq!(float_text(1_250_000_000_000_003.75), "1250000000000003.8");
+        assert_eq!(float_text(0.1), "0.1");
+        assert_eq!(float_text(5e-324).len(), 326);
+        assert_eq!(float_text(1e21), "1000000000000000000000");
+        assert_eq!(float_text(f64::NEG_INFINITY), "-inf");
+        assert_eq!(float_text(-0.0), "-0");
+        assert_eq!(sci_written(1_250_000_000_000_003.25, 20, true), "1.25000000000000320000e15");
+    }
+
+    #[test]
+    fn an_int_is_formatted_by_its_own_digits() {
+        assert_eq!(thousands_int(9_007_199_254_740_993, 0), "9,007,199,254,740,993");
+        assert_eq!(thousands_int(-1234, 2), "-1,234.00");
+        assert_eq!(thousands_int(999, 0), "999");
+        assert_eq!(sci_written_int(ZY_INT_MAX, 3, true), "9.223e18");
+        assert_eq!(sci_written_int(-1250, 1, true), "-1.3e3");
+        assert_eq!(sci_written_int(-1250, 1, false), "-1.2e3");
+        assert_eq!(sci_written_int(0, 2, true), "0.00e0");
+        assert_eq!(sci_written_int(9_007_199_254_740_993, 15, true), "9.007199254740993e15");
     }
 
     #[test]
@@ -340,8 +503,8 @@ mod tests {
         assert_eq!(add(ZY_INT_MAX - 1, 1), Some(ZY_INT_MAX));
         assert_eq!(add(ZY_INT_MAX, 1), None);
         assert_eq!(sub(ZY_INT_MIN, 1), None);
-        // Past the i64 edge too, not just past the Zymbol edge.
-        assert_eq!(add(i64::MAX, 1), None);
+        // −2⁶³ is an i64 the addition reaches without overflowing.
+        assert_eq!(add(ZY_INT_MIN, -1), None);
     }
 
     #[test]
@@ -354,8 +517,9 @@ mod tests {
     fn pow_catches_the_case_that_started_this() {
         assert_eq!(pow(10, 15), Some(1_000_000_000_000_000));
         assert_eq!(pow(10, 20), None);
-        assert_eq!(pow(2, 53), None);
-        assert_eq!(pow(2, 52), Some(4_503_599_627_370_496));
+        assert_eq!(pow(2, 63), None);
+        assert_eq!(pow(-2, 63), None);
+        assert_eq!(pow(2, 62), Some(4_611_686_018_427_387_904));
         assert_eq!(pow(0, 0), Some(1));
         assert_eq!(pow(-2, 3), Some(-8));
         // The bases that short-circuit: answered, not looped four billion times.
@@ -371,7 +535,10 @@ mod tests {
     fn f64_conversion_rejects_what_it_cannot_hold() {
         assert_eq!(from_f64(42.9), Some(42));
         assert_eq!(from_f64(-42.9), Some(-42));
-        assert_eq!(from_f64(ZY_INT_MAX as f64), Some(ZY_INT_MAX));
+        // The largest double below 2⁶³ is an integer; 2⁶³ is not.
+        assert_eq!(from_f64(9_223_372_036_854_774_784.0), Some(9_223_372_036_854_774_784));
+        assert_eq!(from_f64(9_223_372_036_854_775_808.0), None);
+        assert_eq!(from_f64(-9_223_372_036_854_775_808.0), None);
         assert_eq!(from_f64(1e300), None);
         assert_eq!(from_f64(f64::INFINITY), None);
         assert_eq!(from_f64(f64::NAN), None);
@@ -382,11 +549,12 @@ mod tests {
         assert_eq!(parse("42"), Num::Int(42));
         assert_eq!(parse("-42"), Num::Int(-42));
         assert_eq!(parse("+42"), Num::Int(42));
-        assert_eq!(parse("9007199254740991"), Num::Int(ZY_INT_MAX));
+        assert_eq!(parse("9007199254740993"), Num::Int(9_007_199_254_740_993));
+        assert_eq!(parse("9223372036854775807"), Num::Int(ZY_INT_MAX));
         // Out of range: None, and specifically *not* a float. The old chains
-        // fell through to `parse::<f64>()` and answered 9007199254740992.0.
-        assert_eq!(parse("9007199254740992"), Num::None);
-        assert_eq!(parse("9223372036854775807"), Num::None);
+        // fell through to `parse::<f64>()` and answered 9223372036854775808.0.
+        assert_eq!(parse("9223372036854775808"), Num::None);
+        assert_eq!(parse("-9223372036854775808"), Num::None);
         assert_eq!(parse("99999999999999999999999"), Num::None);
     }
 
@@ -403,7 +571,7 @@ mod tests {
 
     #[test]
     fn the_message_is_the_one_the_other_engines_spell() {
-        assert_eq!(overflow_msg(9007199254740991, "+", 1), "integer overflow: 9007199254740991 + 1");
+        assert_eq!(overflow_msg(ZY_INT_MAX, "+", 1), "integer overflow: 9223372036854775807 + 1");
     }
 }
 
@@ -463,7 +631,7 @@ pub enum BaseTextError {
     /// No digits, or a digit that is not one of this radix. `digits` is the
     /// text after its sign and its prefix.
     Parse { radix: u32, digits: String },
-    /// The digits name a number past ±(2⁵³ − 1).
+    /// The digits name a number past ±(2⁶³ − 1).
     Range { digits: String },
 }
 
@@ -549,7 +717,7 @@ mod base_string_tests {
         );
         assert_eq!(parse_base_text("", 16), Err(BaseTextError::Parse { radix: 16, digits: "".into() }));
         assert!(matches!(parse_base_text("0xFFFFFFFFFFFFFFFFFF", 10), Err(BaseTextError::Range { .. })));
-        assert!(matches!(parse_base_text("0x20000000000000", 10), Err(BaseTextError::Range { .. })));
+        assert!(matches!(parse_base_text("0x8000000000000000", 10), Err(BaseTextError::Range { .. })));
         assert_eq!(parse_prefixed("0x1F0000"), Some(0x1F0000));
         assert_eq!(parse_prefixed("-0b101"), Some(-5));
         assert_eq!(parse_prefixed("65"), None);

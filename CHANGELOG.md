@@ -11,15 +11,26 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 
 **What can break a program from v0.0.12**: `/` between two Ints gives a Float, and `/!` is the
 integer division; `#.N` and `#!N` read the digits as written; an error in `:>` no longer replaces
-the one already leaving. `IMPL_V0013.md` has the table with the form that replaces each one.
+the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `##Range`.
+`IMPL_V0013.md` has the table with the form that replaces each one.
 
 ### Added
 
 - **`/!`, integer division**: `10 /! 3` is `3`. Two Ints, an Int, cut toward zero, exact; `%` is
   what it leaves over. A Float operand is a `##Type`. Its compound is `/!=` (D-02, D-11, D-14).
+- **`std/bits` works on 64-bit words**: `to_le`, `to_be`, `from_le` and `from_be` take up to 8 bytes,
+  `not` and `signed` a width of up to 63 (D-17).
 
 ### Changed
 
+- **An Int goes to ±(2⁶³ − 1)**, from ±(2⁵³ − 1), exact in every engine, the browser's included. Past
+  it is `##Range`, as before. So `std/json` reads and writes 64-bit integers exactly, where
+  `1234567890123456789` was read `1234567890123456800`, and a `BIGINT` column is an Int, where a
+  large one was a String (D-03).
+- **An Int and a Float are compared exactly**, without rounding the Int: `9007199254740993 ==
+  9007199254740992.0` is `#0` (D-16).
+- **A Float whose two shortest texts are equally near is written with the even one**, as in Python:
+  `1250000000000003.25` prints `1250000000000003.2` in the Rust engines too (D-19, GLB-165).
 - **`/` always gives a Float**: `10 / 3` is `3.3333333333333335`, and `6 / 2` is a Float that prints
   `3`. The checker names `/!` when the result reaches an index, a range or a count (D-01).
 - **`#.N|x|` rounds the digits as written**, a half away from zero: `#.2|1.005|` is `1.01`. `#^.N`
@@ -32,6 +43,8 @@ the one already leaving. `IMPL_V0013.md` has the table with the form that replac
 - `t$+ x` on a text copied the whole text every time in the register VM (ZYVM-035).
 - A `>>` without `¶` ran into a next line starting with `!?`, `\`, `@!`, `@>`, `><`, a constant or a
   numeral mode (GLB-161).
+- In the browser, a Float went through JSON as an Int: `encode([1.0])` gave `[1]`, and `decode("1.0")`
+  an Int (ZYJS-079). `#,|"12abc"|` gave `12`, and `###0.49999999999999994`, `1` (ZYJS-080).
 
 ## [0.0.12] — 2026-12-24
 
