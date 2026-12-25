@@ -745,6 +745,14 @@ pub mod builtins {
     pub const MEM_RESERVE:   u16 = 1001;
     pub const MEM_USED:      u16 = 1002;
     pub const MEM_TOTAL:     u16 = 1003;
+    // std/proc functions (another program, started and talked to, D-32 of v0.0.12)
+    pub const PROC_START:       u16 = 1100;
+    pub const PROC_WRITE:       u16 = 1101;
+    pub const PROC_READ:        u16 = 1102;
+    pub const PROC_READ_ERR:    u16 = 1103;
+    pub const PROC_CLOSE_INPUT: u16 = 1104;
+    pub const PROC_WAIT:        u16 = 1105;
+    pub const PROC_STOP:        u16 = 1106;
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -21,8 +21,15 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
 - **`std/bits` works on 64-bit words**: `to_le`, `to_be`, `from_le` and `from_be` take up to 8 bytes,
   `not` and `signed` a width of up to 63 (D-17).
 
+- **`std/proc`** starts another program and talks to it while it runs: `start`, `write`, `read` with
+  a limit of time, `read_err`, `close_input`, `wait` and `stop`. It ends with the program, and is the
+  effect `shell`. Not in the browser (D-32 of v0.0.12; `zymbol-design/PROCESSES.md`).
+
 ### Changed
 
+- **A function of `std/` called with the wrong types is `##Type` in every module**; it was `##_` in
+  `std/io`, `std/json`, `std/net`, `std/random`, `std/term` and `std/time`. `random::entero(5, 1)` and
+  `random::rango(0)` are `##Range` (D-15).
 - **An Int goes to ±(2⁶³ − 1)**, from ±(2⁵³ − 1), exact in every engine, the browser's included. Past
   it is `##Range`, as before. So `std/json` reads and writes 64-bit integers exactly, where
   `1234567890123456789` was read `1234567890123456800`, and a `BIGINT` column is an Int, where a

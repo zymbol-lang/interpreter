@@ -119,7 +119,7 @@ own import:
 | database | `<# std/db` |
 | clock / entropy | `<# std/time`, `<# std/random` |
 | the system's memory | `<# std/mem` (v0.0.12, D-35) |
-| process | `<\ "cmd" \>` |
+| process | `<\ "cmd" \>`, `<# std/proc` (v0.0.13) — both the effect `shell` |
 | sub-script | `</ ./sub.zy />` |
 | stdin / argv | `<<`, `><` |
 

@@ -215,7 +215,10 @@ fn rand_entero(args: Vec<Value>, host: &mut dyn Host) -> Result<Value, String> {
         (Some(Value::Int(lo)), Some(Value::Int(hi))) if hi >= lo => {
             Ok(Value::Int(zymbol_intrinsics::random::entero(*lo, *hi, || host.entropy())))
         }
-        _ => Err("random::entero: expected (###, ###) with max >= min".into()),
+        (Some(Value::Int(lo)), Some(Value::Int(hi))) => {
+            Err(format!("random::entero: {lo} to {hi} is out of range: the first is the lower one"))
+        }
+        _ => Err("random::entero: expected (###, ###)".into()),
     }
 }
 
@@ -224,7 +227,8 @@ fn rand_rango(args: Vec<Value>, host: &mut dyn Host) -> Result<Value, String> {
         Some(Value::Int(n)) if *n > 0 => {
             Ok(Value::Int(zymbol_intrinsics::random::rango(*n, || host.entropy())))
         }
-        _ => Err("random::rango: expected positive ###".into()),
+        Some(Value::Int(n)) => Err(format!("random::rango: {n} is out of range: it goes from 1")),
+        _ => Err("random::rango: expected ###".into()),
     }
 }
 
@@ -891,6 +895,39 @@ fn bits_call(f: &str, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
+// ── std/proc ───────────────────────────────────────────────────────────────────
+//
+// Another program, started and talked to while it runs (PROCESSES.md). What it
+// does and every message are `zymbol_common::proc`'s, shared with the tree-walker.
+
+fn proc_call(name: &str, args: Vec<Value>) -> Result<Value, String> {
+    use zymbol_common::proc::{call, Answer, Arg, Failure};
+    let args = args
+        .iter()
+        .map(|v| match v {
+            Value::String(s) => Arg::Text(s.as_str().to_string()),
+            Value::Int(n) => Arg::Int(*n),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => Some(s.as_str().to_string()),
+                    Value::Char(c) => Some(c.to_string()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map_or(Arg::Other, Arg::Texts),
+            _ => Arg::Other,
+        })
+        .collect();
+    match call(name, args) {
+        Ok(Answer::Unit) => Ok(Value::Unit),
+        Ok(Answer::Int(n)) => Ok(Value::Int(n)),
+        Ok(Answer::Bytes(s)) => Ok(Value::String(ZyStr::new(s))),
+        Err(Failure::Io(message)) => Ok(Value::Error(ZyStr::new(format!("##IO({})", message)))),
+        Err(Failure::Hard(message)) => Err(message),
+    }
+}
+
 // ── std/mem ────────────────────────────────────────────────────────────────────
 //
 // The memory a program has, read live (D-35). The numbers are
@@ -1053,6 +1090,13 @@ pub fn call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Va
         B::MEM_RESERVE    => mem_call("reserve"),
         B::MEM_USED       => mem_call("used"),
         B::MEM_TOTAL      => mem_call("total"),
+        B::PROC_START       => proc_call("start", args),
+        B::PROC_WRITE       => proc_call("write", args),
+        B::PROC_READ        => proc_call("read", args),
+        B::PROC_READ_ERR    => proc_call("read_err", args),
+        B::PROC_CLOSE_INPUT => proc_call("close_input", args),
+        B::PROC_WAIT        => proc_call("wait", args),
+        B::PROC_STOP        => proc_call("stop", args),
         B::TERM_WIDTH     => term_width(args),
         B::TERM_PAD_LEFT  => term_pad_left(args),
         B::TERM_PAD_RIGHT => term_pad_right(args),

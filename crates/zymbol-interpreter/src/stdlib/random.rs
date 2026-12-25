@@ -24,8 +24,12 @@ fn random_entero(args: Vec<Value>, span: Span) -> Result<Value> {
         (Some(Value::Int(lo)), Some(Value::Int(hi))) if hi >= lo => {
             Ok(Value::Int(rng::entero(*lo, *hi, clock)))
         }
+        (Some(Value::Int(lo)), Some(Value::Int(hi))) => Err(RuntimeError::Generic {
+            message: format!("random::entero: {lo} to {hi} is out of range: the first is the lower one"),
+            span,
+        }),
         _ => Err(RuntimeError::Generic {
-            message: "random::entero: expected (###, ###) with max >= min".into(),
+            message: "random::entero: expected (###, ###)".into(),
             span,
         }),
     }
@@ -34,8 +38,12 @@ fn random_entero(args: Vec<Value>, span: Span) -> Result<Value> {
 fn random_rango(args: Vec<Value>, span: Span) -> Result<Value> {
     match args.first() {
         Some(Value::Int(n)) if *n > 0 => Ok(Value::Int(rng::rango(*n, clock))),
+        Some(Value::Int(n)) => Err(RuntimeError::Generic {
+            message: format!("random::rango: {n} is out of range: it goes from 1"),
+            span,
+        }),
         _ => Err(RuntimeError::Generic {
-            message: "random::rango: expected positive ###".into(),
+            message: "random::rango: expected ###".into(),
             span,
         }),
     }

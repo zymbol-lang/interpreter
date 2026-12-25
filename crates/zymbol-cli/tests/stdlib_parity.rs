@@ -99,6 +99,7 @@ fn every_engine_module_is_in_the_table() {
         "std/text",
         "std/bits",
         "std/mem",
+        "std/proc",
         "std/db",
     ] {
         let in_engine = zymbol_compiler::stdlib_builtin_entries(path).is_some();

@@ -310,7 +310,10 @@ when they are not UTF-8) ·
 `std/bits` (`and or xor shl shr not to_le to_be from_le from_be signed` — the bits of a
 non-negative Int up to 2⁶³ − 1, a Char taken as its code; `not(n, w)` and `signed(n, w)` take
 a width; `to_le(n, k)` writes `k` bytes, 1 to 8). `std/mem` (`available reserve used total` —
-bytes, read live; a soft `##IO` in the browser).
+bytes, read live; a soft `##IO` in the browser) · `std/proc` (`start(name, cmd, args)` leaves
+another program running, `write(name, bytes)`, `read(name, ms)` gives what came within `ms`
+or `""`, `read_err`, `close_input`, `wait(name, ms)` its status or `##_`, `stop(name)` — the
+name is the handle, it ends with the program; not in the browser).
 
 `std/time`: an instant is **milliseconds** since the epoch, always UTC; a date is a
 *reading* of one, so every function takes an optional trailing zone — `"UTC"` (default),
@@ -350,7 +353,7 @@ are still open: `AGENTIC.md`.
   literal and must precede every statement), `</ p />` takes the path literally,
   and there is **no `eval`**. Read the entry file, follow `<#`, and you have read
   everything that can run.
-- **The effect surface is a closed lexical list**: `std/io` `std/net` `std/db`
+- **The effect surface is a closed lexical list**: `std/io` `std/net` `std/db` `std/proc`
   `std/time` `std/random` `std/mem`, `<\ \>`, `</ />`, `<<`, `><`. Nothing else reaches
   outside the process.
 - **Mutation is declared twice.** `<~` at the signature *and* at every call site,

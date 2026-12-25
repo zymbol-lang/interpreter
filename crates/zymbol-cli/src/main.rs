@@ -549,7 +549,7 @@ fn effect_lines(report: &EffectReport, only: Option<&[Effect]>, base: &Path, pre
     uses.iter()
         .map(|u| {
             let at = format!("{}:{}", shown_path(&u.file, base, prefix), u.line);
-            format!("  {:<7} {:<width$}  {}", u.effect.name(), at, u.effect.mark())
+            format!("  {:<7} {:<width$}  {}", u.effect.name(), at, u.mark)
         })
         .collect()
 }

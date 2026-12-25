@@ -6386,6 +6386,15 @@ pub fn stdlib_builtin_entries(module_key: &str) -> Option<Vec<(&'static str, u16
             ("used",      B::MEM_USED),
             ("total",     B::MEM_TOTAL),
         ]),
+        "std/proc" => Some(vec![
+            ("start",       B::PROC_START),
+            ("write",       B::PROC_WRITE),
+            ("read",        B::PROC_READ),
+            ("read_err",    B::PROC_READ_ERR),
+            ("close_input", B::PROC_CLOSE_INPUT),
+            ("wait",        B::PROC_WAIT),
+            ("stop",        B::PROC_STOP),
+        ]),
         "std/bits" => Some(vec![
             ("and",     B::BITS_AND),
             ("or",      B::BITS_OR),

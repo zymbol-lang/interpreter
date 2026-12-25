@@ -79,6 +79,19 @@ bytecode; `exec` had 59 941, and with this step's changes it reached 61 639. Eve
 ran 8.7 times slower. The instructions that walk a whole value went to a function of their own, `exec` has 47 155 bytes,
 and `web/tests/test_vm_size.mjs` fails before the limit.
 
+### `std/proc`, phase 1 (D-32 of v0.0.12, D-15; 2026-12-25)
+
+- **One implementation**, `zymbol_common::proc`: both Rust engines take the arguments out of their values and put the
+  answer back. Three threads of the host for each process: one feeds its input from a queue, two drain its outputs into
+  buffers; a fourth waits for its end. The program never waits for the process beyond the limit it gives.
+- **Nothing outlives the program.** A process leads its own group, and the groups are killed at `exit` and in the handlers
+  of SIGINT, SIGTERM and SIGHUP, which then let the signal end the program as before. The leader is not reaped until
+  `stop`, so its number cannot have passed to another process when the group is killed.
+- **The browser refuses the import**, as it does `std/db`; `absent_in_a_browser` holds the reason, and `zymbol package`
+  warns with it (W009).
+- **D-15**: the family of an error that carries only a message comes from its words, and `: expected ` was not one of them.
+  One rule in three places —`errkind.rs`, `zymbol.js`, `vm/machine.js`— now gives `##Type`.
+
 ## What is measured
 
 **The cost of the 64-bit integer in the browser** (2026-12-25; CPU time, the previous engine and the new one in turn, the

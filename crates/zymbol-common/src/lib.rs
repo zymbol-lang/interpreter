@@ -22,6 +22,7 @@ pub mod memory;
 pub mod nest;
 pub mod net;
 pub mod num;
+pub mod proc;
 pub mod screen;
 pub mod shell;
 pub mod stdlib;

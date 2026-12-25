@@ -42,6 +42,10 @@ pub fn error_kind_of_message(message: &str) -> &'static str {
         "Div"
     } else if m.contains("parse") {
         "Parse"
+    // What a function of `std/` says when it is called with the wrong types:
+    // `io::read: expected String path` (D-15 of v0.0.13; it was `##_`).
+    } else if m.contains(": expected ") {
+        "Type"
     } else {
         "_"
     }
@@ -55,6 +59,8 @@ mod tests {
     fn each_family_by_its_words() {
         assert_eq!(kind(&crate::depth::exceeded_message()), "Depth");
         assert_eq!(kind("integer overflow: 9 * 9"), "Range");
+        assert_eq!(kind("io::read: expected String path"), "Type");
+        assert_eq!(kind("random::rango: 0 is out of range: it goes from 1"), "Range");
         assert_eq!(kind("no key 'x' in dictionary — it is empty"), "Key");
         assert_eq!(kind("array index out of bounds: index 9"), "Index");
         assert_eq!(kind("mat::sqrt: incompatible argument type(s) [String]"), "Type");

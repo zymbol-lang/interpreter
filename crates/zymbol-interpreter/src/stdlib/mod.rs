@@ -15,6 +15,7 @@ mod json;
 mod math;
 #[cfg(feature = "http")]
 mod net;
+mod proc;
 mod random;
 mod term;
 mod text;
@@ -67,6 +68,17 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/mem" => Some(LoadedModule {
             name: "std/mem".to_string(),
             functions: mem::register(),
+            all_functions: HashMap::new(),
+            constants: HashMap::new(),
+            all_variables: HashMap::new(),
+            import_aliases: crate::ModuleAliases::default(),
+            loaded_modules_refs: HashMap::new(),
+            const_names: std::collections::HashSet::new(),
+            dead_variables: std::collections::HashSet::new(),
+        }),
+        "std/proc" => Some(LoadedModule {
+            name: "std/proc".to_string(),
+            functions: proc::register(),
             all_functions: HashMap::new(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),

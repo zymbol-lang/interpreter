@@ -111,6 +111,7 @@ The authoritative formal grammar is in [`zymbol-lang.ebnf`](zymbol-lang.ebnf) an
 | `std/math`, `std/random` | ✅ | ✅ | v0.0.6 — native stdlib via `<# std/<name> => alias` |
 | `std/json`, `std/io`, `std/net` | ✅ | ✅ | v0.0.7 — soft `##Parse`/`##IO`/`##Network` errors |
 | `std/db` (ODBC, vendor-neutral) | ✅ | ✅ | v0.0.7 — soft `##DB` errors; builtin ids 500–514 |
+| `std/proc` (another program, over pipes) | ✅ | ✅ | v0.0.13 — soft `##IO` errors; builtin ids 1100–1106; the browser engines refuse the import |
 | `std/random` seed `random::semilla(n)` | ✅ | ✅ | v0.0.11 — the same seed gives the same sequence in all three engines (AGENTIC.md G8) |
 | `std/net` time limit (`net::get(url, [], s)`, `net::timeout(s)`) | ✅ | ✅ | v0.0.11 — per request, and the process's own; `0` is none (ZethyCLI G1) |
 | Call depth limit `##Depth` | ✅ | ✅ | v0.0.11 — more than 10 000 active calls is a catchable error; a tail call does not count (GLB-133) |

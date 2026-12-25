@@ -129,9 +129,9 @@ pub enum WarningKind {
     /// missing. Scoped to the entries' directory rather than the archive root on purpose —
     /// see the scan in [`compute_closure`] for why.
     Unreached(Vec<String>),
-    /// W009 — `std/db` is imported. Never packaged (stdlib is synthetic, not a file), but
-    /// worth flagging because it is also unavailable in the web playground.
-    StdDb,
+    /// W009 — a `std/` module the web playground does not have is imported, and why it has
+    /// not. Never packaged (stdlib is synthetic, not a file), but worth flagging.
+    NotInABrowser { module: String, reason: &'static str },
     /// W010 — the archive's total uncompressed size exceeds a recommended ceiling.
     /// Informational only; nothing is left out because of it. Raised by the writer (it's
     /// the one that knows the actual byte sizes), not by [`compute_closure`].
@@ -158,7 +158,7 @@ impl WarningKind {
             WarningKind::ParseError { .. } => "W006",
             WarningKind::RootEscaped { .. } => "W007",
             WarningKind::Unreached(_) => "W008",
-            WarningKind::StdDb => "W009",
+            WarningKind::NotInABrowser { .. } => "W009",
             WarningKind::SizeLimit(_) => "W010",
             WarningKind::DuplicateCanonical { .. } => "W011",
             WarningKind::UnknownManifestKey { .. } => "W012",
@@ -212,10 +212,9 @@ impl std::fmt::Display for WarningKind {
                 names.len(),
                 names.join(", ")
             ),
-            WarningKind::StdDb => write!(
-                f,
-                "imports std/db — not available in the web playground (requires ODBC)"
-            ),
+            WarningKind::NotInABrowser { module, reason } => {
+                write!(f, "imports {module} — not available in the web playground ({reason})")
+            }
             WarningKind::SizeLimit(bytes) => write!(
                 f,
                 "package is {bytes} uncompressed bytes, above the 5 MB recommended ceiling — \
@@ -475,12 +474,13 @@ fn walk_entry(
 
         // `script_base.join("./x.zy")` keeps the `./`; the surface names a file once.
         let shown = lexical_absolute(&abs).unwrap_or_else(|_| abs.clone());
-        let mut used = |effect: Effect, line: u32| effects.push(EffectUse { file: shown.clone(), line, effect });
+        let mut used =
+            |effect: Effect, line: u32, mark| effects.push(EffectUse { file: shown.clone(), line, effect, mark });
         for tok in &tokens {
             let line = tok.span.start.line;
             match &tok.kind {
                 TokenKind::ExecuteCommand(raw) => {
-                    used(Effect::Sub, line);
+                    used(Effect::Sub, line, Effect::Sub.mark());
                     // The first word is the file; the rest are its arguments (D10).
                     let (raw_path, _, _) = zymbol_common::shell::split_execute(raw);
                     if raw_path.is_empty() {
@@ -489,11 +489,11 @@ fn walk_entry(
                     handle_execute(&abs, &script_base, &raw_path, &mut queue, warnings);
                 }
                 TokenKind::BashOpen => {
-                    used(Effect::Shell, line);
+                    used(Effect::Shell, line, Effect::Shell.mark());
                     warnings.push(PackageWarning { file: abs.clone(), kind: WarningKind::BashExec });
                 }
-                TokenKind::Input | TokenKind::KeyBlock | TokenKind::KeyNonBlock => used(Effect::Stdin, line),
-                TokenKind::CliArgsCapture => used(Effect::Argv, line),
+                TokenKind::Input | TokenKind::KeyBlock | TokenKind::KeyNonBlock => used(Effect::Stdin, line, Effect::Stdin.mark()),
+                TokenKind::CliArgsCapture => used(Effect::Argv, line, Effect::Argv.mark()),
                 _ => {}
             }
         }
@@ -515,10 +515,12 @@ fn walk_entry(
             if import.path.is_stdlib() {
                 let std_path = import.path.components.join("/");
                 if let Some(effect) = Effect::of_stdlib(&std_path) {
-                    used(effect, import.span.start.line);
+                    let mark = if std_path == "std/proc" { "<# std/proc" } else { effect.mark() };
+                    used(effect, import.span.start.line, mark);
                 }
-                if std_path == "std/db" {
-                    warnings.push(PackageWarning { file: abs.clone(), kind: WarningKind::StdDb });
+                if let Some(reason) = zymbol_common::stdlib::absent_in_a_browser(&std_path) {
+                    let kind = WarningKind::NotInABrowser { module: std_path, reason };
+                    warnings.push(PackageWarning { file: abs.clone(), kind });
                 }
                 continue;
             }

@@ -47,6 +47,12 @@ Al construir D-03 salieron cuatro más, resueltas con la recomendación:
 | D-18 | ¿Crecen las fechas con el Int? | No: `std/time` conserva su límite, ±(2⁵³ − 1) ms, ±287 396 años | Años de nueve cifras, que ningún calendario usa |
 | D-19 | `1250000000000003.25` tiene dos textos mínimos, `…3.2` y `…3.3`: ¿cuál? | El par, `…3.2`, como Python y JavaScript (GLB-165) | El mayor, como hacía Rust |
 
+Y una al construir `std/proc`:
+
+| Id | La pregunta | Decisión | Descartado |
+|---|---|---|---|
+| D-15 | Llamar a una función de `std/` con tipos equivocados era `##Type` en `std/math`, `std/text` y `std/bits`, y `##_` en las demás: ¿cuál? | **`##Type` en todas.** Y en `std/random`, un límite imposible (`entero(5, 1)`, `rango(0)`) es `##Range` y dice el valor | Dejarlo: un filtro `:! ##Type` atrapaba el mismo error o no según el módulo |
+
 `std/proc` ya estaba decidido el 2026-12-08 (D-32 de la v0.0.12, `zymbol-design/PROCESSES.md`).
 
 ## Orden de trabajo
@@ -107,10 +113,17 @@ Va después de `/!`, porque sin división entera propia no hay forma exacta de d
 - En el navegador, medido en un bucle aislado y no en el motor: `Number` con salida a `BigInt` no fue más lento que hoy
   con números pequeños. Falta medirlo en `zymbol_vm.js`.
 
-### 4. `std/proc`, fase 1
+### 4. `std/proc`, fase 1 — HECHO el 2026-12-25
 
-Según `PROCESSES.md`: con tuberías, sin terminal. Deja hecha la base que necesita `std/web`: el recurso con nombre, los
-hilos del anfitrión que llenan una cola, y la lectura con límite de espera.
+Según `PROCESSES.md`: con tuberías, sin terminal. `start`, `write`, `read`, `read_err`, `close_input`, `wait`, `stop`, en
+los dos motores Rust; los del navegador rechazan el módulo. Una sola implementación, `zymbol_common::proc`.
+
+- Lo que el documento no decía se resolvió al construir, y está en su § 7.
+- Lo iniciado muere con el programa, comprobado en los dos motores: la última línea, un error, `--timeout`, SIGINT y
+  SIGTERM (`cli_proc.rs`).
+- De paso, D-15.
+- **Windows sin comprobar**: el código está (`taskkill` sobre el árbol) y aquí no se puede ejecutar.
+- Queda la fase 2, la terminal: `start_tty` y `resize`.
 
 ### 5. `std/web` y `net::request` (D-04, D-05)
 

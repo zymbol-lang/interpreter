@@ -4787,6 +4787,7 @@ the i18n pattern with no special handling:
 | `std/text` | `upper` `lower` `fold` `graphemes` `utf8` `from_utf8` | v0.0.12 |
 | `std/bits` | `and` `or` `xor` `shl` `shr` `not` · `to_le` `to_be` `from_le` `from_be` `signed` | v0.0.12 |
 | `std/mem` | `available` `reserve` `used` `total` | v0.0.12 |
+| `std/proc` | `start` `write` `read` `read_err` `close_input` `wait` `stop` | v0.0.13 |
 
 **`std/random` — a seed repeats a run.** `entero(lo, hi)` is an Int in `[lo, hi]`,
 `rango(n)` one in `[0, n)`, `peso_f64()` a Float in `[-0.1, 0.1]`. Unseeded, a run draws a
@@ -4971,6 +4972,63 @@ browser a page cannot read the system's memory, and each function is a soft `##I
 or a collection longer than the browser's engine allows is a `##Memory` there.
 
 > Since v0.0.12 (D-35; `zymbol-design/MEMORY_LIMITS.md` M-5).
+
+**`std/proc` — another program, talked to while it runs.** `<\ cmd \>` runs a command to its
+end and gives its whole output. `std/proc` starts a program and leaves it running: the
+program writes to its input and reads what it says when it says it. A process is a **name**
+the program chooses, as a connection is in `std/db`.
+
+- `start(name, cmd, args)` runs `cmd` with those arguments, an Array of String. No shell
+  reads them: each one arrives whole, spaces and `$` included.
+- `write(name, bytes)` writes to its input. It never waits: what the process has not read
+  yet is kept for it.
+- `read(name, ms)` gives what it has written to its output since the last read, and waits at
+  most `ms` milliseconds for something to come: `""` says nothing came. `0` only looks.
+- `read_err(name, ms)` is the same for its error output.
+- `close_input(name)` says there is no more input, which is what ends a `cat` or a `sort`.
+- `wait(name, ms)` gives its exit status, or `##_` while it runs. One ended by a signal
+  gives 128 and the number of the signal, as a shell does.
+- `stop(name)` ends it, with whatever it started, and the name is free again. A process that
+  ended by itself keeps its name, and what it left to read, until `stop`.
+
+```zymbol
+<# std/proc => p
+<# std/text => tx
+
+p::start("orden", "sort", ["-n"])
+p::write("orden", "10\n9\n100\n")
+p::close_input("orden")                    // sort answers when its input ends
+>> "status " p::wait("orden", 5000) ¶      // → status 0
+>> p::read("orden", 5000) $/ '\n' ¶        // → [9, 10, 100, ]
+p::stop("orden")
+```
+
+What is written and read are **bytes**, a String of Chars from `0x00` to `0xFF`, and a read
+can stop in the middle of a character: join the reads until the message is whole, then
+`tx::from_utf8`. A text with anything past ASCII is written with `tx::utf8`.
+
+```text
+respuesta = ""
+@ (respuesta == "" || respuesta[-1] <> '\n') {
+    parte = p::read("srv", 200)
+    ? parte$! { @! }                       // it closed its output: no more will come
+    respuesta = respuesta parte
+}
+```
+
+What fails outside the program is a soft `##IO`: a command that cannot be started, a name no
+process has or one that is taken, a write to a process that ended, a read when the output is
+closed and nothing is left. A negative wait and a Char past `0xFF` are `##Range`, a wrong
+type is a `##Type`.
+
+Every process ends with the program, however the program ends: its last line, an error,
+`--timeout`, Ctrl+C. Only a program killed from outside with no chance to act (`kill -9`)
+leaves them. Starting one is the effect `shell`, as `<\ \>` is: `--deny shell` refuses the
+program before it runs. A browser cannot start a program, and the playground refuses the
+module.
+
+> Since v0.0.13 (D-32 of v0.0.12; `zymbol-design/PROCESSES.md`). The process has pipes and no
+> terminal: a program that draws on the whole screen needs the second phase.
 
 **`std/time` — the clock and the civil calendar.** Before v0.0.9 the only way to learn the
 date was to leave the language, `<\ "date +%F" \>`, which is absent on Windows, absent in a

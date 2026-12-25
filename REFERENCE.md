@@ -1797,7 +1797,13 @@ function of the text alone, and an argument that is not text is a `##Type`. Nor 
 `std/bits` (v0.0.12): a negative operand, a width or a word size out of its range, a number
 that does not fit and a Char past `0xFF` are `##Range`, and an argument of the wrong type is
 a `##Type`. `std/mem` (v0.0.12) has one: where the memory of the system cannot be read — in
-the browser, by design — each function returns a soft `##IO`.
+the browser, by design — each function returns a soft `##IO`. `std/proc` (v0.0.13) has one,
+a `##IO` too: a program that cannot be started, a name that is taken or that no process has, a
+process that ended or has nothing left to read. `""` from a read is not a failure: nothing came
+in time.
+
+A function of `std/` called with the wrong types is a `##Type` in every module (v0.0.13, D-15).
+Until v0.0.12 it was `##Type` in `std/math`, `std/text` and `std/bits` and `##_` in the others.
 
 `##Time` (v0.0.9) is the one soft channel that is mostly not environmental: a date arrives
 from a form, a file or a database column, and the 30th of February is *data* that a program

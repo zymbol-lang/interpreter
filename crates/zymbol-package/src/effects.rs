@@ -2,7 +2,7 @@
 //!
 //! `zymbol-design/PREMISES.md` AGT-4: every way a program reaches outside itself has its
 //! own mark or its own import, and the list is closed — `std/io`, `std/net`, `std/db`,
-//! `std/time`, `std/random`, `<\ … \>`, `</ … />`, `<<` and `><`. AGT-3: a `<#` path and a
+//! `std/proc`, `std/time`, `std/random`, `<\ … \>`, `</ … />`, `<<` and `><`. AGT-3: a `<#` path and a
 //! `</ … />` path are literals and there is no `eval`. Together they make the surface of a
 //! program knowable **before it runs**: reading the entry file and following `<#` and
 //! `</ />` reaches every line that can run, and every gate in those lines is a token or an
@@ -95,6 +95,8 @@ impl Effect {
             "std/time" => Some(Effect::Time),
             "std/random" => Some(Effect::Random),
             "std/mem" => Some(Effect::Mem),
+            // Starting a program is what `<\ \>` does (P-5 of PROCESSES.md).
+            "std/proc" => Some(Effect::Shell),
             _ => None,
         }
     }
@@ -129,6 +131,8 @@ pub struct EffectUse {
     pub file: PathBuf,
     pub line: u32,
     pub effect: Effect,
+    /// How it is written there: `shell` is `<\ … \>` or `<# std/proc`.
+    pub mark: &'static str,
 }
 
 /// The surface of a program: every use of a gate in every file it can reach, and every

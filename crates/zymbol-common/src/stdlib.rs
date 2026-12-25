@@ -148,6 +148,22 @@ pub const MODULES: &[StdModule] = &[
         feature_gated: false,
     },
     StdModule {
+        path: "std/proc",
+        // Another program, started and talked to while it runs
+        // (PROCESSES.md). The arities are `crate::proc::FUNCTIONS`'.
+        functions: &[
+            f("start", 3),
+            f("write", 2),
+            f("read", 2),
+            f("read_err", 2),
+            f("close_input", 1),
+            f("wait", 2),
+            f("stop", 1),
+        ],
+        constants: &[],
+        feature_gated: false,
+    },
+    StdModule {
         path: "std/bits",
         // The bits of an integer and words of several bytes (D-28). The arities
         // are `zymbol_intrinsics::bits::FUNCTIONS`'.
@@ -229,6 +245,15 @@ pub const MODULES: &[StdModule] = &[
 /// without the feature already fails with module-not-found at load time.
 pub fn module(path: &str) -> Option<&'static StdModule> {
     MODULES.iter().find(|m| m.path == path)
+}
+
+/// Why the web playground refuses a module, for those it does not have.
+pub fn absent_in_a_browser(path: &str) -> Option<&'static str> {
+    match path {
+        "std/db" => Some("requires ODBC"),
+        "std/proc" => Some("a browser cannot start a program"),
+        _ => None,
+    }
 }
 
 /// Whether `path` names a `std/` module.
