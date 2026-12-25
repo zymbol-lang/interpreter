@@ -1525,7 +1525,7 @@ x° *= 7    // outside any loop → global scope → x = 7
 | Operation | Neutral |
 |-----------|---------|
 | `+=` `-=` | `0` (Int) or `0.0` (Float) |
-| `*=` `/=` | `1` |
+| `*=` `/=` `/!=` | `1` |
 | `$+` (array append) | `[]` |
 | juxtaposition (string) | `""` |
 
@@ -1550,12 +1550,32 @@ b = 3
 >> a + b ¶   // 13
 >> a - b ¶   // 7
 >> a * b ¶   // 30
->> a / b ¶   // 3  (integer division when both operands are Int)
->> a % b ¶   // 1  (modulo)
+>> a / b ¶   // 3.3333333333333335  (always a Float)
+>> a /! b ¶  // 3  (integer division: two Ints, cut toward zero)
+>> a % b ¶   // 1  (modulo: what `/!` leaves over)
 >> a ^ b ¶   // 1000 (exponentiation)
 >> -a ¶      // -10 (unary negation)
 >> +a ¶      // 10  (unary plus: a number as it is)
 ```
+
+**`/` always gives a Float, `/!` always gives an Int** (v0.0.13). `6 / 2` is a Float that
+prints `3`; `6 /! 2` is the Int `3`. An index, a range, a slice, a count and `$*` take Ints, so
+the middle of a list is `/!`:
+
+```zymbol
+v = [10, 20, 30, 40]
+>> v[v$# /! 2] ¶          // → 20
+>> (6 / 2)#? ¶            // → (##., 1, 3)
+>> (6 /! 2)#? ¶           // → (###, 1, 3)
+>> (-7 /! 2) " " (-7 % 2) ¶   // → -3 -1
+```
+
+`v[v$# / 2]` is refused before the program runs, and the message names `/!`. `/!` takes two
+Ints and nothing else: `7.5 /! 2` is a `##Type`, and `##!7.5 /! 2` is how a program says it
+wants the decimals gone first. Both raise `##Div` on zero. Their compounds are `/=` and `/!=`.
+
+> **Before v0.0.13** `/` between two Ints was the integer division. A program written for it
+> puts `/!` where it needs an Int.
 
 Unary `+` and `-` take a number and nothing else: `+"a"` and `-"a"` are errors, not
 conversions.
@@ -3395,7 +3415,7 @@ as a tuple, and the tuple is taken apart by the tuple pattern — the receiver m
 sender:
 
 ```zymbol
-divmod(a, b) { <~ (a / b, a % b) }
+divmod(a, b) { <~ (a /! b, a % b) }
 
 (q, r) = divmod(17, 5)
 >> "q=" q " r=" r ¶      // → q=3 r=2
@@ -4903,7 +4923,7 @@ a Char past `0xFF` in a word are `##Range`; an argument of the wrong type is a `
 Six bytes is the widest word: seven could name a number past 2⁵³.
 
 > Since v0.0.12 (D-28; `zymbol-design/BYTES.md`, B-4 and B-5). Before that, bits were
-> arithmetic — `n / 2 ^ k % 2` — and `and` was a loop over eight of them.
+> arithmetic — `n /! 2 ^ k % 2` — and `and` was a loop over eight of them.
 
 **`std/mem` — the memory a program has.** Four numbers, in bytes, read at the moment they
 are asked for — the ones the engine stops a program by ([§1](#1-running-programs)):
@@ -5475,8 +5495,8 @@ nf = -2.9
 >> ##!nf ¶    // → -2  (truncates toward zero)
 
 // Works on any expression
->> ###(7 / 2.0) ¶    // → 4  (3.5 rounds to 4)
->> ##!(7 / 2.0) ¶    // → 3  (3.5 truncates to 3)
+>> ###(7 / 2) ¶      // → 4  (3.5 rounds to 4)
+>> ##!(7 / 2) ¶      // → 3  (3.5 truncates to 3)
 ```
 
 ### Number Formatting

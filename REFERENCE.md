@@ -1572,7 +1572,8 @@ Related operators:
 
 **Common sources:**
 - Index out of bounds: `arr[99]` when array has fewer elements
-- Division by zero: `x / 0`; modulo by zero: `x % 0`
+- Division by zero: `x / 0`, `x /! 0`; modulo by zero: `x % 0`
+- `/!` with a Float: `7.5 /! 2` — `##Type`; it divides two Ints (v0.0.13)
 - Integer overflow: any result outside ±(2⁵³ − 1) — see [Numeric limits](#numeric-limits)
 - Dictionary key not found: `d.nonexistent` — `##Key`
 - More than 10 000 calls active at once — `##Depth` (below)
@@ -2001,7 +2002,9 @@ them will hunt for a bug that is not there (verified 2026-08-17, both engines).
 | `#1` / `#0` | Bool true / false | `? #1 { }` |
 | `#d0d9#` | Numeral mode switch | `#०९#` (Devanagari), `#09#` (reset) |
 | `++` / `--` | Increment / decrement | `x++` |
-| `+=` `-=` `*=` `/=` `%=` `^=` | Compound assignment | `x += 5` |
+| `+=` `-=` `*=` `/=` `/!=` `%=` `^=` | Compound assignment | `x += 5` |
+| `/` | Division: always a Float (v0.0.13) | `7 / 2` → `3.5` |
+| `/!` | Integer division: two Ints, cut toward zero (v0.0.13) | `7 /! 2` → `3` |
 | `x°` / `°x` | Hot definition — auto-init to neutral value on first use | `°sum += item` |
 
 ---

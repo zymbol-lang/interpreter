@@ -948,6 +948,8 @@ fn arith_type_error(op: &str, a: &Value, b: &Value) -> String {
             format!("+ is arithmetic only — use juxtaposition to concatenate strings: \"a\" b \"c\"{help}")
         }
         "/" if text => "/ requires numeric operands — use $/ to split strings".to_string(),
+        "/!" if matches!((a, b), (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_))) =>
+            num::int_div_refusal(a.type_name(), b.type_name()),
         "^" => format!("power operator requires numeric operands: {}, {}", a.type_name(), b.type_name()),
         _   => format!("arithmetic requires numeric operands: {}, {}", a.type_name(), b.type_name()),
     }
@@ -2137,15 +2139,11 @@ impl<W: Write> VM<W> {
                         let (fa, fb) = rf2!(a, b, "*"); wreg!(dst, Value::Float(fa * fb));
                     } else { let (va, vb) = ri2!(a, b, "*"); wreg!(dst, Value::Int(iop!(num::mul(va, vb), va, "*", vb))); }
                 }
+                // `/!`: two Ints and nothing else (D-02, D-11).
                 &Instruction::DivInt(dst, a, b) => {
-                    if matches!(unsafe { self.value_stack.get_unchecked(base + a as usize) }, Value::Float(_))
-                    || matches!(unsafe { self.value_stack.get_unchecked(base + b as usize) }, Value::Float(_)) {
-                        let (fa, fb) = rf2!(a, b, "/"); wreg!(dst, Value::Float(fa / fb));
-                    } else {
-                        let (va, vb) = ri2!(a, b, "/");
-                        if vb == 0 { raise!(VmError::DivisionByZero); }
-                        wreg!(dst, Value::Int(va / vb));
-                    }
+                    let (va, vb) = ri2!(a, b, "/!");
+                    if vb == 0 { raise!(VmError::DivisionByZero); }
+                    wreg!(dst, Value::Int(num::int_div(va, vb)));
                 }
                 &Instruction::ModInt(dst, a, b) => {
                     if matches!(unsafe { self.value_stack.get_unchecked(base + a as usize) }, Value::Float(_))
@@ -2230,10 +2228,22 @@ impl<W: Write> VM<W> {
                 &Instruction::AddFloat(dst, a, b) => { let (va, vb) = rf2!(a, b, "+"); wreg!(dst, Value::Float(va + vb)); }
                 &Instruction::SubFloat(dst, a, b) => { let (va, vb) = rf2!(a, b, "-"); wreg!(dst, Value::Float(va - vb)); }
                 &Instruction::MulFloat(dst, a, b) => { let (va, vb) = rf2!(a, b, "*"); wreg!(dst, Value::Float(va * vb)); }
+                // `/`: a Float whatever the operands are (D-01).
                 &Instruction::DivFloat(dst, a, b) => {
-                    let (va, vb) = (rf!(a), rf!(b));
-                    if vb == 0.0 { raise!(VmError::DivisionByZero); }
-                    wreg!(dst, Value::Float(va / vb));
+                    let ints = match (rreg!(a), rreg!(b)) {
+                        (Value::Int(x), Value::Int(y)) => Some((*x, *y)),
+                        _ => None,
+                    };
+                    let q = match ints {
+                        Some((_, 0)) => raise!(VmError::DivisionByZero),
+                        Some((x, y)) => num::div(x, y),
+                        None => {
+                            let (va, vb) = rf2!(a, b, "/");
+                            if vb == 0.0 { raise!(VmError::DivisionByZero); }
+                            va / vb
+                        }
+                    };
+                    wreg!(dst, Value::Float(q));
                 }
                 &Instruction::PowFloat(dst, a, b) => { let (va, vb) = rf2!(a, b, "^"); wreg!(dst, Value::Float(va.powf(vb))); }
                 &Instruction::NegFloat(dst, src)  => {

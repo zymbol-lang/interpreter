@@ -2,7 +2,7 @@
 // Example: Function that returns multiple values via output parameters
 
 dividir(a, b, cociente<~, resto<~) {
-    cociente = a / b
+    cociente = a /! b
     resto = a % b
 }
 

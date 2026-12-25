@@ -357,11 +357,12 @@ impl Parser {
     /// `*`, `/`, `%` inside a bound.
     fn parse_slice_bound_term(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_slice_bound_power()?;
-        while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash | TokenKind::Percent) {
+        while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash | TokenKind::SlashBang | TokenKind::Percent) {
             let op_token = self.advance();
             let op = match op_token.kind {
                 TokenKind::Star    => BinaryOp::Mul,
                 TokenKind::Slash   => BinaryOp::Div,
+                TokenKind::SlashBang => BinaryOp::IntDiv,
                 TokenKind::Percent => BinaryOp::Mod,
                 _ => unreachable!(),
             };

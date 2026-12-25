@@ -121,6 +121,7 @@ fn classify_token(kind: &TokenKind) -> Option<u32> {
         | TokenKind::MinusAssign     // -=
         | TokenKind::StarAssign      // *=
         | TokenKind::SlashAssign     // /=
+        | TokenKind::SlashBangAssign // /!=
         | TokenKind::PercentAssign   // %=
         | TokenKind::CaretAssign     // ^=
         => Some(token_type_index::OPERATOR),
@@ -130,6 +131,7 @@ fn classify_token(kind: &TokenKind) -> Option<u32> {
         | TokenKind::Minus           // -
         | TokenKind::Star            // *
         | TokenKind::Slash           // /
+        | TokenKind::SlashBang       // /!
         | TokenKind::Percent         // %
         | TokenKind::Caret           // ^
         | TokenKind::PlusPlus        // ++
@@ -260,6 +262,7 @@ fn token_length(kind: &TokenKind) -> u32 {
         | TokenKind::Minus
         | TokenKind::Star
         | TokenKind::Slash
+        | TokenKind::SlashBang
         | TokenKind::Percent
         | TokenKind::Caret
         | TokenKind::Gt
@@ -307,6 +310,7 @@ fn token_length(kind: &TokenKind) -> u32 {
         | TokenKind::MinusAssign    // -=
         | TokenKind::StarAssign     // *=
         | TokenKind::SlashAssign    // /=
+        | TokenKind::SlashBangAssign // /!=
         | TokenKind::PercentAssign  // %=
         | TokenKind::CaretAssign    // ^=
         | TokenKind::PlusPlus       // ++

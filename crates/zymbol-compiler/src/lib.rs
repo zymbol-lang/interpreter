@@ -3365,7 +3365,7 @@ impl Compiler {
         // "51" — and it fell into the `unreachable!()` below and panicked (GLB-085).
         let imm_op = matches!(bin.op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul
-            | BinaryOp::Div | BinaryOp::Mod | BinaryOp::Pow
+            | BinaryOp::Div | BinaryOp::IntDiv | BinaryOp::Mod | BinaryOp::Pow
             | BinaryOp::Eq | BinaryOp::Neq
             | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge);
         // The left operand, when the fast path compiled it and then gave up on it
@@ -3403,7 +3403,8 @@ impl Compiler {
                         ctx.emit(Instruction::LoadInt(dst, imm as i64));
                         let dst2 = ctx.alloc_temp()?;
                         let instr = match bin.op {
-                            BinaryOp::Div => Instruction::DivInt(dst2, r_l, dst),
+                            BinaryOp::Div => { ctx.set_reg_type(dst2, StaticType::Float); Instruction::DivFloat(dst2, r_l, dst) }
+                            BinaryOp::IntDiv => Instruction::DivInt(dst2, r_l, dst),
                             BinaryOp::Mod => Instruction::ModInt(dst2, r_l, dst),
                             BinaryOp::Pow => Instruction::PowInt(dst2, r_l, dst),
                             _ => unreachable!(),
@@ -3476,13 +3477,10 @@ impl Compiler {
                 // VM was not skipping a check; it was performing the operation
                 // the refusal tells the reader this is not. `$/` still compiles
                 // to StrSplit, from its own site.
-                if is_float {
-                    ctx.set_reg_type(dst, StaticType::Float);
-                    Instruction::DivFloat(dst, r_l, r_r)
-                } else {
-                    Instruction::DivInt(dst, r_l, r_r)
-                }
+                ctx.set_reg_type(dst, StaticType::Float);
+                Instruction::DivFloat(dst, r_l, r_r)
             }
+            BinaryOp::IntDiv => Instruction::DivInt(dst, r_l, r_r),
             BinaryOp::Mod => Instruction::ModInt(dst, r_l, r_r),
             BinaryOp::Pow => if is_float { ctx.set_reg_type(dst, StaticType::Float); Instruction::PowFloat(dst, r_l, r_r) } else { Instruction::PowInt(dst, r_l, r_r) },
             BinaryOp::Eq => Instruction::CmpEq(dst, r_l, r_r),
@@ -5739,7 +5737,7 @@ fn hot_neutral_instr(value: &Expr, var_name: &str, dst: Reg) -> Instruction {
             return Instruction::HotInit(dst, HotNeutral::String);
         }
         if let Expr::Identifier(id) = bin.left.unwrap_group() {
-            if id.name == var_name && matches!(bin.op, BinaryOp::Mul | BinaryOp::Div) {
+            if id.name == var_name && matches!(bin.op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::IntDiv) {
                 return Instruction::HotInit(dst, HotNeutral::IntOne);
             }
         }

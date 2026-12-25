@@ -173,7 +173,7 @@ impl<W: Write> Interpreter<W> {
     /// Evaluate division (with zero check and string split)
     pub(crate) fn eval_div(&self, left: &Value, right: &Value, span: &Span) -> Result<Value> {
         match (left, right) {
-            // Integer division
+            // Two Ints: a Float all the same (D-01)
             (Value::Int(a), Value::Int(b)) => {
                 if *b == 0 {
                     Err(RuntimeError::Generic {
@@ -181,7 +181,7 @@ impl<W: Write> Interpreter<W> {
                         span: *span,
                     })
                 } else {
-                    Ok(Value::Int(a / b))
+                    Ok(Value::Float(num::div(*a, *b)))
                 }
             }
             // Float division
@@ -223,6 +223,27 @@ impl<W: Write> Interpreter<W> {
             _ if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) => Err(RuntimeError::kinded(
                 "Type",
                 "/ requires numeric operands — use $/ to split strings",
+                *span,
+            )),
+            _ => Err(RuntimeError::kinded(
+                "Type",
+                format!("arithmetic requires numeric operands: {}, {}", left.type_ident(), right.type_ident()),
+                *span,
+            )),
+        }
+    }
+
+    /// Evaluate `/!`: two Ints, an Int, cut toward zero (D-02, D-11).
+    pub(crate) fn eval_int_div(&self, left: &Value, right: &Value, span: &Span) -> Result<Value> {
+        match (left, right) {
+            (Value::Int(_), Value::Int(0)) => Err(RuntimeError::Generic {
+                message: "division by zero".to_string(),
+                span: *span,
+            }),
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(num::int_div(*a, *b))),
+            (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => Err(RuntimeError::kinded(
+                "Type",
+                num::int_div_refusal(&left.type_ident(), &right.type_ident()),
                 *span,
             )),
             _ => Err(RuntimeError::kinded(

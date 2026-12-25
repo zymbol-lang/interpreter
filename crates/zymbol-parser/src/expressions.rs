@@ -271,12 +271,13 @@ impl Parser {
 
         while matches!(
             self.peek().kind,
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent
+            TokenKind::Star | TokenKind::Slash | TokenKind::SlashBang | TokenKind::Percent
         ) {
             let op_token = self.advance();
             let op = match op_token.kind {
                 TokenKind::Star => BinaryOp::Mul,
                 TokenKind::Slash => BinaryOp::Div,
+                TokenKind::SlashBang => BinaryOp::IntDiv,
                 TokenKind::Percent => BinaryOp::Mod,
                 _ => unreachable!(),
             };
@@ -405,11 +406,12 @@ impl Parser {
         let mut expr = self.parse_output_item_term()?;
 
         // Allow * / % with proper precedence
-        while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash | TokenKind::Percent) {
+        while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash | TokenKind::SlashBang | TokenKind::Percent) {
             let op_token = self.advance();
             let op = match op_token.kind {
                 TokenKind::Star    => BinaryOp::Mul,
                 TokenKind::Slash   => BinaryOp::Div,
+                TokenKind::SlashBang => BinaryOp::IntDiv,
                 TokenKind::Percent => BinaryOp::Mod,
                 _ => unreachable!(),
             };

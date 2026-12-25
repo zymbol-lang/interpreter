@@ -2,7 +2,7 @@
 num = 17
 divisor = 5
 
-quotient = num / divisor
+quotient = num /! divisor
 remainder = num % divisor
 
 >> "Number: " num ¶

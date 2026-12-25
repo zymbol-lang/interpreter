@@ -3,7 +3,7 @@
 
 dividir_con_retorno(a, b, resto<~) {
     resto = a % b
-    <~ a / b
+    <~ a /! b
 }
 
 resto_val = 0

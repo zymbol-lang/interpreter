@@ -160,11 +160,12 @@ impl Parser {
             TokenKind::MinusAssign => Some(BinaryOp::Sub),
             TokenKind::StarAssign => Some(BinaryOp::Mul),
             TokenKind::SlashAssign => Some(BinaryOp::Div),
+            TokenKind::SlashBangAssign => Some(BinaryOp::IntDiv),
             TokenKind::PercentAssign => Some(BinaryOp::Mod),
             TokenKind::CaretAssign => Some(BinaryOp::Pow),
             TokenKind::Assign => None, // Regular assignment
             _ => {
-                return Err(Diagnostic::error("expected assignment operator (=, +=, -=, *=, /=, %=, ^=, ++, --)")
+                return Err(Diagnostic::error("expected assignment operator (=, +=, -=, *=, /=, /!=, %=, ^=, ++, --)")
                     .with_span(assign_token.span)
                     .with_help("use '=' to assign a value to a variable"));
             }

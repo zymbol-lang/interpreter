@@ -34,7 +34,7 @@ retired on 2026-08-17; it appears in this document only as history.
 6. **`??` is pattern matching, never a boolean chain.** An arm is *operator + value* (`< 0 =>`, `90..100 =>`), subject implicit. Booleans go through `?` / `_?` / `_`.
 7. **Booleans are `#1` / `#0`. There is no null.** Absence is `##_` (Unit).
 8. **`==` never coerces; ordering does.** `"5" == 5` → `#0`, but `"5" > 4` → `#1` (numeric text in any of 69 digit scripts).
-9. **`/` divides, `$/` splits.** No overlap.
+9. **`/` divides, `$/` splits.** `/` always gives a Float: `7 / 2` is `3.5`, and `6 / 2` prints `3` but is a Float. `/!` divides two Ints and gives an Int: an index, a range, a slice or a count needs it, `v[v$# /! 2]`.
 10. **A variable never read is a warning.** Prefix `_` when deliberate: `_unused`, `@ _i:1..3`.
 11. **`$>` with a named function takes NO parentheses.** `nums$> double` ✓ — `nums$> (double)` is a parse error, because `(` opens a lambda. `nums$> (x -> double(x))` ✓.
 12. **`<~` on a parameter is written at the signature AND the call site**, and required in both: `bump(b<~)` → `bump(y<~)`. `bump(y)` is a semantic error. A `<~` slot needs a variable, never an expression.
@@ -48,7 +48,7 @@ retired on 2026-08-17; it appears in this document only as history.
 
 | Type | Literal | `#?` symbol | Notes |
 | --- | --- | --- | --- |
-| Int | `42` | `###` | safe integer ±(2⁵³−1); `/` on two Ints is integer division |
+| Int | `42` | `###` | safe integer ±(2⁵³−1); `/!` is its division, `/` leaves the type |
 | Float | `3.14`, `1.0e10` | `##.` | IEEE-754 double; overflow → `inf` (a value, not an error); `==` exact; NaN false in every direction; prints as digits, never exponent |
 | String | `"hi"`, `"Hi {name}"` | `##"` | interpolation works everywhere; escapes `\n \t \r \0 \\ \' \" \{ \}` (a Char takes the same), any other is an error — a backslash for grep or the shell is `\\`; no `\u{…}`: type the character, or `0x…` |
 | Char | `'A'`, `'↑'`, `0x41`, `0b1010`, `0o17`, `0d99` | `##'` | a base-prefixed literal is a character code, in any range: `0x41` is `'A'`, `0xFF` is `'ÿ'`; its Int is `#|0x41|` |

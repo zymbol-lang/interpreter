@@ -13,7 +13,7 @@
 ## Decisiones tomadas
 
 El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). **Construidas:**
-D-06 a D-10 (2026-12-25). El resto, sin construir.
+D-01, D-02, D-06 a D-11 y D-14 (2026-12-25). El resto, sin construir. La cuenta de lo hecho está en `IMPL_V0013.md`.
 
 | Id | La pregunta | Decisión | Descartado |
 |---|---|---|---|
@@ -33,9 +33,10 @@ recomendado»), y que lo que surja se resuelva con la recomendación:
 | D-08 | ¿Trunca `#!N` lo que se ve escrito, como D-06? | Sí: `#!2\|0.29\|` es `0.29`, y no `0.28` | hecho |
 | D-09 | ¿Redondea `#^.N` como `#.N`? | Sí: `#^.1\|1.25\|` es `1.3e0` | hecho |
 | D-10 | ¿Qué hace un `@!` o un `@>` dentro de un `:>`? (GLB-164) | Si no salía nada, cuenta. Si salía un error, un retorno o un salto, sigue saliendo ése: un `:>` nunca sustituye lo que ya salía | hecho |
-| D-11 | `7.5 /! 2`: ¿`/!` acepta un Float? | No, `##Type`: para truncar un Float ya está `##!`. Así `/!` da siempre un Int exacto | |
+| D-11 | `7.5 /! 2`: ¿`/!` acepta un Float? | No, `##Type`: para truncar un Float ya está `##!`. Así `/!` da siempre un Int exacto | hecho |
 | D-12 | ¿Qué contesta el servidor sin que el programa se entere? | 400 (petición mal escrita), 413 (cuerpo demasiado grande) y 503 (sin memoria), como la regla R11-51 de ZEBOL | |
 | D-13 | ¿Cómo se para un servidor? | `w::close(nombre)`, y siempre al acabar el programa, como en `std/proc` (P-7) | |
+| D-14 | `/=` deja un Float (D-01): ¿cómo se escribe la compuesta entera? | `/!=`, como todos los operadores aritméticos, que tienen la suya. Está libre: «distinto» es `<>` | hecho |
 
 `std/proc` ya estaba decidido el 2026-12-08 (D-32 de la v0.0.12, `zymbol-design/PROCESSES.md`).
 
@@ -57,7 +58,14 @@ el binario v0.0.12.
 | `#.N` no sigue una regla (D-06) | `1.005` → `1`, `2.675` → `2.68`, `0.285` → `0.28`. Y divergen: `zymbol.js` da `2.67` para `2.675` |
 | Un error en `:>` tapa la causa (D-07) | en los cuatro motores |
 
-### 2. `/` y `/!` (D-01, D-02)
+### 2. `/` y `/!` (D-01, D-02, D-11, D-14) — HECHO el 2026-12-25
+
+En los cuatro motores, el verificador, el formateador, el editor, la web y el curso. Migrado leyendo: de las 1 241
+divisiones escritas en los 23 repositorios, 373 pasaron a `/!`. Para no adivinar cuáles eran entre enteros se ejecutó todo con un tree-walker
+de la versión anterior que anotaba cada una. Del corpus sólo cambiaron de salida los 8 programas cuyo tema es `/`.
+
+Lo que sigue es lo que se midió antes de construirlo.
+
 
 `/!` se deriva: `!` ya trunca en `##!` y en `#!N`. Está libre: hoy `a /! b` se lee `a / (!b)`, que siempre falla.
 

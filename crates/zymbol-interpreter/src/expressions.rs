@@ -125,7 +125,8 @@ impl<W: Write> Interpreter<W> {
                             BinaryOp::Sub => return int_result(num::sub(l, r), l, "-", r, &binary.span),
                             BinaryOp::Mul => return int_result(num::mul(l, r), l, "*", r, &binary.span),
                             BinaryOp::Mod if r != 0 => return Ok(Value::Int(l % r)),
-                            BinaryOp::Div if r != 0 => return Ok(Value::Int(l / r)),
+                            BinaryOp::Div if r != 0 => return Ok(Value::Float(num::div(l, r))),
+                            BinaryOp::IntDiv if r != 0 => return Ok(Value::Int(num::int_div(l, r))),
                             _ => {}
                         }
                     }
@@ -149,7 +150,8 @@ impl<W: Write> Interpreter<W> {
                         BinaryOp::Sub => return int_result(num::sub(l, r), l, "-", r, &binary.span),
                         BinaryOp::Mul => return int_result(num::mul(l, r), l, "*", r, &binary.span),
                         BinaryOp::Mod if r != 0 => return Ok(Value::Int(l % r)),
-                        BinaryOp::Div if r != 0 => return Ok(Value::Int(l / r)),
+                        BinaryOp::Div if r != 0 => return Ok(Value::Float(num::div(l, r))),
+                            BinaryOp::IntDiv if r != 0 => return Ok(Value::Int(num::int_div(l, r))),
                         _ => {}
                     }
                 }
@@ -218,6 +220,7 @@ impl<W: Write> Interpreter<W> {
             BinaryOp::Sub => self.eval_arithmetic(left, right, num::sub, |a, b| a - b, "-", &binary.span),
             BinaryOp::Mul => self.eval_arithmetic(left, right, num::mul, |a, b| a * b, "*", &binary.span),
             BinaryOp::Div => self.eval_div(left, right, &binary.span),
+            BinaryOp::IntDiv => self.eval_int_div(left, right, &binary.span),
             BinaryOp::Mod => self.eval_mod(left, right, &binary.span),
             BinaryOp::Pow => self.eval_pow(left, right, &binary.span),
 

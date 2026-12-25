@@ -1721,13 +1721,13 @@ impl TypeChecker {
                     // approximate, and a false positive here would reject code
                     // that runs correctly.
                     if !is_times_loop && !matches!(cond_type, ZymbolType::Bool | ZymbolType::Any | ZymbolType::Unknown) {
-                        self.warnings.push(
+                        self.warnings.push(Self::int_division_help(&cond_type,
                             Diagnostic::warning(format!(
                                 "loop expects a count or a condition, got {}",
                                 cond_type.name()
                             ))
                             .with_span(condition.span())
-                        );
+                        ));
                     }
                 }
 
@@ -1791,9 +1791,16 @@ impl TypeChecker {
                         // A range is legal exactly here, so it is read without
                         // `infer_expr`, which refuses one anywhere else (D4).
                         if let Expr::Range(range) = iterable.unwrap_group() {
-                            self.infer_expr(&range.start);
-                            self.infer_expr(&range.end);
-                            if let Some(step) = &range.step { self.infer_expr(step); }
+                            for bound in [Some(&range.start), Some(&range.end), range.step.as_ref()].into_iter().flatten() {
+                                // Refused by every engine when the loop starts; said
+                                // here because `1..n / 2` was an Int until v0.0.13.
+                                if matches!(self.infer_expr(bound), ZymbolType::Float) {
+                                    self.warnings.push(Self::int_division_help(&ZymbolType::Float,
+                                        Diagnostic::warning("a range counts in Int, got Float".to_string())
+                                            .with_span(bound.span())
+                                    ));
+                                }
+                            }
                             ZymbolType::Int
                         } else {
                             match self.infer_expr(iterable) {
@@ -2437,6 +2444,16 @@ impl TypeChecker {
         }
     }
 
+    /// Where an Int is expected and a Float came: since `/` always gives a Float
+    /// (D-01), the likeliest cause is a division meant to be whole.
+    fn int_division_help(got: &ZymbolType, d: Diagnostic) -> Diagnostic {
+        if matches!(got, ZymbolType::Float) {
+            d.with_help("/ gives a Float; /! divides two Ints and gives an Int")
+        } else {
+            d
+        }
+    }
+
     /// Collect type constraints from an expression
     fn collect_constraints_from_expr(&mut self, expr: &Expr, params: &[String]) {
         match expr {
@@ -2469,7 +2486,7 @@ impl TypeChecker {
                     // arguments; that part was never true.)
                     BinaryOp::Concat => {}
                     // Arithmetic operations constrain parameters to be numeric
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div |
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::IntDiv |
                     BinaryOp::Mod | BinaryOp::Pow => {
                         if let Some(param) = left_param {
                             self.env.add_param_constraint(&param, TypeConstraint::Numeric);
@@ -3115,11 +3132,31 @@ impl TypeChecker {
                                 .with_span(binary.left.span())
                             );
                         }
-                        if matches!(left_type, ZymbolType::Float) || matches!(right_type, ZymbolType::Float) {
-                            ZymbolType::Float
-                        } else {
-                            ZymbolType::Int
+                        // Always, two Ints included (D-01).
+                        ZymbolType::Float
+                    }
+                    // Two Ints give an Int, and nothing else is taken (D-02,
+                    // D-11). A Float the inference reaches is refused here, in
+                    // the words of the engines.
+                    BinaryOp::IntDiv => {
+                        let known = |t: &ZymbolType| !matches!(t, ZymbolType::Any | ZymbolType::Unknown);
+                        if !left_type.is_numeric() && known(&left_type) {
+                            self.warnings.push(
+                                Diagnostic::warning(format!(
+                                    "arithmetic operation on non-numeric type: {}",
+                                    left_type.name()
+                                ))
+                                .with_span(binary.left.span())
+                            );
+                        } else if [&left_type, &right_type].iter().any(|t| matches!(t, ZymbolType::Float)) {
+                            let side = if matches!(left_type, ZymbolType::Float) { &binary.left } else { &binary.right };
+                            self.errors.push(
+                                Diagnostic::error("/! requires Int operands, got Float".to_string())
+                                    .with_span(side.span())
+                                    .with_help("use / to divide a Float, or ##! to truncate it first")
+                            );
                         }
+                        ZymbolType::Int
                     }
                     BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod | BinaryOp::Pow => {
                         if !left_type.is_numeric() && !matches!(left_type, ZymbolType::Any | ZymbolType::Unknown) {
@@ -3300,13 +3337,13 @@ impl TypeChecker {
                         | ZymbolType::Unknown
                         | ZymbolType::Number
                 ) {
-                    self.errors.push(
+                    self.errors.push(Self::int_division_help(&index_type,
                         Diagnostic::error(format!(
                             "array index must be Int, got {}",
                             index_type.name()
                         ))
                         .with_span(index.index.span())
-                    );
+                    ));
                 }
 
                 match array_type {

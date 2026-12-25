@@ -110,6 +110,13 @@ impl Lexer {
                 self.advance();
                 return Some(Token::new(TokenKind::SlashAssign, self.span(start)));
             }
+            // `/!=` — the compound of `/!`, as `/=` is that of `/`.
+            if self.peek() == Some('!') && self.peek_ahead(2) == Some('=') {
+                self.advance();
+                self.advance();
+                self.advance();
+                return Some(Token::new(TokenKind::SlashBangAssign, self.span(start)));
+            }
             // Other / tokens are not variable tokens, return None
             return None;
         }

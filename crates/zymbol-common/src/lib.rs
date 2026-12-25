@@ -154,6 +154,7 @@ pub enum BinaryOp {
     Sub,  // -
     Mul,  // *
     Div,  // /
+    IntDiv, // /! — two Ints, truncating toward zero (D-02)
     Mod,  // %
     Pow,  // ^ (power/exponentiation)
 
@@ -183,6 +184,7 @@ impl fmt::Display for BinaryOp {
             BinaryOp::Sub => "-",
             BinaryOp::Mul => "*",
             BinaryOp::Div => "/",
+            BinaryOp::IntDiv => "/!",
             BinaryOp::Mod => "%",
             BinaryOp::Pow => "^",
             BinaryOp::Eq => "==",
@@ -211,6 +213,7 @@ impl BinaryOp {
                 | BinaryOp::Sub
                 | BinaryOp::Mul
                 | BinaryOp::Div
+                | BinaryOp::IntDiv
                 | BinaryOp::Mod
                 | BinaryOp::Pow
         )
@@ -345,6 +348,7 @@ mod tests {
         assert_eq!(BinaryOp::Sub.to_string(), "-");
         assert_eq!(BinaryOp::Mul.to_string(), "*");
         assert_eq!(BinaryOp::Div.to_string(), "/");
+        assert_eq!(BinaryOp::IntDiv.to_string(), "/!");
         assert_eq!(BinaryOp::Mod.to_string(), "%");
         assert_eq!(BinaryOp::Pow.to_string(), "^");
 

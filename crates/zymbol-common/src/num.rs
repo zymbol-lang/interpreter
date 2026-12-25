@@ -187,6 +187,23 @@ pub fn parse(text: &str) -> Num {
     }
 }
 
+/// `a / b` of two Ints, `b` not zero: always a Float (D-01).
+pub fn div(a: i64, b: i64) -> f64 {
+    a as f64 / b as f64
+}
+
+/// `a /! b`, `b` not zero: the quotient cut toward zero, so that `%` is what is
+/// left over (D-02). Exact: it never goes through a Float.
+pub fn int_div(a: i64, b: i64) -> i64 {
+    a / b
+}
+
+/// What `/!` says when an operand is a number but not an Int (D-11). The names
+/// are the type words, as the rest of the arithmetic family writes them.
+pub fn int_div_refusal(left: &str, right: &str) -> String {
+    format!("/! requires Int operands: {left}, {right} — use / to divide a Float, or ##! to truncate it first")
+}
+
 /// The shortest digits that read back as `x` — the ones `>>` prints — and the
 /// power of ten of the first one. `x` is finite and not zero.
 fn written_digits(x: f64) -> (Vec<u8>, i64) {

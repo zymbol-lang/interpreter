@@ -7,6 +7,32 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 
 ---
 
+## [Unreleased] — 0.0.13
+
+**What can break a program from v0.0.12**: `/` between two Ints gives a Float, and `/!` is the
+integer division; `#.N` and `#!N` read the digits as written; an error in `:>` no longer replaces
+the one already leaving. `IMPL_V0013.md` has the table with the form that replaces each one.
+
+### Added
+
+- **`/!`, integer division**: `10 /! 3` is `3`. Two Ints, an Int, cut toward zero, exact; `%` is
+  what it leaves over. A Float operand is a `##Type`. Its compound is `/!=` (D-02, D-11, D-14).
+
+### Changed
+
+- **`/` always gives a Float**: `10 / 3` is `3.3333333333333335`, and `6 / 2` is a Float that prints
+  `3`. The checker names `/!` when the result reaches an index, a range or a count (D-01).
+- **`#.N|x|` rounds the digits as written**, a half away from zero: `#.2|1.005|` is `1.01`. `#^.N`
+  rounds the same way, and `#!N` cuts the same digits: `#!2|0.29|` is `0.29` (D-06, D-08, D-09).
+- **In a `:>`, what was already leaving leaves**: an error, a return or a jump written in it no
+  longer replaces the first one (D-07, D-10).
+
+### Fixed
+
+- `t$+ x` on a text copied the whole text every time in the register VM (ZYVM-035).
+- A `>>` without `¶` ran into a next line starting with `!?`, `\`, `@!`, `@>`, `><`, a constant or a
+  numeral mode (GLB-161).
+
 ## [0.0.12] — 2026-12-24
 
 The first release announced as a **public alpha**: the language is in use in the applications

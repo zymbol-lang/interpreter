@@ -433,6 +433,7 @@ output_item_mul =
     output_item_term
   | output_item_mul , "*" , output_item_term
   | output_item_mul , "/" , output_item_term
+  | output_item_mul , "/!" , output_item_term      (* v0.0.13: integer division *)
   | output_item_mul , "%" , output_item_term
   ;
 
@@ -832,6 +833,7 @@ assignment_stmt =
   | lhs , "-=" , expr
   | lhs , "*=" , expr
   | lhs , "/=" , expr
+  | lhs , "/!=" , expr
   | lhs , "%=" , expr
   | lhs , "^=" , expr
   | identifier , "++"                  (* expands to  name = name + 1 *)
@@ -845,7 +847,7 @@ lhs = identifier | hot_identifier ;
 
       identifier , "[" , expr , "]" , compound_assign_op , expr
 
-  with compound_assign_op = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" .
+  with compound_assign_op = "=" | "+=" | "-=" | "*=" | "/=" | "/!=" | "%=" | "^=" .
   The parser refuses ALL SEVEN (zymbol-parser/src/variables.rs:49,87):
 
       a[1] = 9    a[1] += 9    a[1] ^= 9
@@ -970,7 +972,7 @@ juxtapose_token =
     5.  Range          ..  (and ..  :step; each part an addition —
                                     BUG-ZYE-009, 2026-12-07)
     6.  Addition       +  -
-    7.  Multiplication *  /  %
+    7.  Multiplication *  /  /!  %
     8.  Power          ^   (right-associative)
     9.  Unary          !  -  +   (applies to the operand WITH its postfix:
                                     -v[1] is -(v[1]) — GLB-145, 2026-10-21)
@@ -1028,7 +1030,8 @@ addition_expr =
 mul_expr =
     power_expr
   | mul_expr , "*" , power_expr
-  | mul_expr , "/" , power_expr
+  | mul_expr , "/" , power_expr        (* always a Float, v0.0.13 *)
+  | mul_expr , "/!" , power_expr       (* two Ints, an Int cut toward zero, v0.0.13 *)
   | mul_expr , "%" , power_expr
   ;
 
@@ -1702,7 +1705,7 @@ block_comment = "/*" , { block_comment | (* any character *) } , "*/" ;
     ><          CLI args capture
 
   ARITHMETIC
-    +  -  *  /  %  ^     binary arithmetic (^ right-associative)
+    +  -  *  /  /!  %  ^ binary arithmetic (^ right-associative)
     +  -  !               unary operators
 
   COMPARISON

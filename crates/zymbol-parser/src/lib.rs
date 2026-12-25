@@ -315,6 +315,7 @@ impl Parser {
                 | TokenKind::MinusAssign
                 | TokenKind::StarAssign
                 | TokenKind::SlashAssign
+                | TokenKind::SlashBangAssign
                 | TokenKind::PercentAssign
                 | TokenKind::CaretAssign
         );
@@ -584,6 +585,7 @@ impl Parser {
                             | TokenKind::MinusAssign
                             | TokenKind::StarAssign
                             | TokenKind::SlashAssign
+                            | TokenKind::SlashBangAssign
                             | TokenKind::PercentAssign
                             | TokenKind::CaretAssign
                             | TokenKind::PlusPlus
@@ -617,6 +619,7 @@ impl Parser {
                         | TokenKind::MinusAssign
                         | TokenKind::StarAssign
                         | TokenKind::SlashAssign
+                        | TokenKind::SlashBangAssign
                         | TokenKind::PercentAssign
                         | TokenKind::CaretAssign
                         | TokenKind::PlusPlus
@@ -659,6 +662,7 @@ impl Parser {
                         | TokenKind::MinusAssign
                         | TokenKind::StarAssign
                         | TokenKind::SlashAssign
+                        | TokenKind::SlashBangAssign
                         | TokenKind::PercentAssign
                         | TokenKind::CaretAssign
                         | TokenKind::PlusPlus
@@ -747,6 +751,7 @@ impl Parser {
             | TokenKind::MinusAssign
             | TokenKind::StarAssign
             | TokenKind::SlashAssign
+            | TokenKind::SlashBangAssign
             | TokenKind::PercentAssign
             | TokenKind::CaretAssign
             | TokenKind::PlusPlus

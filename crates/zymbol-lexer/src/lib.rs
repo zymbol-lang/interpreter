@@ -89,6 +89,8 @@ pub enum TokenKind {
     Star,
     /// / (division)
     Slash,
+    /// `/!` — integer division
+    SlashBang,
     /// % (modulo)
     Percent,
     /// ^ (power/exponentiation)
@@ -157,6 +159,8 @@ pub enum TokenKind {
     StarAssign,
     /// /= (divide and assign)
     SlashAssign,
+    /// `/!=`
+    SlashBangAssign,
     /// %= (modulo and assign)
     PercentAssign,
     /// ^= (power and assign)
@@ -363,7 +367,7 @@ impl TokenKind {
             Output => ">>", OutputClear => ">>!", OutputQuery => ">>?", OutputGate => ">>|",
             OutputPos => ">>~", Input => "<<", KeyBlock => "<<|", KeyNonBlock => "<<|?",
             Assign => "=", FatArrow => "=>", ConstAssign => ":=", Comma => ",", Colon => ":",
-            Semicolon => ";", Plus => "+", Minus => "-", Star => "*", Slash => "/",
+            Semicolon => ";", Plus => "+", Minus => "-", Star => "*", Slash => "/", SlashBang => "/!",
             Percent => "%", Caret => "^",
             DollarHash => "$#", DollarPlus => "$+", DollarMinus => "$-", DollarQuestion => "$?",
             DollarTilde => "$~", DollarLBracket => "$[", DollarGt => "$>", DollarPipe => "$|",
@@ -373,6 +377,7 @@ impl TokenKind {
             DollarTildeTilde => "$~~", DollarSlash => "$/", DollarStar => "$*",
             DollarExclaim => "$!", DollarExclaimExclaim => "$!!",
             PlusAssign => "+=", MinusAssign => "-=", StarAssign => "*=", SlashAssign => "/=",
+            SlashBangAssign => "/!=",
             PercentAssign => "%=", CaretAssign => "^=", PlusPlus => "++", MinusMinus => "--",
             Gt => ">", Lt => "<", Ge => ">=", Le => "<=", Eq => "==", Neq => "<>",
             And => "&&", Or => "||", Not => "!",
@@ -791,6 +796,12 @@ impl Lexer {
         // Check for / operator (division) - comments are handled by try_parse_comment
         if ch == '/' {
             self.advance();
+            // `/!`: integer division (D-02). `a /!b` used to read as `a / (!b)`,
+            // which no program could run: `!` gives a Bool.
+            if !self.is_at_end() && self.current_char() == '!' {
+                self.advance();
+                return Token::new(TokenKind::SlashBang, self.span(start));
+            }
             return Token::new(TokenKind::Slash, self.span(start));
         }
 
@@ -1718,6 +1729,16 @@ mod tests {
         assert!(matches!(tokens[2], TokenKind::Integer(3)));
         assert!(matches!(tokens[3], TokenKind::Star));
         assert!(matches!(tokens[4], TokenKind::Integer(2)));
+    }
+
+    #[test]
+    fn the_integer_division_is_one_token_with_or_without_spaces() {
+        for src in ["7 /! 2", "7/!2", "7 /!2"] {
+            let tokens = lex(src);
+            assert!(matches!(tokens[1], TokenKind::SlashBang), "{src}");
+            assert_eq!(tokens.len(), 4, "{src}");
+        }
+        assert!(matches!(lex("a /!= 2")[1], TokenKind::SlashBangAssign));
     }
 
     #[test]

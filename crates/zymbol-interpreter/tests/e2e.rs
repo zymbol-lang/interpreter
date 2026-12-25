@@ -123,7 +123,7 @@ fn test_arithmetic_operations() {
 a = 2 + 3
 b = 10 - 4
 c = 3 * 7
-d = 15 / 4
+d = 15 /! 4
 e = 17 % 5
 >> a ¶
 >> b ¶
@@ -680,7 +680,7 @@ fn test_arithmetic_operations_vm() {
 a = 2 + 3
 b = 10 - 4
 c = 3 * 7
-d = 15 / 4
+d = 15 /! 4
 e = 17 % 5
 >> a ¶
 >> b ¶

@@ -59,7 +59,7 @@ fn hot_neutral_from_value(value: &Expr, name: &str) -> Value {
         }
         Expr::Binary(bin) if bin.op == BinaryOp::Concat => Value::String(String::new().into()),
         Expr::Binary(bin)
-            if matches!(bin.op, BinaryOp::Mul | BinaryOp::Div) =>
+            if matches!(bin.op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::IntDiv) =>
         {
             if let Expr::Identifier(ident) = bin.left.unwrap_group() {
                 if ident.name == name {
