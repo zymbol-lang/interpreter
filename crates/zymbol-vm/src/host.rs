@@ -87,37 +87,9 @@ pub trait Terminal {
     fn release(&mut self);
 }
 
-/// One `std/net` request.
-#[derive(Debug, Clone, Copy)]
-pub struct HttpRequest<'a> {
-    pub method: HttpMethod,
-    pub url: &'a str,
-    pub headers: &'a [(String, String)],
-    /// `(content type, body)` for a POST.
-    pub body: Option<(&'a str, &'a str)>,
-    /// The time limit the program gave, in seconds; `None` is none (ZethyCLI G1).
-    pub timeout: Option<f64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpMethod {
-    Get,
-    Post,
-}
-
-/// How a `std/net` request failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HttpError {
-    /// The network said no: a soft `##Network` error, a value.
-    Network(String),
-    /// This host has no network: a hard error.
-    Unavailable(String),
-}
-
-/// What [`BasicHost`] answers for `std/net`. Also the native host's without
-/// its `http` feature. Unreachable from a compiler without `http`, which
-/// refuses `<# std/net`.
-pub const NET_UNAVAILABLE: &str = "std/net is not available in this build (compiled without HTTP support)";
+/// One `std/net` request, what came back, and how it failed to. What a program
+/// is given of them is decided in `zymbol_common::net`, for every engine.
+pub use zymbol_common::net::{HttpError, Request, Response, NET_UNAVAILABLE};
 
 /// What [`BasicHost`] answers for `std/db`. Also the native host's without its
 /// `db` feature. Unreachable from a compiler without `db`, which refuses
@@ -130,10 +102,8 @@ pub trait Host {
     fn clock(&self) -> &dyn Clock;
     /// The seed of `std/random`, read once per thread on its first draw.
     fn entropy(&mut self) -> u64;
-    /// `net::get`, `net::post`, `net::post_json`: the response body.
-    fn http(&mut self, request: HttpRequest<'_>) -> Result<String, HttpError>;
-    /// `net::head`: whether the URL answered with a success.
-    fn http_head(&mut self, url: &str, timeout: Option<f64>) -> Result<bool, HttpError>;
+    /// A request of `std/net`: any answer, whatever its status.
+    fn http(&mut self, request: Request) -> Result<Response, HttpError>;
     /// A `std/db` builtin, by its id in `zymbol_bytecode::builtins`. `Err` is a
     /// hard error; a database's own failure is a soft `##DB` value in `Ok`.
     fn db(&mut self, builtin_id: u16, args: Vec<Value>) -> Result<Value, String>;
@@ -159,10 +129,7 @@ impl Host for BasicHost {
     fn entropy(&mut self) -> u64 {
         clock_entropy()
     }
-    fn http(&mut self, _request: HttpRequest<'_>) -> Result<String, HttpError> {
-        Err(HttpError::Unavailable(NET_UNAVAILABLE.to_string()))
-    }
-    fn http_head(&mut self, _url: &str, _timeout: Option<f64>) -> Result<bool, HttpError> {
+    fn http(&mut self, _request: Request) -> Result<Response, HttpError> {
         Err(HttpError::Unavailable(NET_UNAVAILABLE.to_string()))
     }
     fn db(&mut self, _builtin_id: u16, _args: Vec<Value>) -> Result<Value, String> {

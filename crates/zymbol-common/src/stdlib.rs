@@ -131,7 +131,15 @@ pub const MODULES: &[StdModule] = &[
     },
     StdModule {
         path: "std/net",
-        functions: &[f("get", -1), f("post", -1), f("post_json", -1), f("head", -1), f("timeout", 1)],
+        functions: &[
+            f("get", -1),
+            f("post", -1),
+            f("post_json", -1),
+            f("head", -1),
+            f("timeout", 1),
+            f("request", -1),
+            f("request_bytes", -1),
+        ],
         constants: &[],
         feature_gated: true,
     },
@@ -159,6 +167,21 @@ pub const MODULES: &[StdModule] = &[
             f("close_input", 1),
             f("wait", 2),
             f("stop", 1),
+        ],
+        constants: &[],
+        feature_gated: false,
+    },
+    StdModule {
+        path: "std/web",
+        // A web service (WEB_SERVICES.md): the program asks for its next request.
+        functions: &[
+            f("listen", 3),
+            f("next", 2),
+            f("reply", -1),
+            f("reply_json", -1),
+            f("reply_bytes", -1),
+            f("body_bytes", 2),
+            f("close", 1),
         ],
         constants: &[],
         feature_gated: false,
@@ -252,6 +275,7 @@ pub fn absent_in_a_browser(path: &str) -> Option<&'static str> {
     match path {
         "std/db" => Some("requires ODBC"),
         "std/proc" => Some("a browser cannot start a program"),
+        "std/web" => Some("a browser cannot be asked over the network"),
         _ => None,
     }
 }
@@ -278,6 +302,18 @@ mod tests {
     fn variadic_arity_is_negative() {
         let net = module("std/net").expect("std/net is a stdlib module");
         assert_eq!(net.function("get").map(|f| f.arity), Some(-1));
+    }
+
+    /// The modules written in this crate give the same list, in the same order.
+    #[test]
+    fn the_modules_written_here_agree() {
+        for (path, functions) in
+            [("std/proc", crate::proc::FUNCTIONS), ("std/web", crate::web::FUNCTIONS), ("std/net", crate::net::FUNCTIONS)]
+        {
+            let listed: Vec<(&str, i32)> = module(path).unwrap().functions.iter().map(|f| (f.name, f.arity)).collect();
+            let functions: Vec<_> = functions.iter().map(|(name, arity)| (*name, i32::from(*arity))).collect();
+            assert_eq!(listed, functions, "{path}");
+        }
     }
 
     #[test]

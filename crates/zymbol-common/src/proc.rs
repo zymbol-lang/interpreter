@@ -20,38 +20,12 @@
 //! nobody else's, so a signal to its group can never reach a stranger (GLB-150
 //! is what a wrong number costs).
 
+use crate::native::{bytes_of, text_of, Answer, Arg, Hard, Outcome};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-
-/// An argument, as either engine hands it over.
-pub enum Arg {
-    Text(String),
-    Int(i64),
-    /// An array whose every element is a String or a Char.
-    Texts(Vec<String>),
-    /// Anything else.
-    Other,
-}
-
-/// What a function gives back.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Answer {
-    Unit,
-    /// Bytes, one Char 0x00–0xFF each (D-22).
-    Bytes(String),
-    Int(i64),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// The program's own mistake: raised.
-    Hard(String),
-    /// Something outside it: a soft `##IO`, a value.
-    Io(String),
-}
 
 /// `(name, arity)` of every function.
 pub const FUNCTIONS: &[(&str, i8)] = &[
@@ -127,33 +101,52 @@ impl Shared {
 
 static PROCESSES: LazyLock<Mutex<HashMap<String, Process>>> = LazyLock::new(Mutex::default);
 
-fn hard(message: String) -> Failure {
-    Failure::Hard(message)
+/// Why a call does not answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    /// The program's own mistake: raised.
+    Mistake(Hard),
+    /// Something outside it: a soft `##IO`, a value.
+    Io(String),
+}
+
+impl From<Hard> for Failure {
+    fn from(h: Hard) -> Self {
+        Failure::Mistake(h)
+    }
 }
 
 /// Call `proc::name` with `args`.
-pub fn call(name: &str, args: Vec<Arg>) -> Result<Answer, Failure> {
+pub fn call(name: &str, args: Vec<Arg>) -> Outcome {
+    match run(name, args) {
+        Ok(answer) => Ok(answer),
+        Err(Failure::Io(message)) => Ok(Answer::Soft("IO", message)),
+        Err(Failure::Mistake(mistake)) => Err(mistake),
+    }
+}
+
+fn run(name: &str, args: Vec<Arg>) -> Result<Answer, Failure> {
     let mut it = args.into_iter();
     let (a, b, c) = (it.next(), it.next(), it.next());
     match (name, a, b, c) {
         ("start", Some(Arg::Text(name)), Some(Arg::Text(cmd)), Some(Arg::Texts(args))) => start(name, &cmd, &args),
-        ("start", ..) => Err(hard("proc::start: expected (String, String, Array of String)".into())),
+        ("start", ..) => Err(Hard("proc::start: expected (String, String, Array of String)".into()).into()),
         ("write", Some(Arg::Text(name)), Some(Arg::Text(bytes)), _) => write(&name, &bytes),
-        ("write", ..) => Err(hard("proc::write: expected (String, String)".into())),
+        ("write", ..) => Err(Hard("proc::write: expected (String, String)".into()).into()),
         ("read" | "read_err", Some(Arg::Text(process)), Some(Arg::Int(ms)), _) => {
             read(&process, name == "read_err", limit(name, ms)?)
         }
         ("wait", Some(Arg::Text(process)), Some(Arg::Int(ms)), _) => wait(&process, limit(name, ms)?),
-        ("read" | "read_err" | "wait", ..) => Err(hard(format!("proc::{name}: expected (String, Int)"))),
+        ("read" | "read_err" | "wait", ..) => Err(Hard(format!("proc::{name}: expected (String, Int)")).into()),
         ("close_input", Some(Arg::Text(name)), ..) => close_input(&name),
         ("stop", Some(Arg::Text(name)), ..) => stop(&name),
-        _ => Err(hard(format!("proc::{name}: expected (String)"))),
+        _ => Err(Hard(format!("proc::{name}: expected (String)")).into()),
     }
 }
 
 /// A time limit in milliseconds.
-fn limit(function: &str, ms: i64) -> Result<u64, Failure> {
-    u64::try_from(ms).map_err(|_| hard(format!("proc::{function}: a wait of {ms} ms is out of range: it goes from 0")))
+fn limit(function: &str, ms: i64) -> Result<u64, Hard> {
+    u64::try_from(ms).map_err(|_| Hard(format!("proc::{function}: a wait of {ms} ms is out of range: it goes from 0")))
 }
 
 fn table() -> MutexGuard<'static, HashMap<String, Process>> {
@@ -259,15 +252,7 @@ fn drain(mut pipe: impl Read, shared: &Shared, stream: fn(&mut State) -> &mut St
 }
 
 fn write(name: &str, text: &str) -> Result<Answer, Failure> {
-    let mut bytes = Vec::with_capacity(text.len());
-    for c in text.chars() {
-        bytes.push(u8::try_from(c).map_err(|_| {
-            hard(format!(
-                "proc::write: '{}' is U+{:04X}, out of range for a byte: a byte is a Char from 0x00 to 0xFF",
-                c, c as u32
-            ))
-        })?);
-    }
+    let mut bytes = bytes_of(text).map_err(|c| Hard(crate::net::not_a_byte("proc::write", c)))?;
     let shared = shared(name)?;
     let mut state = shared.lock();
     writable(name, &state)?;
@@ -315,7 +300,7 @@ fn read(name: &str, error_output: bool, ms: u64) -> Result<Answer, Failure> {
     drop(state);
     // A reader held by the memory guard may go on.
     shared.changed.notify_all();
-    Ok(Answer::Bytes(bytes.into_iter().map(char::from).collect()))
+    Ok(Answer::Text(text_of(&bytes)))
 }
 
 fn wait(name: &str, ms: u64) -> Result<Answer, Failure> {
@@ -396,10 +381,10 @@ mod ending {
     pub fn prepare() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            // SAFETY: plain C calls; both functions only read `GROUPS` and call
+            crate::native::at_exit(kill_all);
+            // SAFETY: plain C calls; the handler only reads `GROUPS` and calls
             // kill(2). A signal somebody already handles, or ignores, is left alone.
             unsafe {
-                libc::atexit(kill_all);
                 for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                     let mut old: libc::sigaction = std::mem::zeroed();
                     if libc::sigaction(signal, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_DFL {
@@ -474,10 +459,6 @@ mod ending {
             .status();
     }
 
-    unsafe extern "C" {
-        fn atexit(f: extern "C" fn()) -> i32;
-    }
-
     extern "C" fn kill_all() {
         let alive = ALIVE.lock().map(|a| a.clone()).unwrap_or_default();
         alive.into_iter().for_each(kill_tree);
@@ -486,10 +467,7 @@ mod ending {
     /// Ctrl+C reaches the whole console, the children included.
     pub fn prepare() {
         static ONCE: Once = Once::new();
-        // SAFETY: the C runtime's own function, given one that only reads `ALIVE`.
-        ONCE.call_once(|| unsafe {
-            atexit(kill_all);
-        });
+        ONCE.call_once(|| crate::native::at_exit(kill_all));
     }
 
     pub fn watch(child: &Child, shared: Arc<Shared>) {
@@ -564,21 +542,21 @@ mod tests {
     }
     fn read_all(name: &str, stream: &str) -> String {
         let mut all = String::new();
-        while let Ok(Answer::Bytes(b)) = call(stream, vec![text(name), Arg::Int(5000)]) {
+        while let Ok(Answer::Text(b)) = call(stream, vec![text(name), Arg::Int(5000)]) {
             all += &b;
         }
         all
     }
-    fn io(m: &str) -> Result<Answer, Failure> {
-        Err(Failure::Io(m.into()))
+    fn io(m: &str) -> Outcome {
+        Ok(Answer::Soft("IO", m.into()))
     }
 
     #[test]
     fn a_conversation_goes_both_ways() {
         sh("t1", "while read x; do echo \"<$x>\"; done; echo end >&2; exit 3");
-        assert_eq!(call("read", vec![text("t1"), Arg::Int(0)]), Ok(Answer::Bytes(String::new())));
+        assert_eq!(call("read", vec![text("t1"), Arg::Int(0)]), Ok(Answer::Text(String::new())));
         call("write", vec![text("t1"), text("uno\n")]).unwrap();
-        assert_eq!(call("read", vec![text("t1"), Arg::Int(5000)]), Ok(Answer::Bytes("<uno>\n".into())));
+        assert_eq!(call("read", vec![text("t1"), Arg::Int(5000)]), Ok(Answer::Text("<uno>\n".into())));
         assert_eq!(call("wait", vec![text("t1"), Arg::Int(0)]), Ok(Answer::Unit));
         call("write", vec![text("t1"), text("dos\n")]).unwrap();
         call("close_input", vec![text("t1")]).unwrap();
@@ -605,7 +583,7 @@ mod tests {
     #[test]
     fn stop_ends_what_the_process_started() {
         sh("t3", "sleep 60 & echo $!; wait");
-        let Ok(Answer::Bytes(pid)) = call("read", vec![text("t3"), Arg::Int(5000)]) else { panic!("no pid") };
+        let Ok(Answer::Text(pid)) = call("read", vec![text("t3"), Arg::Int(5000)]) else { panic!("no pid") };
         let pid: i32 = pid.trim().parse().unwrap();
         call("stop", vec![text("t3")]).unwrap();
         // Killed, it is a zombie until init reaps it: give it a moment.
@@ -620,7 +598,7 @@ mod tests {
     fn what_cannot_be_done_says_so() {
         assert!(matches!(
             call("start", vec![text("t4"), text("no-such-program-zy"), Arg::Texts(vec![])]),
-            Err(Failure::Io(m)) if m.starts_with("cannot start 'no-such-program-zy': ")
+            Ok(Answer::Soft("IO", m)) if m.starts_with("cannot start 'no-such-program-zy': ")
         ));
         sh("t4", "kill -TERM $$");
         assert_eq!(call("wait", vec![text("t4"), Arg::Int(5000)]), Ok(Answer::Int(128 + 15)));
@@ -629,7 +607,7 @@ mod tests {
             io("process 't4' has ended and its name is still taken: proc::stop frees it")
         );
         call("stop", vec![text("t4")]).unwrap();
-        assert!(matches!(call("read", vec![text("t4"), Arg::Int(-1)]), Err(Failure::Hard(_))));
-        assert!(matches!(call("write", vec![text("t4"), text("€")]), Err(Failure::Hard(_))));
+        assert!(matches!(call("read", vec![text("t4"), Arg::Int(-1)]), Err(Hard(_))));
+        assert!(matches!(call("write", vec![text("t4"), text("€")]), Err(Hard(_))));
     }
 }

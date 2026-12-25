@@ -14,7 +14,8 @@ use zymbol_common::Items;
 
 use zymbol_bytecode::builtins as B;
 
-use crate::host::{Host, HttpError, HttpMethod, HttpRequest};
+use crate::host::Host;
+use zymbol_common::native::{Answer, Arg, Hard};
 use crate::{Value, ZyStr};
 
 #[inline]
@@ -550,136 +551,77 @@ fn io_mkdir(args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
-// ── std/net ──────────────────────────────────────────────────────────────────
+// ── std/proc, std/web and std/net ────────────────────────────────────────────
 //
-// Mirrors zymbol-interpreter/src/stdlib/net.rs. Network failures are returned as
-// soft `Value::Error("##Network(...)")` (catchable); a wrong argument type is a hard `Err`.
-// The request itself is the host's (`Host::http`); a host without a network
-// answers with a hard error, which a compiler without `http` never lets a
-// program reach, since it refuses `<# std/net`.
+// The modules written once, in `zymbol_common::{proc, web, net}`, for this
+// engine and the tree-walker. Here the arguments leave their values and the
+// answer becomes one: what fails outside the program is a soft error, and a
+// mistake of the program is an `Err`. The request of `std/net` is the host's
+// (`Host::http`).
 
-fn net_err(msg: impl Into<String>) -> Value {
-    Value::Error(ZyStr::new(format!("##Network({})", msg.into())))
-}
-
-/// Parse the optional headers arg: Array of 2-element (String, String) tuples.
-fn parse_headers(arg: Option<Value>, fname: &str) -> Result<Vec<(String, String)>, String> {
-    let value = match arg {
-        None => return Ok(Vec::new()),
-        Some(v) => v,
-    };
-    let bad = || format!("{}: headers must be an Array of (String, String) tuples", fname);
+fn native_arg(value: Value) -> Arg {
     match value {
+        Value::String(s) => Arg::Text(s.as_str().to_string()),
+        Value::Int(n) => Arg::Int(n),
+        Value::Float(f) => Arg::Float(f),
         Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items.iter() {
-                match item {
-                    Value::Tuple(pair) if pair.len() == 2 => match (&pair[0], &pair[1]) {
-                        (Value::String(k), Value::String(v)) => {
-                            out.push((k.as_str().to_string(), v.as_str().to_string()))
-                        }
-                        _ => return Err(bad()),
-                    },
-                    _ => return Err(bad()),
-                }
+            let text = |v: &Value| match v {
+                Value::String(s) => Some(s.as_str().to_string()),
+                Value::Char(c) => Some(c.to_string()),
+                _ => None,
+            };
+            let pair = |v: &Value| match v {
+                Value::Tuple(p) => match p.as_slice() {
+                    [Value::String(k), Value::String(v)] => Some((k.as_str().to_string(), v.as_str().to_string())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(texts) = items.iter().map(text).collect() {
+                Arg::Texts(texts)
+            } else {
+                items.iter().map(pair).collect::<Option<_>>().map_or(Arg::Other, Arg::Pairs)
             }
-            Ok(out)
         }
-        _ => Err(bad()),
+        Value::NamedTuple(fields) => fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                Value::Int(id) if k == "id" => Some(Arg::Numbered(*id)),
+                _ => None,
+            })
+            .unwrap_or(Arg::Other),
+        _ => Arg::Other,
     }
 }
 
-/// The body as a String, a network failure as a soft error, no network at all
-/// as a hard one.
-fn response_to_value(resp: Result<String, HttpError>) -> Result<Value, String> {
-    match resp {
-        Ok(body) => Ok(Value::String(ZyStr::new(body))),
-        Err(HttpError::Network(e)) => Ok(net_err(e)),
-        Err(HttpError::Unavailable(e)) => Err(e),
-    }
-}
-
-use zymbol_common::net::Limit;
-
-/// A time limit as the program wrote it: seconds, an Int or a Float, `0` or
-/// more (ZethyCLI G1).
-fn limit_of(arg: Value, fname: &str) -> Result<Limit, String> {
-    match arg {
-        Value::Int(n) if n >= 0 => Ok(Limit::Int(n)),
-        Value::Float(f) if f >= 0.0 && f.is_finite() => Ok(Limit::Float(f)),
-        _ => Err(zymbol_common::net::bad_limit_message(fname)),
-    }
-}
-
-/// The seconds this request waits: the limit after its headers when it gave
-/// one (`0` is none), the process's otherwise (`net::timeout`), `None` for none.
-fn parse_limit(arg: Option<Value>, fname: &str) -> Result<Option<f64>, String> {
-    let own = arg.map(|v| limit_of(v, fname)).transpose()?;
-    Ok(zymbol_common::net::effective(own))
-}
-
-/// `net::timeout(s)`: the process's limit from now on, and the one it replaces.
-fn net_timeout(args: Vec<Value>) -> Result<Value, String> {
-    let limit = match args.into_iter().next() {
-        Some(v) => limit_of(v, "net::timeout")?,
-        None => return Err(zymbol_common::net::bad_limit_message("net::timeout")),
-    };
-    Ok(match zymbol_common::net::set_default(limit) {
-        Limit::Int(n) => Value::Int(n),
-        Limit::Float(f) => Value::Float(f),
-    })
-}
-
-fn net_get(args: Vec<Value>, host: &mut dyn Host) -> Result<Value, String> {
-    let mut it = args.into_iter();
-    let url = match it.next() {
-        Some(Value::String(u)) => u,
-        _ => return Err("net::get: expected String url".into()),
-    };
-    let headers = parse_headers(it.next(), "net::get")?;
-    let timeout = parse_limit(it.next(), "net::get")?;
-    response_to_value(host.http(HttpRequest {
-        method: HttpMethod::Get, url: url.as_str(), headers: &headers, body: None, timeout,
-    }))
-}
-
-fn net_post_as(args: Vec<Value>, host: &mut dyn Host, fname: &str, content_type: &str) -> Result<Value, String> {
-    let mut it = args.into_iter();
-    match (it.next(), it.next()) {
-        (Some(Value::String(url)), Some(Value::String(body))) => {
-            let headers = parse_headers(it.next(), fname)?;
-            let timeout = parse_limit(it.next(), fname)?;
-            response_to_value(host.http(HttpRequest {
-                method: HttpMethod::Post, url: url.as_str(), headers: &headers,
-                body: Some((content_type, body.as_str())), timeout,
-            }))
+fn native_value(answer: Answer) -> Value {
+    match answer {
+        Answer::Unit => Value::Unit,
+        Answer::Bool(b) => Value::Bool(b),
+        Answer::Int(n) => Value::Int(n),
+        Answer::Float(f) => Value::Float(f),
+        Answer::Text(s) => Value::String(ZyStr::new(s)),
+        Answer::Dict(fields) => {
+            Value::NamedTuple(Rc::new(fields.into_iter().map(|(k, v)| (k, native_value(v))).collect()))
         }
-        _ => Err(format!("{}: expected (String, String)", fname)),
+        Answer::Soft(kind, message) => Value::Error(ZyStr::new(format!("##{kind}({message})"))),
     }
 }
 
-fn net_head(args: Vec<Value>, host: &mut dyn Host) -> Result<Value, String> {
-    let mut it = args.into_iter();
-    match it.next() {
-        Some(Value::String(url)) => match host.http_head(url.as_str(), parse_limit(it.next(), "net::head")?) {
-            Ok(b) => Ok(Value::Bool(b)),
-            Err(HttpError::Network(_)) => Ok(Value::Bool(false)),
-            Err(HttpError::Unavailable(e)) => Err(e),
-        },
-        _ => Err("net::head: expected String url".into()),
-    }
+/// A function of one of them, by its id: the block of ids is the order of the
+/// module's `FUNCTIONS`.
+fn native_call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Value, String> {
+    use zymbol_common::{net, proc, web};
+    let args = args.into_iter().map(native_arg).collect();
+    let name = |functions: &[(&'static str, i8)], first: u16| functions[usize::from(builtin_id - first)].0;
+    let outcome = match builtin_id {
+        B::PROC_START..=B::PROC_STOP => proc::call(name(proc::FUNCTIONS, B::PROC_START), args),
+        B::WEB_LISTEN..=B::WEB_CLOSE => web::call(name(web::FUNCTIONS, B::WEB_LISTEN), args),
+        _ => net::call(name(net::FUNCTIONS, B::NET_GET), args, &mut |request| host.http(request)),
+    };
+    outcome.map(native_value).map_err(|Hard(message)| message)
 }
 
-fn net_dispatch(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Value, String> {
-    match builtin_id {
-        B::NET_GET       => net_get(args, host),
-        B::NET_POST      => net_post_as(args, host, "net::post", "text/plain"),
-        B::NET_POST_JSON => net_post_as(args, host, "net::post_json", "application/json"),
-        B::NET_HEAD      => net_head(args, host),
-        B::NET_TIMEOUT   => net_timeout(args),
-        other => Err(format!("unknown net builtin id {}", other)),
-    }
-}
 
 // ── std/time ──────────────────────────────────────────────────────────────────
 //
@@ -895,39 +837,6 @@ fn bits_call(f: &str, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
-// ── std/proc ───────────────────────────────────────────────────────────────────
-//
-// Another program, started and talked to while it runs (PROCESSES.md). What it
-// does and every message are `zymbol_common::proc`'s, shared with the tree-walker.
-
-fn proc_call(name: &str, args: Vec<Value>) -> Result<Value, String> {
-    use zymbol_common::proc::{call, Answer, Arg, Failure};
-    let args = args
-        .iter()
-        .map(|v| match v {
-            Value::String(s) => Arg::Text(s.as_str().to_string()),
-            Value::Int(n) => Arg::Int(*n),
-            Value::Array(items) => items
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => Some(s.as_str().to_string()),
-                    Value::Char(c) => Some(c.to_string()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-                .map_or(Arg::Other, Arg::Texts),
-            _ => Arg::Other,
-        })
-        .collect();
-    match call(name, args) {
-        Ok(Answer::Unit) => Ok(Value::Unit),
-        Ok(Answer::Int(n)) => Ok(Value::Int(n)),
-        Ok(Answer::Bytes(s)) => Ok(Value::String(ZyStr::new(s))),
-        Err(Failure::Io(message)) => Ok(Value::Error(ZyStr::new(format!("##IO({})", message)))),
-        Err(Failure::Hard(message)) => Err(message),
-    }
-}
-
 // ── std/mem ────────────────────────────────────────────────────────────────────
 //
 // The memory a program has, read live (D-35). The numbers are
@@ -1090,13 +999,6 @@ pub fn call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Va
         B::MEM_RESERVE    => mem_call("reserve"),
         B::MEM_USED       => mem_call("used"),
         B::MEM_TOTAL      => mem_call("total"),
-        B::PROC_START       => proc_call("start", args),
-        B::PROC_WRITE       => proc_call("write", args),
-        B::PROC_READ        => proc_call("read", args),
-        B::PROC_READ_ERR    => proc_call("read_err", args),
-        B::PROC_CLOSE_INPUT => proc_call("close_input", args),
-        B::PROC_WAIT        => proc_call("wait", args),
-        B::PROC_STOP        => proc_call("stop", args),
         B::TERM_WIDTH     => term_width(args),
         B::TERM_PAD_LEFT  => term_pad_left(args),
         B::TERM_PAD_RIGHT => term_pad_right(args),
@@ -1109,7 +1011,9 @@ pub fn call(builtin_id: u16, args: Vec<Value>, host: &mut dyn Host) -> Result<Va
         B::TIME_FORMAT    => time_format(args, host),
         B::TIME_ADD       => time_add(args, host),
         B::TIME_DIFF      => time_diff(args, host),
-        id if (B::NET_GET..=B::NET_TIMEOUT).contains(&id) => net_dispatch(id, args, host),
+        B::NET_GET..=B::NET_REQUEST_BYTES | B::PROC_START..=B::PROC_STOP | B::WEB_LISTEN..=B::WEB_CLOSE => {
+            native_call(builtin_id, args, host)
+        }
         id if (B::DB_CONNECT..=B::DB_TABLE_EXISTS).contains(&id) => host.db(id, args),
         other => Err(format!("unknown builtin id {}", other)),
     }

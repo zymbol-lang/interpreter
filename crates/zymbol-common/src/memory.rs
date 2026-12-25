@@ -110,6 +110,8 @@ thread_local! {
     /// granted unread. (When the next reading is due is `count`'s, which the
     /// allocator touches on every request anyway.)
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    /// What this thread asks for is not the program's doing: see [`answers_for_itself`].
+    static ITS_OWN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Which wall a verdict ran into.
@@ -375,6 +377,7 @@ fn on_request_slow(bytes: u64) -> bool {
     let _ = BUSY.try_with(|b| b.set(false));
     match verdict {
         None | Some(Verdict::Grant) => true,
+        Some(Verdict::Soft { .. }) if ITS_OWN.try_with(Cell::get).unwrap_or(false) => true,
         Some(Verdict::Soft { left, cause, limit, next }) => {
             PENDING_NEXT.store(next, Relaxed);
             PENDING_LEFT.store(left, Relaxed);
@@ -439,6 +442,19 @@ pub fn admit(bytes: usize) -> Result<(), String> {
         return Ok(());
     }
     admit_slow(bytes as u64)
+}
+
+/// From now on, what this thread asks for raises no `##Memory` in the program:
+/// the thread asks [`admit_any`] first, and answers for the refusal itself. The
+/// hard line stops the process as from any other.
+pub fn answers_for_itself() {
+    ITS_OWN.with(|i| i.set(true));
+}
+
+/// [`admit`] for a request of any size: `std/web` asks it for what a client
+/// sends, which is refused to the client and not raised in the program.
+pub fn admit_any(bytes: usize) -> Result<(), String> {
+    if ARMED.load(Relaxed) { admit_slow(bytes as u64) } else { Ok(()) }
 }
 
 #[cold]

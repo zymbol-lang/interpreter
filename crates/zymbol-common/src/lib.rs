@@ -20,6 +20,7 @@ pub mod filepart;
 pub mod keys;
 pub mod memory;
 pub mod nest;
+pub mod native;
 pub mod net;
 pub mod num;
 pub mod proc;
@@ -30,6 +31,7 @@ pub mod text;
 pub mod typesym;
 pub mod typeword;
 pub mod vscreen;
+pub mod web;
 
 /// The way to read a text as a number, appended — on a line of its own — to a
 /// refusal a program meets when it reached for something else: `###`, `##.`

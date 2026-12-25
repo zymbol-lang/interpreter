@@ -298,7 +298,7 @@ layer (`_j::decode => decodificar`).
 Stdlib (same module system, native): `std/math` (`sqrt exp ln log pow abs ceil floor round
 min max sin cos tan asin acos atan atan2 sinh cosh tanh sigmoid`, `PI` `E`) · `std/random`
 (`entero rango peso_f64 semilla`) · `std/json` (`decode decode_map encode`) · `std/io` (`read write
-append exists delete list mkdir read_bytes write_bytes read_lines read_bytes_at` — bytes are a String of Chars `0x00`–`0xFF`; a file of any size goes by parts, `(lines, next) = io::read_lines(path, next, n)` until `next` is `-1`) · `std/net` (`get post post_json head timeout`) · `std/db`
+append exists delete list mkdir read_bytes write_bytes read_lines read_bytes_at` — bytes are a String of Chars `0x00`–`0xFF`; a file of any size goes by parts, `(lines, next) = io::read_lines(path, next, n)` until `next` is `-1`) · `std/net` (`get post post_json head timeout request request_bytes` — `request(method, url[, headers[, body[, s]]])` gives `#(status, headers, body)` whatever the status) · `std/db`
 (`connect exec query query_one query_value tx begin commit rollback …`) · `std/term`
 (`width pad_left pad_right center truncate` — **display columns**, not graphemes: CJK and
 most emoji are 2 columns, so lay TUI out with `t::width`, never `$#`) · `std/time`
@@ -313,7 +313,11 @@ a width; `to_le(n, k)` writes `k` bytes, 1 to 8). `std/mem` (`available reserve 
 bytes, read live; a soft `##IO` in the browser) · `std/proc` (`start(name, cmd, args)` leaves
 another program running, `write(name, bytes)`, `read(name, ms)` gives what came within `ms`
 or `""`, `read_err`, `close_input`, `wait(name, ms)` its status or `##_`, `stop(name)` — the
-name is the handle, it ends with the program; not in the browser).
+name is the handle, it ends with the program; not in the browser) · `std/web` (a web service:
+`listen(name, address, port)` gives the port, `next(name, ms)` the next request
+`#(id, method, path, query, headers, body, target, client)` or `##_`, `reply(name, r, status, text[, headers])`,
+`reply_json`, `reply_bytes`, `body_bytes(name, r)`, `close(name)` — no routes and no callbacks:
+ask in a loop; not in the browser).
 
 `std/time`: an instant is **milliseconds** since the epoch, always UTC; a date is a
 *reading* of one, so every function takes an optional trailing zone — `"UTC"` (default),
@@ -353,7 +357,7 @@ are still open: `AGENTIC.md`.
   literal and must precede every statement), `</ p />` takes the path literally,
   and there is **no `eval`**. Read the entry file, follow `<#`, and you have read
   everything that can run.
-- **The effect surface is a closed lexical list**: `std/io` `std/net` `std/db` `std/proc`
+- **The effect surface is a closed lexical list**: `std/io` `std/net` `std/db` `std/proc` `std/web`
   `std/time` `std/random` `std/mem`, `<\ \>`, `</ />`, `<<`, `><`. Nothing else reaches
   outside the process.
 - **Mutation is declared twice.** `<~` at the signature *and* at every call site,

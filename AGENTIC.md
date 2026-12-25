@@ -115,7 +115,7 @@ own import:
 | gate | form |
 |---|---|
 | filesystem | `<# std/io` |
-| network | `<# std/net` (blocking `ureq`, not the shell) |
+| network | `<# std/net` (blocking `ureq`, not the shell), `<# std/web` (v0.0.13, it listens) — both the effect `net` |
 | database | `<# std/db` |
 | clock / entropy | `<# std/time`, `<# std/random` |
 | the system's memory | `<# std/mem` (v0.0.12, D-35) |

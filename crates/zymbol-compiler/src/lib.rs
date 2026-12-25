@@ -6379,6 +6379,8 @@ pub fn stdlib_builtin_entries(module_key: &str) -> Option<Vec<(&'static str, u16
             ("post_json", B::NET_POST_JSON),
             ("head",      B::NET_HEAD),
             ("timeout",   B::NET_TIMEOUT),
+            ("request",   B::NET_REQUEST),
+            ("request_bytes", B::NET_REQUEST_BYTES),
         ]),
         "std/mem" => Some(vec![
             ("available", B::MEM_AVAILABLE),
@@ -6394,6 +6396,15 @@ pub fn stdlib_builtin_entries(module_key: &str) -> Option<Vec<(&'static str, u16
             ("close_input", B::PROC_CLOSE_INPUT),
             ("wait",        B::PROC_WAIT),
             ("stop",        B::PROC_STOP),
+        ]),
+        "std/web" => Some(vec![
+            ("listen",      B::WEB_LISTEN),
+            ("next",        B::WEB_NEXT),
+            ("reply",       B::WEB_REPLY),
+            ("reply_json",  B::WEB_REPLY_JSON),
+            ("reply_bytes", B::WEB_REPLY_BYTES),
+            ("body_bytes",  B::WEB_BODY_BYTES),
+            ("close",       B::WEB_CLOSE),
         ]),
         "std/bits" => Some(vec![
             ("and",     B::BITS_AND),

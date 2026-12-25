@@ -14,7 +14,6 @@ zymbol-bytecode.workspace = true
 zymbol-common.workspace = true
 zymbol-intrinsics.workspace = true
 crossterm = { workspace = true }
-ureq = { workspace = true, optional = true }
 odbc-api = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 once_cell = { workspace = true, optional = true }
@@ -39,6 +38,6 @@ default = []
 # std/net through ureq (rustls, ring). Without it, `Host::http` answers that
 # the build has no HTTP — unreachable, since the compiler without `http`
 # refuses `<# std/net`.
-http = ["dep:ureq"]
+http = ["zymbol-common/http"]
 # std/db through ODBC: the binary then needs libodbc to start.
 db = ["dep:odbc-api", "dep:base64", "dep:once_cell"]

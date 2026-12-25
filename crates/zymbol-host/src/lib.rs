@@ -1,5 +1,5 @@
 //! The native host of the register VM (ROADMAP_V0011_ES.md § 3.1): the
-//! terminal through crossterm, `std/net` through ureq (feature `http`) and
+//! terminal through crossterm, `std/net` through `zymbol_common::net` (feature `http`) and
 //! `std/db` through ODBC (feature `db`).
 //!
 //! `zymbol-vm` depends on none of these, so it builds for a target that has
@@ -14,7 +14,7 @@
 use std::io::{BufRead, Write};
 
 use zymbol_intrinsics::time::{Clock, SystemClock};
-use zymbol_vm::host::{self, HttpError, HttpRequest, Style, Terminal, TerminalError};
+use zymbol_vm::host::{self, Style, Terminal, TerminalError};
 use zymbol_vm::Value;
 
 #[cfg(feature = "db")]
@@ -329,52 +329,8 @@ impl host::Host for NativeHost {
         host::clock_entropy()
     }
 
-    #[cfg(feature = "http")]
-    fn http(&mut self, request: HttpRequest<'_>) -> Result<String, HttpError> {
-        let limit = request.timeout.map(std::time::Duration::from_secs_f64);
-        let resp = match (request.method, request.body) {
-            (host::HttpMethod::Get, _) => {
-                let mut req = ureq::get(request.url).config().timeout_global(limit).build();
-                for (k, v) in request.headers {
-                    req = req.header(k, v);
-                }
-                req.call()
-            }
-            (host::HttpMethod::Post, body) => {
-                let (content_type, body) = body.unwrap_or(("text/plain", ""));
-                let mut req = ureq::post(request.url).config().timeout_global(limit).build()
-                    .header("Content-Type", content_type);
-                for (k, v) in request.headers {
-                    req = req.header(k, v);
-                }
-                req.send(body)
-            }
-        };
-        // Out of time, in the words every engine uses (ZethyCLI G1).
-        let said = |e: ureq::Error| match (e, request.timeout) {
-            (ureq::Error::Timeout(_), Some(s)) => zymbol_common::net::timeout_message(s),
-            (e, _) => e.to_string(),
-        };
-        match resp {
-            Ok(mut resp) => resp.body_mut().read_to_string().map_err(|e| HttpError::Network(said(e))),
-            Err(e) => Err(HttpError::Network(said(e))),
-        }
-    }
-
-    #[cfg(not(feature = "http"))]
-    fn http(&mut self, _request: HttpRequest<'_>) -> Result<String, HttpError> {
-        Err(HttpError::Unavailable(host::NET_UNAVAILABLE.to_string()))
-    }
-
-    #[cfg(feature = "http")]
-    fn http_head(&mut self, url: &str, timeout: Option<f64>) -> Result<bool, HttpError> {
-        let limit = timeout.map(std::time::Duration::from_secs_f64);
-        Ok(ureq::head(url).config().timeout_global(limit).build().call().is_ok())
-    }
-
-    #[cfg(not(feature = "http"))]
-    fn http_head(&mut self, _url: &str, _timeout: Option<f64>) -> Result<bool, HttpError> {
-        Err(HttpError::Unavailable(host::NET_UNAVAILABLE.to_string()))
+    fn http(&mut self, request: host::Request) -> Result<host::Response, host::HttpError> {
+        zymbol_common::net::fetch(request)
     }
 
     #[cfg(feature = "db")]

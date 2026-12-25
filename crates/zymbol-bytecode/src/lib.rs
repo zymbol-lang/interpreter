@@ -691,6 +691,8 @@ pub mod builtins {
     pub const NET_POST_JSON: u16 = 402;
     pub const NET_HEAD:      u16 = 403;
     pub const NET_TIMEOUT:   u16 = 404;
+    pub const NET_REQUEST:   u16 = 405;
+    pub const NET_REQUEST_BYTES: u16 = 406;
     // std/db functions (vendor-neutral via ODBC)
     pub const DB_CONNECT:      u16 = 500;
     pub const DB_DISCONNECT:   u16 = 501;
@@ -753,6 +755,14 @@ pub mod builtins {
     pub const PROC_CLOSE_INPUT: u16 = 1104;
     pub const PROC_WAIT:        u16 = 1105;
     pub const PROC_STOP:        u16 = 1106;
+    // std/web functions (a web service, D-04 of v0.0.13)
+    pub const WEB_LISTEN:       u16 = 1200;
+    pub const WEB_NEXT:         u16 = 1201;
+    pub const WEB_REPLY:        u16 = 1202;
+    pub const WEB_REPLY_JSON:   u16 = 1203;
+    pub const WEB_REPLY_BYTES:  u16 = 1204;
+    pub const WEB_BODY_BYTES:   u16 = 1205;
+    pub const WEB_CLOSE:        u16 = 1206;
 }
 
 #[derive(Debug, Serialize, Deserialize)]

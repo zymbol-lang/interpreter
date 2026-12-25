@@ -3593,6 +3593,7 @@ dependencies = [
  "libc",
  "unicode-segmentation",
  "unicode-width",
+ "ureq",
 ]
 
 [[package]]
@@ -3643,7 +3644,6 @@ dependencies = [
  "odbc-api",
  "once_cell",
  "toml",
- "ureq",
  "windows-sys 0.61.2",
  "zymbol-bytecode",
  "zymbol-common",
@@ -3663,7 +3663,6 @@ dependencies = [
  "thiserror 2.0.18",
  "unicode-segmentation",
  "unicode-width",
- "ureq",
  "zymbol-ast",
  "zymbol-common",
  "zymbol-compiler",

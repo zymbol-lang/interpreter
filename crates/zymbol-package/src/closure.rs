@@ -515,7 +515,11 @@ fn walk_entry(
             if import.path.is_stdlib() {
                 let std_path = import.path.components.join("/");
                 if let Some(effect) = Effect::of_stdlib(&std_path) {
-                    let mark = if std_path == "std/proc" { "<# std/proc" } else { effect.mark() };
+                    let mark = match std_path.as_str() {
+                        "std/proc" => "<# std/proc",
+                        "std/web" => "<# std/web",
+                        _ => effect.mark(),
+                    };
                     used(effect, import.span.start.line, mark);
                 }
                 if let Some(reason) = zymbol_common::stdlib::absent_in_a_browser(&std_path) {

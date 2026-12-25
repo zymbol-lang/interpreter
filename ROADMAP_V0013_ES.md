@@ -53,6 +53,16 @@ Y una al construir `std/proc`:
 |---|---|---|---|
 | D-15 | Llamar a una función de `std/` con tipos equivocados era `##Type` en `std/math`, `std/text` y `std/bits`, y `##_` en las demás: ¿cuál? | **`##Type` en todas.** Y en `std/random`, un límite imposible (`entero(5, 1)`, `rango(0)`) es `##Range` y dice el valor | Dejarlo: un filtro `:! ##Type` atrapaba el mismo error o no según el módulo |
 
+Y cinco al escribir `WEB_SERVICES.md`, que las razona:
+
+| Id | La pregunta | Decisión | Descartado |
+|---|---|---|---|
+| D-20 | ¿Qué es una petición? | Un diccionario: `id`, `method`, `path` y `query` ya leídos, `headers` en minúsculas, `body`, `target` tal como vino y `client` | Un tipo nuevo; un Array de pares para las cabeceras |
+| D-21 | ¿El cuerpo es texto o bytes? | **Texto**, y `body_bytes` y `reply_bytes` para los bytes, como `std/io`. Si no es UTF-8, un `##IO` en su lugar | Siempre bytes: funcionaría con `cliente` y fallaría con `café` sin decirlo |
+| D-22 | ¿Qué límites tiene el servidor? | 16 MiB de cuerpo, 16 KiB de cabeceras, 256 conexiones, 10 s para las cabeceras. Escrito aquí, sin dependencias | Una biblioteca que decida por su cuenta qué deja pasar |
+| D-23 | ¿Qué es un error? | De fuera, `##Network` suave. Un cliente que se va no lo es. Una cabecera con un salto de línea, `##Range` | |
+| D-24 | ¿Cuándo falla `net::request`? | Sólo si nadie contesta: un 404 es una respuesta, con su cuerpo | Que un 4xx sea un error, como en `get` |
+
 `std/proc` ya estaba decidido el 2026-12-08 (D-32 de la v0.0.12, `zymbol-design/PROCESSES.md`).
 
 ## Orden de trabajo
@@ -125,33 +135,16 @@ los dos motores Rust; los del navegador rechazan el módulo. Una sola implementa
 - **Windows sin comprobar**: el código está (`taskkill` sobre el árbol) y aquí no se puede ejecutar.
 - Queda la fase 2, la terminal: `start_tty` y `resize`.
 
-### 5. `std/web` y `net::request` (D-04, D-05)
+### 5. `std/web` y `net::request` (D-04, D-05) — HECHO el 2026-12-25
 
-La forma, comprobada el 2026-12-24 en los dos motores Rust con un módulo simulado en Zymbol:
+El diseño está en `zymbol-design/WEB_SERVICES.md`, con las cinco decisiones de abajo. `listen`, `next`, `reply`,
+`reply_json`, `reply_bytes`, `body_bytes` y `close` en los dos motores Rust; `net::request` y `net::request_bytes`, en los
+cuatro.
 
-```text
-<# std/web => w
-
-atender(p) {
-    partes = p.path $/ '/'
-    ? p.method == "GET" && partes$# == 3 && partes[2] == "clientes" {
-        <~ (200, "cliente " partes[3])
-    }
-    <~ (404, "no existe")
-}
-
-w::listen("api", "127.0.0.1", 8080)
-@ {
-    p = w::next("api", 1000)
-    ? p == ##_ { @> }
-    (estado, cuerpo) = atender(p)
-    w::reply("api", p, estado, cuerpo)
-}
-```
-
-- Las peticiones se atienden de una en una. Efecto `net` para `--effects` y `--deny`.
-- Sin HTTPS propio: va detrás de un proxy. En el navegador, el módulo se rechaza, como `std/db`.
-- Antes de construirlo, su documento en `zymbol-design/`, como tuvo `std/proc`.
+- Un servidor propio, sin dependencias, probado con un cliente de sockets (`cli_web.rs`): 400, 408, 413, 431, 501, 503 y
+  505 los contesta él y el programa no se entera.
+- Dos defectos de la v0.0.12 salieron al compartir el código de `std/net`: GLB-166 y GLB-167.
+- **Windows y macOS sin comprobar** hasta que corran sus puertas.
 
 ### 6. Las cuatro ideas aplazadas de la v0.0.12
 

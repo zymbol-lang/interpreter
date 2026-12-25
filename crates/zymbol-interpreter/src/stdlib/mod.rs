@@ -13,9 +13,7 @@ mod db;
 mod io;
 mod json;
 mod math;
-#[cfg(feature = "http")]
-mod net;
-mod proc;
+mod native;
 mod random;
 mod term;
 mod text;
@@ -78,7 +76,18 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         }),
         "std/proc" => Some(LoadedModule {
             name: "std/proc".to_string(),
-            functions: proc::register(),
+            functions: native::proc::register(),
+            all_functions: HashMap::new(),
+            constants: HashMap::new(),
+            all_variables: HashMap::new(),
+            import_aliases: crate::ModuleAliases::default(),
+            loaded_modules_refs: HashMap::new(),
+            const_names: std::collections::HashSet::new(),
+            dead_variables: std::collections::HashSet::new(),
+        }),
+        "std/web" => Some(LoadedModule {
+            name: "std/web".to_string(),
+            functions: native::web::register(),
             all_functions: HashMap::new(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
@@ -146,7 +155,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         #[cfg(feature = "http")]
         "std/net" => Some(LoadedModule {
             name: "std/net".to_string(),
-            functions: net::register(),
+            functions: native::net::register(),
             all_functions: HashMap::new(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),

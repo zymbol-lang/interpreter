@@ -4780,7 +4780,7 @@ the i18n pattern with no special handling:
 | `std/random` | `entero` `rango` `peso_f64` · `semilla` (v0.0.11) | v0.0.6 |
 | `std/json` | `decode(text)` `decode_map(text, map)` `encode(value)` | v0.0.7 |
 | `std/io` | `read` `write` `append` `exists` `delete` `list` `mkdir` · `read_bytes` `write_bytes` `read_lines` `read_bytes_at` (v0.0.12) | v0.0.7 |
-| `std/net` | `get` `post` `post_json` `head` · `timeout` (v0.0.11) | v0.0.7 |
+| `std/net` | `get` `post` `post_json` `head` · `timeout` (v0.0.11) · `request` `request_bytes` (v0.0.13) | v0.0.7 |
 | `std/db` | `connect` `disconnect` `exec` `query` `query_one` `query_value` `tx` `begin` `commit` `rollback` `savepoint` `release` `rollback_to` `exec_script` `table_exists` | v0.0.7 |
 | `std/term` | `width` `pad_left` `pad_right` `center` `truncate` | v0.0.8 |
 | `std/time` | `now` `today` `parts` `of` `format` `add` `diff` | v0.0.9 |
@@ -4788,6 +4788,7 @@ the i18n pattern with no special handling:
 | `std/bits` | `and` `or` `xor` `shl` `shr` `not` · `to_le` `to_be` `from_le` `from_be` `signed` | v0.0.12 |
 | `std/mem` | `available` `reserve` `used` `total` | v0.0.12 |
 | `std/proc` | `start` `write` `read` `read_err` `close_input` `wait` `stop` | v0.0.13 |
+| `std/web` | `listen` `next` `reply` `reply_json` `reply_bytes` `body_bytes` `close` | v0.0.13 |
 
 **`std/random` — a seed repeats a run.** `entero(lo, hi)` is an Int in `[lo, hi]`,
 `rango(n)` one in `[0, n)`, `peso_f64()` a Float in `[-0.1, 0.1]`. Unseeded, a run draws a
@@ -5030,6 +5031,71 @@ module.
 > Since v0.0.13 (D-32 of v0.0.12; `zymbol-design/PROCESSES.md`). The process has pipes and no
 > terminal: a program that draws on the whole screen needs the second phase.
 
+**`std/web` — a web service.** The program listens, asks for the next request with a limit
+of time, and answers it. There is no table of routes with functions in it: a request is a
+value, and what to do with it is written with `?` and `??`.
+
+```text
+<# std/web => w
+
+port = w::listen("api", "127.0.0.1", 8080)
+? port$! { >> "no se puede escuchar: " port ¶ }
+
+@ {
+    r = w::next("api", 1000)
+    ? r == ##_ { @> }                    // nobody asked in this second
+    partes = r.path $/ '/'
+    ? r.method == "GET" && partes$# == 3 && partes[2] == "clientes" {
+        w::reply("api", r, 200, ("cliente " partes[3]))
+    } _ {
+        w::reply_json("api", r, 404, "\{\"error\": \"no existe\"\}")
+    }
+}
+```
+
+- `listen(name, address, port)` gives the port. `0` asks the system for a free one.
+  `"127.0.0.1"` answers this machine alone, and `"0.0.0.0"`, everybody.
+- `next(name, ms)` gives the next request, or `##_` when none came in `ms` milliseconds.
+- `reply(name, r, status, text[, headers])` answers it with a text; `reply_json` says it is
+  JSON, and `reply_bytes` sends bytes. The headers are an Array of `(String, String)`, as in
+  `std/net`; the server writes the date and the length.
+- `body_bytes(name, r)` gives the body as it came, until the request is answered.
+- `close(name)` stops listening and frees the name. The end of the program does it too: what
+  was answered finishes going out, and who was waiting gets a 503.
+
+A request is a dictionary:
+
+| Field | What it is |
+|---|---|
+| `method` | `"GET"`, `"POST"`… |
+| `path` | the path, decoded: `/caf%C3%A9` is `/café` |
+| `query` | a dictionary of what follows `?`; of a name written twice, the last one |
+| `headers` | a dictionary, its names in lower case |
+| `body` | the body as text; a soft `##IO` in its place when it is not UTF-8 |
+| `target` | what was asked for as it came, undecoded |
+| `client` | the address that asked; behind a proxy, the proxy's |
+| `id` | the number `reply` finds it by |
+
+**Every request taken has to be answered**, or its client waits. Requests are taken one at a
+time, so what one takes is what the others wait.
+
+**What is not a request never reaches the program.** The server answers by itself what is
+not HTTP or says two things at once (400), a body of more than 16 MiB (413) or that does
+not fit in memory (503), headers of more than 16 KiB (431), one that does not finish coming
+(408) and the connection after the 256th (503).
+
+> **What comes in is somebody else's.** `path` may be `/../../etc/passwd`: a program that
+> opens files by the path it is given has to look at it first. And what goes into a
+> `std/db` statement goes as a parameter, never joined to it.
+
+It cannot listen, no server has that name, the request was answered: a soft `##Network`. A
+port or a status out of range and a header with a line break in it are `##Range`. It is the
+effect `net`: `--deny net` refuses the program. There is no HTTPS: a service on the open
+network goes behind a proxy that has it (Caddy, nginx). A browser cannot listen, and the
+playground refuses the module.
+
+> Since v0.0.13 (D-04; `zymbol-design/WEB_SERVICES.md`).
+
 **`std/time` — the clock and the civil calendar.** Before v0.0.9 the only way to learn the
 date was to leave the language, `<\ "date +%F" \>`, which is absent on Windows, absent in a
 browser, needs `#09#` forced first — otherwise the shell's answer comes back in whatever
@@ -5207,7 +5273,30 @@ net::timeout(antes)                      // and back to 10
 ```
 
 The limit is the process's, as `random::semilla` is: a module that sets it sets it for
-whoever imports it too. JSON object ↔ **dictionary** `#(…)` (key order preserved), JSON array ↔ `Array`, null ↔ `Unit`.
+whoever imports it too.
+
+**`net::request` — any method, and the whole answer** (v0.0.13). `get` and `post` give the
+body of a success or a failure. `request(method, url[, headers[, body[, seconds]]])` gives
+what came, whatever its status, as a dictionary `#(status, headers, body)`: a 404 has a body,
+and that is where a service says what was wrong.
+
+```text
+<# std/net => net
+r = net::request("PUT", url, [("Content-Type", "application/json")], cuerpo, 5)
+? r$! { >> "nadie contestó: " r ¶ }
+_? r.status == 200 { >> r.headers["content-type"] " " r.body ¶ }
+_ { >> "el servicio dice " r.status ": " r.body ¶ }
+```
+
+- A soft `##Network` means that nobody answered. An answer is never one.
+- `headers` is a dictionary, its names in lower case; one that came twice is joined with `, `.
+- A body that is not UTF-8 is a soft `##IO` in its place. `request_bytes` is the same function
+  with bytes both ways, a String of Chars from `0x00` to `0xFF`.
+- `GET` and `HEAD` carry no body, and the method is written in capitals; both are refused
+  otherwise. Redirections are followed, as `get` does.
+- In the browser, a page only sees the headers the service lets it see.
+
+JSON object ↔ **dictionary** `#(…)` (key order preserved), JSON array ↔ `Array`, null ↔ `Unit`.
 
 > When writing JSON **literals** in source, escape `{` as `\{` (an unescaped `{` starts string
 > interpolation). JSON read from a file or the network needs no escaping.

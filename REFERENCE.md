@@ -1727,7 +1727,7 @@ on digits past it returns the string unchanged rather than a rounded number.
 |------|-------------|
 | `##Parse(...)` | `json::decode` / `json::decode_map` / `json::encode` on malformed data |
 | `##IO(...)` | `std/io` functions on filesystem failure |
-| `##Network(...)` | `std/net` functions on HTTP/connection failure |
+| `##Network(...)` | `std/net` functions on HTTP/connection failure (`request`, only when nobody answered) · `std/web`: it cannot listen, no server has the name, the request is not waiting |
 | `##DB(...)` | `std/db` functions on SQL/ODBC failure |
 | `##Time(...)` | `std/time` on a date that does not exist, an unknown zone or unit, an unreadable pattern, or a local zone the machine cannot report |
 
@@ -1800,7 +1800,9 @@ a `##Type`. `std/mem` (v0.0.12) has one: where the memory of the system cannot b
 the browser, by design — each function returns a soft `##IO`. `std/proc` (v0.0.13) has one,
 a `##IO` too: a program that cannot be started, a name that is taken or that no process has, a
 process that ended or has nothing left to read. `""` from a read is not a failure: nothing came
-in time.
+in time. `std/web` (v0.0.13) gives a `##Network`, and nothing for a client that left: `reply`
+hands the answer over and does not wait for it to arrive. A body that is not UTF-8 is a `##IO`
+in the `body` of a request, or of what `net::request` gives.
 
 A function of `std/` called with the wrong types is a `##Type` in every module (v0.0.13, D-15).
 Until v0.0.12 it was `##Type` in `std/math`, `std/text` and `std/bits` and `##_` in the others.

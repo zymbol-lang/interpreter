@@ -92,11 +92,28 @@ and `web/tests/test_vm_size.mjs` fails before the limit.
 - **D-15**: the family of an error that carries only a message comes from its words, and `: expected ` was not one of them.
   One rule in three places —`errkind.rs`, `zymbol.js`, `vm/machine.js`— now gives `##Type`.
 
+### `std/web` and `net::request` (D-04, D-05, D-12, D-13, D-20 to D-24; 2026-12-25)
+
+- **`zymbol_common::web`** is the server, over the sockets of the standard library and with no dependency: one thread
+  listens, one for each connection reads a request whole and writes its answer, and the program takes them one by one.
+- **Strict where HTTP lets a reader guess**: two lengths, a length and `chunked`, a folded header or a bare `\n` are a 400,
+  so that a proxy in front never sees other requests in the same bytes.
+- **The memory of what arrives is the server's to answer for** (D-12). A body is admitted before it is read, with what
+  the others were promised, and the connections' threads raise no `##Memory` in the program. The first version did:
+  the clients got their 503 and the program was stopped all the same.
+- **`zymbol_common::native`** is what a module written once takes and gives. `std/net` moved there: both Rust engines had a
+  copy of it, and the host of the VM now has one function, a request and its answer.
+- **Found on the way**: GLB-166 and GLB-167, both in v0.0.12.
+
 ## What is measured
 
 **The cost of the 64-bit integer in the browser** (2026-12-25; CPU time, the previous engine and the new one in turn, the
 best of three runs, on `zyquality/bench/big/`): `zymbol_vm.js`, ×0.967 over eight programs, from ×0.90 (`collatz`) to
 ×1.02 (`loop_mod`); `zymbol.js`, ×0.99 over three. Not slower.
+
+
+**`std/web`** (2026-12-25, one client process on the same machine): about 10 000 requests a second over one connection,
+in both engines; what a request costs is the trip and not the program.
 
 
 The rest is filled in when the plan is closed.
