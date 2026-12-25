@@ -105,15 +105,24 @@ and `web/tests/test_vm_size.mjs` fails before the limit.
   copy of it, and the host of the VM now has one function, a request and its answer.
 - **Found on the way**: GLB-166 and GLB-167, both in v0.0.12.
 
+### The four ideas put off from v0.0.12 (D-25 to D-28; 2026-12-25)
+
+- **No function runs on a nested JavaScript call in `zymbol_vm.js`** (D-27, GAP-VMJS-001). `$^` with a comparator and the fused
+  `$/` keep what they have done in their frame (`work`), and the function returns to the same instruction. Whatever waits can
+  wait there, and the page gets its turns during a long sort. `exec` went down to 44 027 bytes of the 61 440 V8 compiles.
+- **`t == ##]` says how it is written** (D-28), in an expression and in a pattern, with the same words in both parsers.
+- **Two needed no code**: typed input was there since v0.0.7 (D-26), and the names of colors stay with the programs (D-25).
+- **Found on the way**: GUIDE and the web's manuals said that color `0` is the terminal's own. It is black in the four engines.
+
 ## What is measured
 
 **The cost of the 64-bit integer in the browser** (2026-12-25; CPU time, the previous engine and the new one in turn, the
 best of three runs, on `zyquality/bench/big/`): `zymbol_vm.js`, ×0.967 over eight programs, from ×0.90 (`collatz`) to
 ×1.02 (`loop_mod`); `zymbol.js`, ×0.99 over three. Not slower.
 
-
 **`std/web`** (2026-12-25, one client process on the same machine): about 10 000 requests a second over one connection,
 in both engines; what a request costs is the trip and not the program.
 
+**Sorting with a comparator in the browser** (2026-12-25, median of seven, CPU time): from 0.843 s to 0.852–0.876 s.
 
 The rest is filled in when the plan is closed.

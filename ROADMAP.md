@@ -551,16 +551,9 @@ Adding `$@` would be duplicate syntax with no benefit. Discarded.
 
 #### Typed input constraints  ← IDEA-Z004
 
-Restrict `<<` at the operator level — invalid characters rejected on keypress,
-no manual validation code needed. Uses existing Zymbol type symbols (no English
-letters — language-agnostic):
-
-```zymbol
-<< :###4    "Capas (1–99): "      -- integer, up to 4 digits
-<< :+###4   "Dimensión: "         -- positive integer, up to 4 digits
-<< :+##.4   "Tasa aprendizaje: "  -- positive decimal, up to 4 decimal places
-<< :##"30   "Etiqueta: "          -- text, max 30 chars
-```
+In the language since v0.0.7, in another spelling: `<< ###(4) "Capas: " n`, `<< ##.(5,2) "Tasa: " t`,
+`<< ##"(30) "Etiqueta: " e` (GUIDE § Input). What does not fit is asked again. The `+` for a
+positive number was not adopted (D-26 of v0.0.13): it is one bound of many, and a `?` says any of them.
 
 ### Zofía integration checkpoints
 

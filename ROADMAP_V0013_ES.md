@@ -12,8 +12,9 @@
 
 ## Decisiones tomadas
 
-El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). **Construidas:**
-D-01 a D-03, D-06 a D-11, D-14 y D-16 a D-19 (2026-12-25). El resto, sin construir. La cuenta de lo hecho está en `IMPL_V0013.md`.
+El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). Las que surgieron
+después, de D-08 en adelante, las tomó Claude por encargo suyo del 2026-12-25 («si tienes preguntas toma tu mejor
+recomendación»), y el autor puede cambiar cualquiera. **Están construidas todas**, de D-01 a D-28 (2026-12-25). La cuenta de lo hecho está en `IMPL_V0013.md`.
 
 | Id | La pregunta | Decisión | Descartado |
 |---|---|---|---|
@@ -146,10 +147,25 @@ cuatro.
 - Dos defectos de la v0.0.12 salieron al compartir el código de `std/net`: GLB-166 y GLB-167.
 - **Windows y macOS sin comprobar** hasta que corran sus puertas.
 
-### 6. Las cuatro ideas aplazadas de la v0.0.12
+### 6. Las cuatro ideas aplazadas de la v0.0.12 — HECHO el 2026-12-25
 
-Sin decidir: IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2`), GAP-VMJS-001 (`<<` dentro del comparador de `$^`, en el
-navegador) e IDEA-TET-007 (los símbolos de tipo en una expresión). Están en `ZyDDT/PENDIENTES.md`.
+| Id | La idea | Decisión | Por qué |
+|---|---|---|---|
+| D-25 | IDEA-001: `std/ansi`, nombres para los colores | **No se hace.** La GUIDE lleva la tabla | Los cuatro juegos nombran el color por su papel y en su idioma (`BORDE`, `COMIDA`): unos nombres en inglés no los sustituyen. Los 16 primeros los pinta el tema de cada terminal, y `BRIGHT_GREEN` prometería un color que no se cumple |
+| D-26 | IDEA-Z004: `<< :###2`, lectura con tipo y longitud | **Ya existía** desde la v0.0.7: `<< ###(2) "…" n`. El `+` de «positivo» no se añade | Es un límite entre muchos (1 a 6, potencia de 2…): cualquiera se dice con un `?` |
+| D-27 | GAP-VMJS-001: `<<` dentro del comparador de `$^`, en el navegador | **Corregido.** La función corre en los marcos de la máquina y vuelve a la misma instrucción | También fallaba dentro de `$/` con `$>`, `$|` y `$<`, y mientras se ordenaba no se podía detener el programa. Cuesta hasta un 4 % al ordenar; los contadores siguen siendo los de Rust |
+| D-28 | IDEA-TET-007: los símbolos de `#?` en una expresión | **Son texto**: `t == "##]"`, que ya funcionaba en los cuatro motores. Escrito sin comillas, el error ahora lo dice | Dos cierran un corchete o un paréntesis y dos los abren: como literales, `(t == ##))` sería ambiguo a la vista |
+
+---
+
+## Lo que queda para cerrar la versión
+
+- **La premisa AGT-4** (`zymbol-design/PREMISES.md`) enumera los módulos con efectos y no nombra `std/proc` ni `std/web`.
+  Las premisas sólo las cambia el autor.
+- **Los manuales de la web** siguen describiendo la v0.0.12: `/`, `/!`, los 64 bits, `std/proc`, `std/web` y `net::request`.
+  Además, dicen que el color `0` de `>>~` es el del terminal, y es negro: el del terminal es la casilla vacía.
+- **`std/proc` y `std/web` en Windows y macOS**: compilan, y no se han ejecutado.
+- **`std/proc`, fase 2**: otro programa en un terminal (`zymbol-design/PROCESSES.md`). No está previsto en este plan.
 
 ---
 

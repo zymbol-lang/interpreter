@@ -394,6 +394,7 @@ impl Parser {
                 self.advance(); // consume identifier
                 Pattern::Ident(name, token.span)
             }
+            TokenKind::Hash if self.type_symbol_ahead().is_some() => return Err(self.type_symbol_refused()),
             _ => {
                 return Err(Diagnostic::error(format!(
                     "expected pattern, found {}",

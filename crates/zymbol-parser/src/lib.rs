@@ -1780,6 +1780,7 @@ impl Parser {
             // reaches here with the `1` already taken as an item — and the
             // sentence names the mistake, not the token. It is the one the
             // type checker gives `x = 1..3`, and the one zyjs gives here.
+            TokenKind::Hash if self.type_symbol_ahead().is_some() => Err(self.type_symbol_refused()),
             TokenKind::DotDot => Err(Diagnostic::error("ranges can only be used in for-each loops")
                 .with_span(token.span)
                 .with_help("write '@ name:a..b { … }'; a range is not a value")),
@@ -1789,6 +1790,42 @@ impl Parser {
             ))
             .with_span(token.span)),
         }
+    }
+
+    /// The type symbol written here, `##]` and its kin, when the lexer has no
+    /// token for it: a `#`, another right after it, and the marks that name the type.
+    fn type_symbol_ahead(&self) -> Option<String> {
+        let (a, b) = (self.peek(), self.peek_ahead(1)?);
+        let touch = |x: &Token, y: &Token| x.span.end.byte_offset == y.span.start.byte_offset;
+        if a.kind != TokenKind::Hash || !touch(a, b) {
+            return None;
+        }
+        let closed = |open: &Token, close: Option<&Token>| {
+            matches!(close, Some(c) if c.kind == TokenKind::RParen && touch(open, c))
+        };
+        match b.kind {
+            TokenKind::HashQuestion => Some("##?".to_string()),
+            TokenKind::HashLParen => {
+                Some(if closed(b, self.peek_ahead(2)) { "##()" } else { "##(" }.to_string())
+            }
+            TokenKind::Hash => {
+                let c = self.peek_ahead(2)?;
+                let names_a_type = matches!(c.kind, TokenKind::RBracket | TokenKind::LBracket
+                    | TokenKind::RParen | TokenKind::Arrow);
+                (names_a_type && touch(b, c)).then(|| format!("##{}", c.kind.spelling()))
+            }
+            _ => None,
+        }
+    }
+
+    /// `t == ##]` (IDEA-TET-007): the symbols `#?` answers with are text, and are
+    /// compared as text. Two of them end a bracket and two open one, so they are
+    /// not free to be literals.
+    fn type_symbol_refused(&self) -> Diagnostic {
+        let symbol = self.type_symbol_ahead().unwrap_or_default();
+        Diagnostic::error(format!("'{symbol}' is a type symbol, and is written as text"))
+            .with_span(self.peek().span)
+            .with_help(format!("what '#?' answers is a String: (x#?)[1] == \"{symbol}\""))
     }
 
     // Parse array literal: [expr1, expr2, ...]

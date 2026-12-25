@@ -921,7 +921,24 @@ pos = (10, 5)
 ```
 
 ANSI color indices (0–255): standard 16 system colors, then 6×6×6 cube (16–231),
-then grayscale (232–255). `0` = use terminal default.
+then grayscale (232–255). A slot left empty is the terminal's own color; `0` is black.
+
+| | red | green | yellow | blue | magenta | cyan | white |
+|---|---|---|---|---|---|---|---|
+| normal | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| bright | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+
+Black is `0` and gray is `8`. Of the cube, `16 + 36 * r + 6 * g + b`, each from 0 to 5: orange is
+`16 + 36 * 5 + 6 * 2`, 208. The first sixteen are the user's: each terminal paints them with
+its own theme; the cube and the grays are the same everywhere.
+
+There is no module of color names (D-25 of v0.0.13). A program names them for what they are for, in
+its own language, and a change of palette is a change in one place:
+
+```zymbol
+BORDE  := 8
+COMIDA := 11
+```
 
 ### The cursor — `>>~ (row, col)` with nothing to print
 
@@ -5574,11 +5591,17 @@ lam = (a, b) -> a + b
 >> (1,"x")#? ¶        // → (##), 2, (1, x))
 >> #(k: 1, j: 2)#? ¶  // → (##(, 2, #(k: 1, j: 2))
 
+// Ask for a type: what comes back is a String
+>> (([1,2]#?)[1] == "##]") ¶   // → #1
+
 // Extract just the type — the postfix chains, no binding needed
 >> 42#?[1] ¶          // → ###
 meta = 42#?
 >> meta[1] ¶          // → ###
 ```
+
+**The symbol is text**, and it is compared as text: `t == "##]"`, or `"##]" =>` in a `??`. Written
+bare, `t == ##]` is refused, and the error says so. `##_` is the only one that is also a value.
 
 **Display format**: named functions show as `<funct/N>`, anonymous lambdas as `<lambd/N>`, where `N` is the arity.
 

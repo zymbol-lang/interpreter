@@ -58,6 +58,11 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
   numeral mode (GLB-161).
 - `net::get` and `post` refused an answer of more than 10 MiB in the Rust engines; in the browser, one
   that is not UTF-8 came with its bytes replaced, and a 404 had other words (GLB-166).
+- In the browser, a `<<`, a `@~`, a key or a request inside the comparator of `$^`, or inside what `$/`
+  with `$>`, `$|` or `$<` calls, ended the program with «not yet»; and a long sort could not be
+  stopped (GAP-VMJS-001, D-27).
+- `t == ##]` was refused naming a `#`. The error says that the symbols `#?` answers with are text, and how
+  to compare them (IDEA-TET-007, D-28).
 - After a redirection, `net::get` could fail with `Peer disconnected` (GLB-167).
 - In the browser, a Float went through JSON as an Int: `encode([1.0])` gave `[1]`, and `decode("1.0")`
   an Int (ZYJS-079). `#,|"12abc"|` gave `12`, and `###0.49999999999999994`, `1` (ZYJS-080).
