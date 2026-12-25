@@ -187,35 +187,60 @@ pub fn parse(text: &str) -> Num {
     }
 }
 
-/// `#.N|x|`: `x` rounded to `n` decimals from the digits it is written with, a
-/// half going away from zero (D-06, v0.0.13).
+/// The shortest digits that read back as `x` — the ones `>>` prints — and the
+/// power of ten of the first one. `x` is finite and not zero.
+fn written_digits(x: f64) -> (Vec<u8>, i64) {
+    let text = format!("{:e}", x.abs());
+    let (mantissa, exp) = text.split_once('e').expect("LowerExp writes an exponent");
+    let digits = mantissa.bytes().filter(|b| *b != b'.').collect();
+    (digits, exp.parse().expect("the exponent is an integer"))
+}
+
+/// The first `keep` of `digits`, with a `0` in front for the carry; `round`
+/// lets the digit after them carry, a half going up.
+fn cut_digits(digits: &[u8], keep: usize, round: bool) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(keep + 1);
+    kept.push(b'0');
+    kept.extend_from_slice(&digits[..keep]);
+    if round && digits[keep] >= b'5' {
+        let mut i = kept.len() - 1;
+        while kept[i] == b'9' {
+            kept[i] = b'0';
+            i -= 1;
+        }
+        kept[i] += 1;
+    }
+    kept
+}
+
+/// `x` to `n` decimals: `#.N|x|` rounds (a half away from zero), `#!N|x|` cuts.
 ///
-/// `1.005` is written `1.005` and stored a hair below, so rounding the stored
-/// value gave `1` where the reader sees a half. The digits are the shortest
-/// that read back as `x` — the ones `>>` prints. Mirrored by `roundWritten` in
-/// `web/src/zymbol/vm/format.js`; both must answer the same bits.
-pub fn round_written(x: f64, n: u32) -> f64 {
+/// Both read the digits `x` is written with and not the binary value behind
+/// them (D-06 and D-08, v0.0.13): `1.005` is stored a hair below what it says,
+/// so `#.2` gave `1`; `0.29 * 100` is `28.999999999999996`, so `#!2` gave
+/// `0.28`. Mirrored by `decimalsWritten` in `web/src/zymbol/vm/format.js`; both
+/// must answer the same bits.
+fn decimals_written(x: f64, n: u32, round: bool) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;
     }
-    // Away from a half the stored value and the written one round alike, and
-    // `r / m` is the double nearest the decimal: both are exact integers.
+    // Away from the edge — a half for one, a whole for the other — the stored
+    // value and the written one go the same way, and `r / m` is the double
+    // nearest the decimal: both are exact integers.
     if n <= 15 {
         let m = 10f64.powi(n as i32);
         let t = x.abs() * m;
         if t < (1u64 << 40) as f64 {
             let floor = t.floor();
             let frac = t - floor;
-            if (frac - 0.5).abs() > 1e-3 {
-                let r = if frac > 0.5 { floor + 1.0 } else { floor };
+            let clear = if round { (frac - 0.5).abs() > 1e-3 } else { frac > 1e-3 && frac < 1.0 - 1e-3 };
+            if clear {
+                let r = if round && frac > 0.5 { floor + 1.0 } else { floor };
                 return (r / m).copysign(x);
             }
         }
     }
-    let text = format!("{:e}", x.abs());
-    let (mantissa, exp) = text.split_once('e').expect("LowerExp writes an exponent");
-    let exp: i64 = exp.parse().expect("the exponent is an integer");
-    let digits: Vec<u8> = mantissa.bytes().filter(|b| *b != b'.').collect();
+    let (digits, exp) = written_digits(x);
     // How many of the digits stand before the cut, n decimals after the point.
     let keep = exp + 1 + n as i64;
     if keep >= digits.len() as i64 {
@@ -224,20 +249,50 @@ pub fn round_written(x: f64, n: u32) -> f64 {
     if keep < 0 {
         return 0f64.copysign(x);
     }
-    let keep = keep as usize;
-    let mut kept: Vec<u8> = Vec::with_capacity(keep + 1);
-    kept.push(b'0');
-    kept.extend_from_slice(&digits[..keep]);
-    if digits[keep] >= b'5' {
-        let mut i = kept.len() - 1;
-        while kept[i] == b'9' {
-            kept[i] = b'0';
-            i -= 1;
-        }
-        kept[i] += 1;
-    }
-    let kept = String::from_utf8(kept).expect("ASCII digits");
+    let kept = String::from_utf8(cut_digits(&digits, keep as usize, round)).expect("ASCII digits");
     format!("{kept}e-{n}").parse::<f64>().expect("digits and an exponent").copysign(x)
+}
+
+/// `#.N|x|` (D-06). See `decimals_written`.
+pub fn round_written(x: f64, n: u32) -> f64 {
+    decimals_written(x, n, true)
+}
+
+/// `#!N|x|` (D-08). See `decimals_written`.
+pub fn trunc_written(x: f64, n: u32) -> f64 {
+    decimals_written(x, n, false)
+}
+
+/// `#^.N|x|` (`round`) and `#^!N|x|`: scientific notation with `n` decimals,
+/// from the written digits, by the same two rules (D-08, D-09). Mirrored by
+/// `sciWritten` in `format.js`.
+pub fn sci_written(x: f64, n: u32, round: bool) -> String {
+    if !x.is_finite() {
+        return format!("{x:e}");
+    }
+    let n = n as usize;
+    let (mut digits, mut exp) = if x == 0.0 { (vec![b'0'], 0) } else { written_digits(x) };
+    if digits.len() > n + 1 {
+        let kept = cut_digits(&digits, n + 1, round);
+        if kept[0] == b'0' {
+            digits = kept[1..].to_vec();
+        } else {
+            digits = kept[..n + 1].to_vec();
+            exp += 1;
+        }
+    }
+    digits.resize(n + 1, b'0');
+    let mut out = String::with_capacity(n + 8);
+    if x < 0.0 {
+        out.push('-');
+    }
+    out.push(digits[0] as char);
+    if n > 0 {
+        out.push('.');
+        out.extend(digits[1..].iter().map(|d| *d as char));
+    }
+    out.push_str(&format!("e{exp}"));
+    out
 }
 
 #[cfg(test)]
@@ -503,7 +558,7 @@ mod base_string_tests {
 
 #[cfg(test)]
 mod round_written_tests {
-    use super::round_written;
+    use super::{round_written, sci_written, trunc_written};
 
     #[test]
     fn rounding_reads_the_written_digits() {
@@ -532,6 +587,36 @@ mod round_written_tests {
                 let want = (int + unit / 2) / unit;
                 assert_eq!(r, want as f64 / 10f64.powi(n as i32), "#.{n}|{x}|");
             }
+        }
+    }
+
+    #[test]
+    fn truncating_reads_the_written_digits() {
+        for (x, n, want) in [
+            (0.29, 2, 0.29), (1.15, 2, 1.15), (4.35, 2, 4.35), (8.2, 2, 8.2), (-0.29, 2, -0.29),
+            (19.879, 2, 19.87), (2.999, 0, 2.0), (0.0099, 2, 0.0), (1e300, 2, 1e300), (1.5, 400, 1.5),
+        ] {
+            assert_eq!(trunc_written(x, n), want, "#!{n}|{x}|");
+        }
+        for k in 0..200_000u64 {
+            let int = k * 7919 % 10_000_000;
+            let x = int as f64 / 10_000.0;
+            for n in 0..4u32 {
+                let want = (int / 10u64.pow(4 - n)) as f64 / 10f64.powi(n as i32);
+                assert_eq!(trunc_written(x, n), want, "#!{n}|{x}|");
+            }
+        }
+    }
+
+    #[test]
+    fn scientific_reads_the_written_digits() {
+        for (x, n, round, want) in [
+            (1.25, 1, true, "1.3e0"), (1.005, 2, true, "1.01e0"), (9.96, 1, true, "1.0e1"),
+            (2.5, 0, true, "3e0"), (0.0, 2, true, "0.00e0"), (12.0, 3, true, "1.200e1"),
+            (1.999, 2, false, "1.99e0"), (7.9, 0, false, "7e0"), (-2.71828, 3, false, "-2.718e0"),
+            (0.00029, 1, false, "2.9e-4"), (1e300, 4, true, "1.0000e300"),
+        ] {
+            assert_eq!(sci_written(x, n, round), want, "{x} {n}");
         }
     }
 }

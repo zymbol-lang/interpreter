@@ -743,17 +743,14 @@ fn run_in_shell(cmd: &str) -> Result<std::process::Output, VmError> {
     })
 }
 
-fn fmt_comma_int(n: i64) -> String {
-    let neg = n < 0;
-    let digits = format!("{}", n.unsigned_abs());
+/// `1234567` → `1,234,567`.
+fn fmt_comma_digits(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 { out.push(','); }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(','); }
         out.push(c);
     }
-    let mut s: String = out.chars().rev().collect();
-    if neg { s.insert(0, '-'); }
-    s
+    out
 }
 
 /// Format with thousands separators: prec_kind 0=none, 1=round, 2=truncate
@@ -788,13 +785,14 @@ fn vm_number_from(v: &Value) -> Result<f64, VmError> {
 fn vm_fmt_thousands(num: f64, prec_kind: u8, prec_n: u32) -> String {
     let num = match prec_kind {
         1 => num::round_written(num, prec_n),
-        2 => { let m = 10f64.powi(prec_n as i32); (num * m).trunc() / m }
+        2 => num::trunc_written(num, prec_n),
         _ => num,
     };
     let neg = num < 0.0;
     let abs_f = num.abs();
-    let int_part = abs_f.floor() as i64;
-    let mut s = fmt_comma_int(int_part);
+    // Written by the float itself: through an i64, `1e21` came out as i64's top.
+    let int_part = abs_f.floor();
+    let mut s = fmt_comma_digits(&format!("{int_part}"));
     match prec_kind {
         0 => {
             let full_s = format!("{}", abs_f);
@@ -804,7 +802,7 @@ fn vm_fmt_thousands(num: f64, prec_kind: u8, prec_n: u32) -> String {
         }
         _ => {
             if prec_n > 0 {
-                let frac = abs_f - int_part as f64;
+                let frac = abs_f - int_part;
                 let frac_s = format!("{:.prec$}", frac, prec = prec_n as usize);
                 if let Some(dot_pos) = frac_s.find('.') {
                     s.push_str(&frac_s[dot_pos..]);
@@ -820,24 +818,8 @@ fn vm_fmt_thousands(num: f64, prec_kind: u8, prec_n: u32) -> String {
 fn vm_fmt_scientific(num: f64, prec_kind: u8, prec_n: u32) -> String {
     match prec_kind {
         0 => format!("{:e}", num),
-        1 => format!("{:.prec$e}", num, prec = prec_n as usize),
-        _ => vm_fmt_scientific_truncate(num, prec_n),
-    }
-}
-
-fn vm_fmt_scientific_truncate(num: f64, n: u32) -> String {
-    if num == 0.0 {
-        if n == 0 { return "0e0".to_string(); }
-        return format!("{:.prec$e}", 0.0f64, prec = n as usize);
-    }
-    let exp = num.abs().log10().floor() as i32;
-    let mantissa = num / 10f64.powi(exp);
-    let m = 10f64.powi(n as i32);
-    let truncated = (mantissa * m).trunc() / m;
-    if n == 0 {
-        format!("{}e{}", truncated as i64, exp)
-    } else {
-        format!("{:.prec$}e{}", truncated, exp, prec = n as usize)
+        1 => num::sci_written(num, prec_n, true),
+        _ => num::sci_written(num, prec_n, false),
     }
 }
 
@@ -4854,8 +4836,7 @@ impl<W: Write> VM<W> {
                         Ok(f) => f,
                         Err(e) => raise!(e),
                     };
-                    let m = 10f64.powi(n as i32);
-                    wreg!(dst, Value::Float((f * m).trunc() / m));
+                    wreg!(dst, Value::Float(num::trunc_written(f, n)));
                 }
                 &Instruction::FmtThousands(dst, src, prec_kind, prec_n) => {
                     let f = match rreg!(src) {
@@ -4915,8 +4896,7 @@ impl<W: Write> VM<W> {
                         },
                         other => raise!(VmError::TypeMsg(format!("truncate expressions only work with numbers or numeric strings, got {}", other.type_label()))),
                     };
-                    let m = 10_f64.powi(precision as i32);
-                    wreg!(dst, Value::Float((f * m).trunc() / m));
+                    wreg!(dst, Value::Float(num::trunc_written(f, precision as u32)));
                 }
 
                 // ── Error check ───────────────────────────────────────────────

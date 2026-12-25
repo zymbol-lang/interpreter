@@ -1562,7 +1562,9 @@ Runtime errors in Zymbol are **values** — they propagate through the call stac
 - `!? { } :! { }` — try/catch block; `_err` holds the error as `##Kind(message)`
 - `:! ##Kind { }` — typed catch clause, matches a specific error kind
 - `:> { }` — finally block (always executes, regardless of error). One that fails while an error
-  is already leaving does not replace it: the first error is the one that comes out (v0.0.13)
+  is already leaving does not replace it: the first error is the one that comes out. Nor does an
+  `@!` or `@>` written in it replace a return or a jump on its way; with nothing leaving, it counts
+  (v0.0.13)
 
 Related operators:
 - `$!` — returns `#1` if the value is an error, `#0` otherwise
@@ -1977,7 +1979,7 @@ them will hunt for a bug that is not there (verified 2026-08-17, both engines).
 | `#\|x\|` | Numeric eval: a text (ASCII, 69 Unicode scripts, or a base prefix) or a character's code (v0.0.12) | `#\|"42"\|`, `#\|"๔๒"\|`, `#\|"0x41"\|` → `65`, `#\|'A'\|` → `65` |
 | `x#?` | Type metadata | `42#?` |
 | `#.N\|x\|` | Round N decimals: the digits as written, a half away from zero | `#.2\|1.005\|` → `1.01` |
-| `#!N\|x\|` | Truncate N decimals | `#!2\|3.14159\|` |
+| `#!N\|x\|` | Truncate N decimals: the digits as written, cut | `#!2\|0.29\|` → `0.29` |
 | `##.expr` | Cast to Float | `##.42` → `42` (Float) |
 | `###expr` | Cast to Int (rounding) | `###3.7` → `4` |
 | `##!expr` | Cast to Int (truncating); not a `Char` since v0.0.12 — its code is `#\|c\|` | `##!3.7` → `3` |

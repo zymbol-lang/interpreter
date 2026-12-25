@@ -2530,8 +2530,15 @@ impl<W: Write> Interpreter<W> {
                 self.cur_stmt_line = raised_at;
                 return Err(first);
             }
-            self.control_flow = pending_flow;
-            self.has_control_flow = pending_flag;
+            // Nothing was leaving: an `@!` or an `@>` written in the `:>` is the
+            // only thing asked for, and it is done (D-10, GLB-164). Anything that
+            // was — an error, a return, a jump — goes on instead: a `:>` never
+            // replaces what was already leaving.
+            let own_jump = matches!(self.control_flow, ControlFlow::Break(_) | ControlFlow::Continue(_));
+            if !(own_jump && !pending_flag && pending.is_none()) {
+                self.control_flow = pending_flow;
+                self.has_control_flow = pending_flag;
+            }
         }
 
         if let Some((e, raised_at)) = pending {

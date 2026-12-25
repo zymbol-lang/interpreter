@@ -461,10 +461,7 @@ impl<W: Write> Interpreter<W> {
 
         // Truncate to N decimal places
         let digits = self.eval_precision(&op.precision, op.span)?;
-        let multiplier = 10_f64.powi(digits as i32);
-        let truncated = (float_val * multiplier).trunc() / multiplier;
-
-        Ok(Value::Float(truncated))
+        Ok(Value::Float(zymbol_common::num::trunc_written(float_val, digits)))
     }
 }
 
@@ -477,16 +474,14 @@ fn interp_fmt_thousands(num: f64, precision: Option<zymbol_ast::ResolvedPrecisio
     // Apply precision first
     let num = match precision {
         Some(PrecisionOp::Round(n)) => zymbol_common::num::round_written(num, n),
-        Some(PrecisionOp::Truncate(n)) => {
-            let m = 10f64.powi(n as i32);
-            (num * m).trunc() / m
-        }
+        Some(PrecisionOp::Truncate(n)) => zymbol_common::num::trunc_written(num, n),
         None => num,
     };
 
     let neg = num < 0.0;
     let abs_f = num.abs();
-    let int_part = abs_f.floor() as i64;
+    // Written by the float itself: through an i64, `1e21` came out as i64's top.
+    let int_part = abs_f.floor();
 
     // Format integer part with commas (sign handled separately)
     let int_s = {
@@ -511,7 +506,7 @@ fn interp_fmt_thousands(num: f64, precision: Option<zymbol_ast::ResolvedPrecisio
         }
         Some(PrecisionOp::Round(n)) | Some(PrecisionOp::Truncate(n)) => {
             if n > 0 {
-                let frac = abs_f - int_part as f64;
+                let frac = abs_f - int_part;
                 let frac_s = format!("{:.prec$}", frac, prec = n as usize);
                 if let Some(dot_pos) = frac_s.find('.') {
                     s.push_str(&frac_s[dot_pos..]);
@@ -530,25 +525,8 @@ fn interp_fmt_scientific(num: f64, precision: Option<zymbol_ast::ResolvedPrecisi
     use zymbol_ast::ResolvedPrecision as PrecisionOp;
     match precision {
         None => format!("{:e}", num),
-        Some(PrecisionOp::Round(n)) => format!("{:.prec$e}", num, prec = n as usize),
-        Some(PrecisionOp::Truncate(n)) => interp_fmt_scientific_truncate(num, n),
-    }
-}
-
-/// Scientific notation with truncation (no rounding) of mantissa decimal places.
-fn interp_fmt_scientific_truncate(num: f64, n: u32) -> String {
-    if num == 0.0 {
-        if n == 0 { return "0e0".to_string(); }
-        return format!("{:.prec$e}", 0.0f64, prec = n as usize);
-    }
-    let exp = num.abs().log10().floor() as i32;
-    let mantissa = num / 10f64.powi(exp);
-    let m = 10f64.powi(n as i32);
-    let truncated = (mantissa * m).trunc() / m;
-    if n == 0 {
-        format!("{}e{}", truncated as i64, exp)
-    } else {
-        format!("{:.prec$}e{}", truncated, exp, prec = n as usize)
+        Some(PrecisionOp::Round(n)) => zymbol_common::num::sci_written(num, n, true),
+        Some(PrecisionOp::Truncate(n)) => zymbol_common::num::sci_written(num, n, false),
     }
 }
 

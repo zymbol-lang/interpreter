@@ -179,6 +179,11 @@ struct FunctionCtx {
     loop_stack: Vec<LoopCtx>,
     /// The `!?` statements being compiled, innermost last.
     try_stack: Vec<TryCtx>,
+    /// The copies of a `:>` emitted because something is leaving — a `<~`, an
+    /// `@!`, an `@>` — innermost last: where each sits in `try_stack`, and the
+    /// jumps to its end. A jump written in that `:>` and aimed outside it only
+    /// ends the copy: what was already leaving goes on (D-10).
+    exit_copies: Vec<(usize, Vec<usize>)>,
     /// Name of this function (for error messages)
     name: String,
     /// Hot variables (both x° and °x): persist across block scopes, never zeroed by zero_new_vars
@@ -253,6 +258,7 @@ impl FunctionCtx {
             cur_src: SrcPos::default(),
             loop_stack: Vec::new(),
             try_stack: Vec::new(),
+            exit_copies: Vec::new(),
             name: name.into(),
         }
     }
@@ -2697,6 +2703,9 @@ impl Compiler {
             return Err(CompileError::BreakOutsideLoop);
         }
         let target = Self::loop_target(ctx, b.label.as_deref(), "break")?;
+        if self.end_exit_copy(ctx, target)? {
+            return Ok(());
+        }
         // Every `!?` between here and the loop is left by this jump.
         self.emit_try_exits(ctx, ctx.loop_stack[target].try_depth)?;
         let jump_pos = ctx.emit_jump_placeholder();
@@ -2713,12 +2722,29 @@ impl Compiler {
             return Err(CompileError::ContinueOutsideLoop);
         }
         let target = Self::loop_target(ctx, c.label.as_deref(), "continue")?;
+        if self.end_exit_copy(ctx, target)? {
+            return Ok(());
+        }
         self.emit_try_exits(ctx, ctx.loop_stack[target].try_depth)?;
         // Emit a placeholder; each loop type resolves the correct target
         // (range/foreach → increment label, infinite/while → loop_start).
         let jump_pos = ctx.emit_jump_placeholder();
         ctx.loop_stack[target].continue_patches.push(jump_pos);
         Ok(())
+    }
+
+    /// A jump aimed outside the `:>` it is written in, in a copy emitted because
+    /// something is leaving already: it ends that copy and nothing else. Says
+    /// whether that is what this jump was.
+    fn end_exit_copy(&mut self, ctx: &mut FunctionCtx, target: usize) -> Result<bool, CompileError> {
+        let Some(&(at, _)) = ctx.exit_copies.last() else { return Ok(false) };
+        if ctx.loop_stack[target].try_depth > at {
+            return Ok(false);
+        }
+        self.emit_try_exits(ctx, at + 1)?;
+        let jump = ctx.emit_jump_placeholder();
+        ctx.exit_copies.last_mut().expect("looked at above").1.push(jump);
+        Ok(true)
     }
 
     /// The loop a jump is aimed at: the innermost one with the label, or the
@@ -5467,9 +5493,15 @@ impl Compiler {
                 ctx.try_stack = saved[..k].to_vec();
                 // Left with nothing pending: an error in this copy is the only one.
                 ctx.try_stack.push(TryCtx { region: TryRegion::Finally, cleanup: None, ..t.clone() });
+                ctx.exit_copies.push((k, Vec::new()));
                 result = self.compile_block(fin, ctx);
+                let (_, ends) = ctx.exit_copies.pop().expect("pushed above");
                 if result.is_err() {
                     break;
+                }
+                let end = ctx.current_label();
+                for pos in ends {
+                    ctx.patch_jump(pos, end);
                 }
             }
         }

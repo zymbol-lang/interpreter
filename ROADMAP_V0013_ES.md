@@ -13,7 +13,7 @@
 ## Decisiones tomadas
 
 El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). **Construidas:**
-D-06 y D-07 (2026-12-25). El resto, sin construir.
+D-06 a D-10 (2026-12-25). El resto, sin construir.
 
 | Id | La pregunta | Decisión | Descartado |
 |---|---|---|---|
@@ -25,13 +25,25 @@ D-06 y D-07 (2026-12-25). El resto, sin construir.
 | D-06 | ¿Cómo redondea `#.N`? | **Lo que se ve escrito**, con la mitad alejándose del cero: `#.2\|1.005\|` es `1.01` | El valor binario exacto, como Python: `1.0` para `1.005` y `2.67` para `2.675` |
 | D-07 | Si `:>` falla cuando ya salía otro error, ¿cuál sale? | **El primero**, que es la causa | El segundo, como hoy en los cuatro motores |
 
+El 2026-12-25 aprobó también los detalles que habían salido por el camino («Vamos continuemos adelanté con lo
+recomendado»), y que lo que surja se resuelva con la recomendación:
+
+| Id | La pregunta | Decisión | Estado |
+|---|---|---|---|
+| D-08 | ¿Trunca `#!N` lo que se ve escrito, como D-06? | Sí: `#!2\|0.29\|` es `0.29`, y no `0.28` | hecho |
+| D-09 | ¿Redondea `#^.N` como `#.N`? | Sí: `#^.1\|1.25\|` es `1.3e0` | hecho |
+| D-10 | ¿Qué hace un `@!` o un `@>` dentro de un `:>`? (GLB-164) | Si no salía nada, cuenta. Si salía un error, un retorno o un salto, sigue saliendo ése: un `:>` nunca sustituye lo que ya salía | hecho |
+| D-11 | `7.5 /! 2`: ¿`/!` acepta un Float? | No, `##Type`: para truncar un Float ya está `##!`. Así `/!` da siempre un Int exacto | |
+| D-12 | ¿Qué contesta el servidor sin que el programa se entere? | 400 (petición mal escrita), 413 (cuerpo demasiado grande) y 503 (sin memoria), como la regla R11-51 de ZEBOL | |
+| D-13 | ¿Cómo se para un servidor? | `w::close(nombre)`, y siempre al acabar el programa, como en `std/proc` (P-7) | |
+
 `std/proc` ya estaba decidido el 2026-12-08 (D-32 de la v0.0.12, `zymbol-design/PROCESSES.md`).
 
 ## Orden de trabajo
 
 ### 1. Los fallos que encontró ZEBOL — HECHO el 2026-12-25
 
-En los cuatro motores: ZYVM-035 (`$+`), GLB-161 (`>>`), GLB-162 (`#.N`) y GLB-163 (`:>`), en `ZyDDT/HALLAZGOS/`. La
+En los cuatro motores: ZYVM-035 (`$+`), GLB-161 (`>>`), GLB-162 (`#.N`), GLB-163 y GLB-164 (`:>`), en `ZyDDT/HALLAZGOS/`. La
 tabla es lo medido antes de corregirlos. La puerta salió verde entera ese día: consenso, goldens, rechazos, ZyDDT y las
 suites, más 1 213 pruebas de Rust.
 
@@ -114,19 +126,6 @@ Sin decidir: IDEA-001 (`std/ansi`), IDEA-Z004 (`<< :###2`), GAP-VMJS-001 (`<<` d
 navegador) e IDEA-TET-007 (los símbolos de tipo en una expresión). Están en `ZyDDT/PENDIENTES.md`.
 
 ---
-
-## Detalles por decidir
-
-Salieron al escribir el plan y **no** están aprobados. Cada uno lleva su recomendación.
-
-| Qué | Recomendación |
-|---|---|
-| `7.5 /! 2`: ¿`/!` acepta un Float? | No, `##Type`: para truncar un Float ya está `##!`. Así `/!` da siempre un Int exacto |
-| Lo que el servidor contesta sin que el programa se entere: petición mal escrita, cuerpo demasiado grande, sin memoria | 400, 413 y 503, como ZEBOL (su regla R11-51) |
-| ¿Cómo se para un servidor? | `w::close(nombre)`, y siempre al acabar el programa, como en `std/proc` (P-7) |
-| `#!2\|0.29\|` da `0.28`: ¿trunca `#!N` lo que se ve escrito, como D-06? | Sí: `0.29`. Con dinero, hoy se pierde un céntimo |
-| `#^.1\|1.25\|` da `1.2e0`, la mitad al par: ¿sigue a D-06? | Sí: `1.3e0`, para que `.N` redondee de una sola forma |
-| GLB-164: `@!` dentro de un `:>` sin error pendiente. La VM sale del bucle; el tree-walker lo descarta | Salir, como la VM: `:>` no decide el valor de vuelta (BUG-ZYB-011), pero `@!` no devuelve ninguno |
 
 ## ZEBOL usa la v0.0.12
 
