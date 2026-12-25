@@ -1,6 +1,7 @@
 # Mapa de ruta — v0.0.13: números y servicios
 
-> **Estado: abierta el 2026-12-24.** Rama `v0.0.13`, de momento sólo en `interpreter`. Es un plan, no un registro: lo
+> **Estado: abierta el 2026-12-24.** Rama `v0.0.13` en los 23 repositorios desde el
+> 2026-12-25. Es un plan, no un registro: lo
 > hecho, con su verificación, irá a `IMPL_V0013.md`; los hallazgos, a su origen (`ZyDDT/HALLAZGOS/`, el `HALLAZGOS.md`
 > de cada aplicación), y lo que quede abierto, a `ZyDDT/PENDIENTES.md`.
 >
