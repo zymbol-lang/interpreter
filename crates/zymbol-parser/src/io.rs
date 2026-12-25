@@ -270,6 +270,17 @@ impl Parser {
                 | TokenKind::OutputPos     // positioned output
                 | TokenKind::OutputGate    // TUI block
                 | TokenKind::Return        // return statement
+                // The rest of what starts a statement and never an expression.
+                // Missing here, each was read as one more item and refused:
+                // `expected expression, found '!?'` (GLB-161).
+                | TokenKind::TryBlock
+                | TokenKind::AtBreak
+                | TokenKind::AtContinue
+                | TokenKind::AtColonLabelBreak(_)
+                | TokenKind::AtColonLabelContinue(_)
+                | TokenKind::Backslash     // end of a lifetime
+                | TokenKind::CliArgsCapture
+                | TokenKind::SetNumeralMode(_)
                 => {
                     break;
                 }
@@ -280,6 +291,7 @@ impl Parser {
                     if let Some(next) = self.peek_ahead(1) {
                         match next.kind {
                             TokenKind::Assign
+                            | TokenKind::ConstAssign
                             | TokenKind::PlusAssign
                             | TokenKind::MinusAssign
                             | TokenKind::StarAssign

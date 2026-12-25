@@ -5416,6 +5416,11 @@ r4 = #.4|pi|
 t2 = #!2|pi|
 >> t2 ¶    // → 3.14  (truncate, not round)
 
+// A half goes away from zero, and it is the digits you see that are rounded,
+// not the binary value stored behind them (v0.0.13; v0.0.12 gave 1)
+h = #.2|1.005|
+>> h ¶    // → 1.01
+
 // Also works on numeric strings
 rstr = #.2|"19.876"|
 >> rstr ¶    // → 19.88

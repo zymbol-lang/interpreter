@@ -408,10 +408,7 @@ impl<W: Write> Interpreter<W> {
 
         // Round to N decimal places
         let digits = self.eval_precision(&op.precision, op.span)?;
-        let multiplier = 10_f64.powi(digits as i32);
-        let rounded = (float_val * multiplier).round() / multiplier;
-
-        Ok(Value::Float(rounded))
+        Ok(Value::Float(zymbol_common::num::round_written(float_val, digits)))
     }
 
     /// Evaluate truncate expression: #!N|expr|
@@ -479,10 +476,7 @@ fn interp_fmt_thousands(num: f64, precision: Option<zymbol_ast::ResolvedPrecisio
 
     // Apply precision first
     let num = match precision {
-        Some(PrecisionOp::Round(n)) => {
-            let m = 10f64.powi(n as i32);
-            (num * m).round() / m
-        }
+        Some(PrecisionOp::Round(n)) => zymbol_common::num::round_written(num, n),
         Some(PrecisionOp::Truncate(n)) => {
             let m = 10f64.powi(n as i32);
             (num * m).trunc() / m

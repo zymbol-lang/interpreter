@@ -122,6 +122,9 @@ struct TryCtx {
     save: Reg,
     /// The guard armed around a clause when there is a `:>`, and its tag.
     guard: Option<Reg>,
+    /// The guard armed around the `:>` itself, in the copy an error can be
+    /// pending in: a cleanup that fails must not replace that error (D-07).
+    cleanup: Option<Reg>,
     finally: Option<std::rc::Rc<zymbol_ast::Block>>,
 }
 
@@ -5402,7 +5405,15 @@ impl Compiler {
     //   G:
     //     TryLand(guard, _err2)   ; a clause failed: ITS error is pending
     //   F:
+    //     TryBegin(C, cleanup)    ; a `:>` that fails must not hide the cause
     //     [finally]
+    //     TryEnd(cleanup)
+    //     Jump R
+    //   C:
+    //     TryLand(cleanup, _err3) ; its error is pending, over any other
+    //     TryCause(cleanup, …)    ; … and is dropped if there was one (D-07)
+    //     TryRethrow(cleanup)
+    //   R:
     //     TryRethrow(save)        ; whatever is still pending leaves now
     //     TryRethrow(guard)
     //
@@ -5442,6 +5453,9 @@ impl Compiler {
                     }
                 }
                 TryRegion::Finally => {
+                    if let Some(c) = t.cleanup {
+                        ctx.emit(Instruction::TryEnd(c));
+                    }
                     ctx.emit(Instruction::TryRethrow(t.save));
                     if let Some(g) = t.guard {
                         ctx.emit(Instruction::TryRethrow(g));
@@ -5451,7 +5465,8 @@ impl Compiler {
             }
             if let Some(fin) = &t.finally {
                 ctx.try_stack = saved[..k].to_vec();
-                ctx.try_stack.push(TryCtx { region: TryRegion::Finally, ..t.clone() });
+                // Left with nothing pending: an error in this copy is the only one.
+                ctx.try_stack.push(TryCtx { region: TryRegion::Finally, cleanup: None, ..t.clone() });
                 result = self.compile_block(fin, ctx);
                 if result.is_err() {
                     break;
@@ -5481,7 +5496,7 @@ impl Compiler {
 
         // ── body ──
         let try_begin_pos = ctx.emit(Instruction::TryBegin(0, save));
-        ctx.try_stack.push(TryCtx { region: TryRegion::Body, save, guard, finally: finally.clone() });
+        ctx.try_stack.push(TryCtx { region: TryRegion::Body, save, guard, cleanup: None, finally: finally.clone() });
         let body = self.compile_block(&ts.try_block, ctx);
         ctx.try_stack.pop();
         body?;
@@ -5521,7 +5536,7 @@ impl Compiler {
             if let Some(g) = guard {
                 guard_begins.push(ctx.emit(Instruction::TryBegin(0, g)));
             }
-            ctx.try_stack.push(TryCtx { region: TryRegion::Catch, save, guard, finally: finally.clone() });
+            ctx.try_stack.push(TryCtx { region: TryRegion::Catch, save, guard, cleanup: None, finally: finally.clone() });
             let block = self.compile_block(&clause.block, ctx);
             ctx.try_stack.pop();
             block?;
@@ -5558,10 +5573,24 @@ impl Compiler {
             ctx.patch_jump(pos, finally_label);
         }
         if let Some(fin) = &finally {
-            ctx.try_stack.push(TryCtx { region: TryRegion::Finally, save, guard, finally: finally.clone() });
+            let cleanup = ctx.alloc_temp()?;
+            let begin = ctx.emit(Instruction::TryBegin(0, cleanup));
+            ctx.try_stack.push(TryCtx {
+                region: TryRegion::Finally, save, guard, cleanup: Some(cleanup), finally: finally.clone(),
+            });
             let block = self.compile_block(fin, ctx);
             ctx.try_stack.pop();
             block?;
+            ctx.emit(Instruction::TryEnd(cleanup));
+            let done = ctx.emit_jump_placeholder();
+            let failed = ctx.current_label();
+            ctx.patch_try_begin(begin, failed);
+            let r_err3 = ctx.alloc_temp()?;
+            ctx.emit(Instruction::TryLand(cleanup, r_err3));
+            ctx.emit(Instruction::TryCause(cleanup, save, guard.unwrap_or(save)));
+            ctx.emit(Instruction::TryRethrow(cleanup));
+            let after = ctx.current_label();
+            ctx.patch_jump(done, after);
         }
         ctx.emit(Instruction::TryRethrow(save));
         if let Some(g) = guard {
@@ -6537,6 +6566,7 @@ fn max_reg_used(instructions: &[Instruction]) -> Option<u16> {
             Instruction::LoadErrorKind(d) => upd(*d),
             Instruction::TryBegin(_, r) | Instruction::TryEnd(r)
             | Instruction::TryHandled(r) | Instruction::TryRethrow(r) => upd(*r),
+            Instruction::TryCause(c, s, g) => { upd(*c); upd(*s); upd(*g); }
             Instruction::TryLand(s, e) => { upd(*s); upd(*e); }
             Instruction::LoadGlobal(d, _) => upd(*d),
             Instruction::StoreGlobal(_, s) => upd(*s),

@@ -12,7 +12,8 @@
 
 ## Decisiones tomadas
 
-El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). Todo está **sin construir**.
+El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»). **Construidas:**
+D-06 y D-07 (2026-12-25). El resto, sin construir.
 
 | Id | La pregunta | Decisión | Descartado |
 |---|---|---|---|
@@ -28,10 +29,14 @@ El autor aprobó las recomendaciones el 2026-12-24 («Si a tus recomendaciones»
 
 ## Orden de trabajo
 
-### 1. Los fallos que encontró ZEBOL
+### 1. Los fallos que encontró ZEBOL — HECHO el 2026-12-25
+
+En los cuatro motores: ZYVM-035 (`$+`), GLB-161 (`>>`), GLB-162 (`#.N`) y GLB-163 (`:>`), en `ZyDDT/HALLAZGOS/`. La
+tabla es lo medido antes de corregirlos. La puerta salió verde entera ese día: consenso, goldens, rechazos, ZyDDT y las
+suites, más 1 213 pruebas de Rust.
 
 Sus oráculos (`~/github/ZEBOL/pruebas/oraculos.py`) comparan los dos lenguajes. Vueltos a ejecutar aquí el 2026-12-24 con
-el binario v0.0.12. Falta darles ficha en `ZyDDT/HALLAZGOS/`.
+el binario v0.0.12.
 
 | Qué | Medido |
 |---|---|
@@ -119,6 +124,9 @@ Salieron al escribir el plan y **no** están aprobados. Cada uno lleva su recome
 | `7.5 /! 2`: ¿`/!` acepta un Float? | No, `##Type`: para truncar un Float ya está `##!`. Así `/!` da siempre un Int exacto |
 | Lo que el servidor contesta sin que el programa se entere: petición mal escrita, cuerpo demasiado grande, sin memoria | 400, 413 y 503, como ZEBOL (su regla R11-51) |
 | ¿Cómo se para un servidor? | `w::close(nombre)`, y siempre al acabar el programa, como en `std/proc` (P-7) |
+| `#!2\|0.29\|` da `0.28`: ¿trunca `#!N` lo que se ve escrito, como D-06? | Sí: `0.29`. Con dinero, hoy se pierde un céntimo |
+| `#^.1\|1.25\|` da `1.2e0`, la mitad al par: ¿sigue a D-06? | Sí: `1.3e0`, para que `.N` redondee de una sola forma |
+| GLB-164: `@!` dentro de un `:>` sin error pendiente. La VM sale del bucle; el tree-walker lo descarta | Salir, como la VM: `:>` no decide el valor de vuelta (BUG-ZYB-011), pero `@!` no devuelve ninguno |
 
 ## ZEBOL usa la v0.0.12
 

@@ -787,7 +787,7 @@ fn vm_number_from(v: &Value) -> Result<f64, VmError> {
 /// Map the ASCII digits of a formatted number into the active numeral script.
 fn vm_fmt_thousands(num: f64, prec_kind: u8, prec_n: u32) -> String {
     let num = match prec_kind {
-        1 => { let m = 10f64.powi(prec_n as i32); (num * m).round() / m }
+        1 => num::round_written(num, prec_n),
         2 => { let m = 10f64.powi(prec_n as i32); (num * m).trunc() / m }
         _ => num,
     };
@@ -2840,11 +2840,21 @@ impl<W: Write> VM<W> {
                         Value::Array(rc_arr) => zymbol_common::count::make_mut(rc_arr).push(val),
                         Value::Tuple(rc_tup) => zymbol_common::count::make_mut(rc_tup).push(val),
                         Value::String(s) => {
-                            // $+ on string: d $+ s → string concatenation
-                            let mut buf = s.clone().try_into_string();
+                            // $+ on string: d $+ s → string concatenation, in
+                            // the text's own buffer when nothing else holds it.
+                            // Cloning it here meant something always did, and
+                            // every append copied the whole text (ZYVM-035).
                             match val {
-                                Value::String(r) => buf.push_str(r.as_str()),
-                                Value::Char(c) => buf.push(c),
+                                Value::String(r) => {
+                                    let mut buf = std::mem::replace(s, ZyStr::new(String::new())).try_into_string();
+                                    buf.push_str(r.as_str());
+                                    *s = ZyStr::new(buf);
+                                }
+                                Value::Char(c) => {
+                                    let mut buf = std::mem::replace(s, ZyStr::new(String::new())).try_into_string();
+                                    buf.push(c);
+                                    *s = ZyStr::new(buf);
+                                }
                                 // Strict (D2 revoked, 2026-09-20): a string is
                                 // made of characters, so `$+` takes a Char or a
                                 // String and nothing else. Writing whatever
@@ -2857,7 +2867,6 @@ impl<W: Write> VM<W> {
                                     other.type_label()
                                 ))),
                             }
-                            *s = ZyStr::new(buf);
                         }
                         // A dictionary is addressed by key, so an append has no
                         // name to give what it adds. Worded as the tree-walker
@@ -4676,6 +4685,15 @@ impl<W: Write> VM<W> {
                         }
                     }
                 }
+                &Instruction::TryCause(cleanup, save, guard) => {
+                    if let Some(errors) = self.frame_stack.last_mut().unwrap().error.as_mut() {
+                        if let [.., first, last] = errors.pending.as_slice() {
+                            if last.tag == cleanup && (first.tag == save || first.tag == guard) {
+                                errors.pending.pop();
+                            }
+                        }
+                    }
+                }
                 &Instruction::TryRethrow(tag) => {
                     let pending = match self.frame_stack.last_mut().unwrap().error.as_mut() {
                         Some(errors) if errors.pending.last().is_some_and(|p| p.tag == tag) => errors.pending.pop(),
@@ -4825,8 +4843,7 @@ impl<W: Write> VM<W> {
                         Ok(f) => f,
                         Err(e) => raise!(e),
                     };
-                    let m = 10f64.powi(n as i32);
-                    wreg!(dst, Value::Float((f * m).round() / m));
+                    wreg!(dst, Value::Float(num::round_written(f, n)));
                 }
                 &Instruction::TruncFloatDyn(dst, src, prec_reg) => {
                     let n = match vm_precision_from(rreg!(prec_reg)) {
@@ -4884,8 +4901,7 @@ impl<W: Write> VM<W> {
                         },
                         other => raise!(VmError::TypeMsg(format!("round expressions only work with numbers or numeric strings, got {}", other.type_label()))),
                     };
-                    let m = 10_f64.powi(precision as i32);
-                    wreg!(dst, Value::Float((f * m).round() / m));
+                    wreg!(dst, Value::Float(num::round_written(f, precision as u32)));
                 }
                 &Instruction::TruncFloat(dst, src, precision) => {
                     let f = match rreg!(src) {

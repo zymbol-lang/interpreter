@@ -187,6 +187,59 @@ pub fn parse(text: &str) -> Num {
     }
 }
 
+/// `#.N|x|`: `x` rounded to `n` decimals from the digits it is written with, a
+/// half going away from zero (D-06, v0.0.13).
+///
+/// `1.005` is written `1.005` and stored a hair below, so rounding the stored
+/// value gave `1` where the reader sees a half. The digits are the shortest
+/// that read back as `x` — the ones `>>` prints. Mirrored by `roundWritten` in
+/// `web/src/zymbol/vm/format.js`; both must answer the same bits.
+pub fn round_written(x: f64, n: u32) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    // Away from a half the stored value and the written one round alike, and
+    // `r / m` is the double nearest the decimal: both are exact integers.
+    if n <= 15 {
+        let m = 10f64.powi(n as i32);
+        let t = x.abs() * m;
+        if t < (1u64 << 40) as f64 {
+            let floor = t.floor();
+            let frac = t - floor;
+            if (frac - 0.5).abs() > 1e-3 {
+                let r = if frac > 0.5 { floor + 1.0 } else { floor };
+                return (r / m).copysign(x);
+            }
+        }
+    }
+    let text = format!("{:e}", x.abs());
+    let (mantissa, exp) = text.split_once('e').expect("LowerExp writes an exponent");
+    let exp: i64 = exp.parse().expect("the exponent is an integer");
+    let digits: Vec<u8> = mantissa.bytes().filter(|b| *b != b'.').collect();
+    // How many of the digits stand before the cut, n decimals after the point.
+    let keep = exp + 1 + n as i64;
+    if keep >= digits.len() as i64 {
+        return x;
+    }
+    if keep < 0 {
+        return 0f64.copysign(x);
+    }
+    let keep = keep as usize;
+    let mut kept: Vec<u8> = Vec::with_capacity(keep + 1);
+    kept.push(b'0');
+    kept.extend_from_slice(&digits[..keep]);
+    if digits[keep] >= b'5' {
+        let mut i = kept.len() - 1;
+        while kept[i] == b'9' {
+            kept[i] = b'0';
+            i -= 1;
+        }
+        kept[i] += 1;
+    }
+    let kept = String::from_utf8(kept).expect("ASCII digits");
+    format!("{kept}e-{n}").parse::<f64>().expect("digits and an exponent").copysign(x)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +497,41 @@ mod base_string_tests {
             assert_eq!(base_string(n, 10), d);
             assert_eq!(base_string(n, 8), o);
             assert_eq!(base_string(n, 2), b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod round_written_tests {
+    use super::round_written;
+
+    #[test]
+    fn rounding_reads_the_written_digits() {
+        for (x, n, want) in [
+            (1.005, 2, 1.01), (2.675, 2, 2.68), (0.285, 2, 0.29), (1.115, 2, 1.12),
+            (-1.005, 2, -1.01), (0.5, 0, 1.0), (2.5, 0, 3.0), (-2.5, 0, -3.0),
+            (9.995, 2, 10.0), (0.05, 1, 0.1), (0.049, 1, 0.0), (0.004, 2, 0.0),
+            (1.5, 400, 1.5), (1e300, 2, 1e300), (1e-300, 2, 0.0), (123456789.125, 2, 123456789.13),
+            (9007199254740991.0, 2, 9007199254740991.0), (1.23456789, 20, 1.23456789),
+        ] {
+            assert_eq!(round_written(x, n), want, "#.{n}|{x}|");
+        }
+        assert!(round_written(-0.001, 2).is_sign_negative());
+        assert!(round_written(f64::NAN, 2).is_nan());
+    }
+
+    /// The short cut and the digits must agree wherever both apply.
+    #[test]
+    fn rounding_short_cut_agrees_with_the_digits() {
+        for k in 0..200_000u64 {
+            let x = (k * 7919 % 10_000_000) as f64 / 10_000.0;
+            for n in 0..4u32 {
+                let r = round_written(x, n);
+                let int = (k * 7919 % 10_000_000) as u128;
+                let unit = 10u128.pow(4 - n);
+                let want = (int + unit / 2) / unit;
+                assert_eq!(r, want as f64 / 10f64.powi(n as i32), "#.{n}|{x}|");
+            }
         }
     }
 }

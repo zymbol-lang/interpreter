@@ -2516,15 +2516,19 @@ impl<W: Write> Interpreter<W> {
             // warn against relying on it in their own style guides. Zymbol
             // takes the warning instead of the feature, and the analyzer says
             // so at the `<~` rather than letting it look like it did something.
-            // A cleanup that fails is the error that leaves: the one it was
-            // carrying is replaced, as in every language with a finally — and so
-            // is a return it was carrying. Restoring that return before
+            // A cleanup that fails while an error is already leaving does not
+            // replace it: the first one is the cause, and it is the one that
+            // comes out (D-07, v0.0.13). With nothing leaving, the cleanup's own
+            // error leaves, and a return it was carrying is dropped with it.
+            // Restoring that return before
             // propagating let it travel on with the error: it cut the caller's
             // `>> f() ¶` after the value and before the `¶`, and reached the top
             // level as the program's exit status (ZYTW-002).
             if let Err(e) = finally_result {
                 self.unwind_scopes_to(scope_depth, loop_depth);
-                return Err(e);
+                let Some((first, raised_at)) = pending else { return Err(e) };
+                self.cur_stmt_line = raised_at;
+                return Err(first);
             }
             self.control_flow = pending_flow;
             self.has_control_flow = pending_flag;

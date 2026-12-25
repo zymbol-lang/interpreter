@@ -531,6 +531,12 @@ pub enum Instruction {
     /// (0, 0) hides it (D-16). Refused outside `>>|`.
     ShowCursor(Reg),
 
+    // ── Try/catch: which of two errors leaves ────────────────────────────
+    /// A `:>` failed (`cleanup` is its tag). If its `!?` was already carrying
+    /// an error — pending under `save` or `guard` — the new one is dropped and
+    /// the first leaves: it is the cause (D-07). `TryCause(cleanup, save, guard)`.
+    TryCause(Reg, Reg, Reg),
+
     // ── Halt ─────────────────────────────────────────────────────────────
     Halt,
 }
