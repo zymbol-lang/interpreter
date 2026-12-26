@@ -69,6 +69,11 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
 - `unused variable` mixed up a function's names with the file's: it reported a variable the program
   reads when a parameter had its name, and said nothing of a function's own variable that nobody
   reads when the file had one of that name (GLB-168).
+- Nothing was checked inside a lambda called where it is written: `(b -> x + b)(a)` in a function read
+  the file's `x` in the register VM, and is refused now, as in any other lambda (GLB-169).
+- In the browser, a lambda called where it is written was only called inside `>>`: `r = (b -> b + 1)(5)`
+  gave the text `<lambd/1>5` (ZYJS-082). And a function could not name an iterator like a variable of
+  the file (ZYJS-081).
 
 ## [0.0.12] — 2026-12-24
 

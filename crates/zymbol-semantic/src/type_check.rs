@@ -3428,6 +3428,21 @@ impl TypeChecker {
             }
 
             Expr::FunctionCall(call) => {
+                // What is called, when it is not a name: `(b -> x + b)(a)`,
+                // `f(1)(2)`, `ops[i](a)`. Not visited, nothing inside it was
+                // checked, and the VM read the file's `x` from a function
+                // (GLB-169).
+                let named = match call.callable.unwrap_group() {
+                    Expr::Identifier(_) => true,
+                    Expr::MemberAccess(m) => {
+                        m.is_module_access || self.is_bare_module_alias(&m.object)
+                    }
+                    _ => false,
+                };
+                if !named {
+                    self.infer_expr(&call.callable);
+                }
+
                 // Infer argument types
                 let arg_types: Vec<ZymbolType> = call.arguments.iter()
                     .map(|arg| self.infer_expr(arg))

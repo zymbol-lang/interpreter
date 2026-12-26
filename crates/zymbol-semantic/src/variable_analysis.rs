@@ -409,12 +409,17 @@ impl VariableAnalyzer {
         }
     }
 
-    /// The variable `name` means here: the function's own, or the file's.
+    /// The variable `name` means here: the function's own, or the file's. One
+    /// the function had in a block that has ended is not it, if the file has one.
     fn find_mut(&mut self, name: &str) -> Option<&mut VariableInfo> {
-        match self.variables.get_mut(name) {
-            Some(info) => Some(info),
-            None => self.outside.as_mut()?.variables.get_mut(name),
+        let gone = !self.persisting.contains(name)
+            && !self.current_scope_vars.iter().any(|scope| scope.contains(name));
+        if let Some(outside) = &mut self.outside {
+            if gone && outside.variables.contains_key(name) {
+                return outside.variables.get_mut(name);
+            }
         }
+        self.variables.get_mut(name)
     }
 
     /// Whether `name` means a constant here.
