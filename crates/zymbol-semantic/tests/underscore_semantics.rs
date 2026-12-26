@@ -552,3 +552,36 @@ lista = [1, 2, 3]
         "genuinely unused `otra` must still warn, got: {warnings:?}"
     );
 }
+
+// ============================================================================
+// A function's names are not the file's (GLB-168)
+// ============================================================================
+
+#[test]
+fn function_names_do_not_displace_the_files() {
+    let (warnings, _) = parse_and_analyze("url = 1\nf(url) { <~ url }\n>> f(url) ¶\n");
+    assert!(warnings.is_empty(), "the file's `url` is read, got: {warnings:?}");
+}
+
+#[test]
+fn function_names_unread_are_reported_beside_the_files() {
+    let (warnings, _) = parse_and_analyze("x = 5\nf(a) {\n    x = a\n    <~ 1\n}\n>> f(2) x ¶\n");
+    assert_eq!(warnings, ["unused variable 'x'"]);
+}
+
+#[test]
+fn function_names_in_a_module_leave_its_state_and_exports_alone() {
+    // `n` is written by one function and read by another (MEM-4), `k` and the
+    // exported `C` are also parameters: every one of them is read.
+    let source = "# m {\n    #> { bump, get, look, id, C }\n    C := 3\n    n = 0\n    k = 1\n    \
+                  bump(a) { n = n + a }\n    get(k) { <~ n + k }\n    look() { <~ k }\n    id(C) { <~ C }\n}\n";
+    let (warnings, _) = parse_and_analyze(source);
+    assert!(warnings.is_empty(), "everything is read, got: {warnings:?}");
+}
+
+#[test]
+fn function_names_in_a_module_write_its_state() {
+    let source = "# m {\n    #> { set }\n    n = 0\n    set(a) { n = a }\n}\n";
+    let (warnings, _) = parse_and_analyze(source);
+    assert_eq!(warnings, ["variable 'n' is assigned but never read"]);
+}

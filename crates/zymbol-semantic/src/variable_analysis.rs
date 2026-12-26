@@ -226,6 +226,13 @@ pub struct VariableDiagnostic {
     pub help: Option<String>,
 }
 
+/// What the file declares, set aside while a function's body is analyzed.
+struct Outside {
+    variables: HashMap<String, VariableInfo>,
+    scope_vars: Vec<HashSet<String>>,
+    persisting: HashSet<String>,
+}
+
 /// Variable liveness analyzer
 pub struct VariableAnalyzer {
     /// Current scope depth (0 = global)
@@ -249,6 +256,14 @@ pub struct VariableAnalyzer {
     /// variable lives in the scope that holds the loop, not in the loop's body,
     /// so a later write outside the body still reaches it (GLB-105).
     persisting: HashSet<String>,
+    /// The names outside the function being analyzed, or `None` in the file's
+    /// own code. A function is an environment of its own (MEM-2): its parameters
+    /// and variables are other variables than the file's of the same name
+    /// (GLB-168).
+    outside: Option<Outside>,
+    /// Whether the file is a module: its functions write its state (MEM-4),
+    /// where a script's functions reach only the constants (MEM-1).
+    is_module: bool,
     /// Collected diagnostics
     diagnostics: Vec<VariableDiagnostic>,
     /// Scope tree for tracking block-local _variables
@@ -265,6 +280,8 @@ impl VariableAnalyzer {
             retired: Vec::new(),
             current_scope_vars: vec![HashSet::new()],
             persisting: HashSet::new(),
+            outside: None,
+            is_module: false,
             diagnostics: Vec::new(),
             scope_tree: ScopeTree::new(),
             semantic_errors: Vec::new(),
@@ -280,9 +297,12 @@ impl VariableAnalyzer {
     pub fn analyze(&mut self, program: &Program) -> Vec<VariableDiagnostic> {
         self.diagnostics.clear();
         self.variables.clear();
+        self.retired.clear();
         self.scope_depth = 0;
         self.current_scope_vars = vec![HashSet::new()];
         self.persisting.clear();
+        self.outside = None;
+        self.is_module = program.module_decl.is_some();
         self.scope_tree = ScopeTree::new();
         self.semantic_errors.clear();
 
@@ -367,7 +387,9 @@ impl VariableAnalyzer {
             }
         }
 
-        if let Some(info) = self.variables.get_mut(name) {
+        // A script's function that reads the file's variable is refused by the
+        // type checker; the read still counts, so the error comes alone.
+        if let Some(info) = self.find_mut(name) {
             info.usage_spans.push(span);
         }
     }
@@ -382,8 +404,61 @@ impl VariableAnalyzer {
             }
         }
 
-        if let Some(info) = self.variables.get_mut(name) {
+        if let Some(info) = self.find_mut(name) {
             info.assignment_spans.push(span);
+        }
+    }
+
+    /// The variable `name` means here: the function's own, or the file's.
+    fn find_mut(&mut self, name: &str) -> Option<&mut VariableInfo> {
+        match self.variables.get_mut(name) {
+            Some(info) => Some(info),
+            None => self.outside.as_mut()?.variables.get_mut(name),
+        }
+    }
+
+    /// Whether `name` means a constant here.
+    fn names_constant(&self, name: &str) -> bool {
+        self.variables
+            .get(name)
+            .or_else(|| self.outside.as_ref()?.variables.get(name))
+            .is_some_and(|v| v.is_const)
+    }
+
+    /// Whether a write to `name` inside a function reaches what the file
+    /// declares: a module's state (MEM-4), or a constant or a `_name`, which are
+    /// refused elsewhere and are not a new variable of the function.
+    fn reaches_outside(&self, name: &str) -> bool {
+        let Some(outside) = &self.outside else {
+            return false;
+        };
+        let Some(info) = outside.variables.get(name) else {
+            return false;
+        };
+        name.starts_with('_')
+            || ((self.is_module || info.is_const)
+                && (outside.persisting.contains(name)
+                    || outside.scope_vars.iter().any(|scope| scope.contains(name))))
+    }
+
+    /// Set the file's names aside: what follows is a function's.
+    fn enter_function(&mut self) {
+        self.outside = Some(Outside {
+            variables: std::mem::take(&mut self.variables),
+            scope_vars: std::mem::replace(&mut self.current_scope_vars, vec![HashSet::new()]),
+            persisting: std::mem::take(&mut self.persisting),
+        });
+        self.enter_scope();
+    }
+
+    /// Put the file's names back; the function's are done, and reported at the end.
+    fn exit_function(&mut self) {
+        self.exit_scope();
+        if let Some(outside) = self.outside.take() {
+            let own = std::mem::replace(&mut self.variables, outside.variables);
+            self.retired.extend(own.into_values());
+            self.current_scope_vars = outside.scope_vars;
+            self.persisting = outside.persisting;
         }
     }
 
@@ -400,7 +475,7 @@ impl VariableAnalyzer {
     /// old rule: its scope is the scope tree's business.
     fn reaches_existing(&self, name: &str) -> bool {
         if !self.variables.contains_key(name) {
-            return false;
+            return self.reaches_outside(name);
         }
         name.starts_with('_')
             || self.persisting.contains(name)
@@ -416,7 +491,9 @@ impl VariableAnalyzer {
     /// first loop's `i`, which is gone — and the two unused iterators, one
     /// warning per site since GLB-003, would come out as one.
     fn bind_iterator(&mut self, name: &str, span: Span) {
-        if self.current_scope_vars.iter().any(|scope| scope.contains(name)) {
+        if self.current_scope_vars.iter().any(|scope| scope.contains(name))
+            || (!name.starts_with('_') && self.reaches_outside(name))
+        {
             self.assign_variable(name, span);
         } else {
             self.declare_variable(name.to_string(), span, false);
@@ -457,11 +534,7 @@ impl VariableAnalyzer {
                 // retired declaration nothing used is reported unused — so
                 // `C := 1  C := 2  >> C ¶` warned that C was never used while
                 // printing it two lines down.
-                let already_const = self
-                    .variables
-                    .get(&const_decl.name)
-                    .is_some_and(|v| v.is_const);
-                if !already_const {
+                if !self.names_constant(&const_decl.name) {
                     self.declare_variable(
                         const_decl.name.clone(),
                         const_decl.span,
@@ -544,11 +617,7 @@ impl VariableAnalyzer {
                 // read it (GLB-056, step P4.7) — the same reason `ConstDecl`
                 // skips a second declaration below.
                 if let Some(iterator_var) = &loop_stmt.iterator_var {
-                    let is_const = self
-                        .variables
-                        .get(iterator_var)
-                        .is_some_and(|v| v.is_const);
-                    if !is_const {
+                    if !self.names_constant(iterator_var) {
                         self.bind_iterator(iterator_var, loop_stmt.span);
                     }
                 }
@@ -570,7 +639,7 @@ impl VariableAnalyzer {
             }
 
             Statement::FunctionDecl(func) => {
-                self.enter_scope();
+                self.enter_function();
 
                 // Function parameters are considered "used" automatically
                 for param in &func.parameters {
@@ -589,7 +658,7 @@ impl VariableAnalyzer {
                 // Analyze function body
                 self.analyze_block(&func.body);
 
-                self.exit_scope();
+                self.exit_function();
             }
 
             Statement::Return(ret) => {

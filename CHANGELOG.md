@@ -66,6 +66,9 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
 - After a redirection, `net::get` could fail with `Peer disconnected` (GLB-167).
 - In the browser, a Float went through JSON as an Int: `encode([1.0])` gave `[1]`, and `decode("1.0")`
   an Int (ZYJS-079). `#,|"12abc"|` gave `12`, and `###0.49999999999999994`, `1` (ZYJS-080).
+- `unused variable` mixed up a function's names with the file's: it reported a variable the program
+  reads when a parameter had its name, and said nothing of a function's own variable that nobody
+  reads when the file had one of that name (GLB-168).
 
 ## [0.0.12] — 2026-12-24
 
