@@ -53,6 +53,8 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
 
 ### Fixed
 
+- On Windows, `--timeout` wrote the "SUCCESS: …" of `taskkill` among the program's output when a
+  `<\ \>` was running (GLB-175).
 - `t$+ x` on a text copied the whole text every time in the register VM (ZYVM-035).
 - A `>>` without `¶` ran into a next line starting with `!?`, `\`, `@!`, `@>`, `><`, a constant or a
   numeral mode (GLB-161).

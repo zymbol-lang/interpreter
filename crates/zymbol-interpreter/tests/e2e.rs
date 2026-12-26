@@ -41,6 +41,9 @@ fn run_vm(source: &str) -> Result<String, String> {
     let compiled = Compiler::compile(&program).map_err(|e| format!("Compile error: {}", e))?;
     let mut output = Vec::new();
     let mut vm = VM::new(&mut output);
+    // The terminal the CLI gives it: without one it answers 24 × 80 whatever the
+    // console is, and the tree-walker asks the console.
+    vm.set_terminal(Box::new(zymbol_host::NativeTerminal::new()));
     vm.run(&compiled).map_err(|e| format!("VM error: {}", e))?;
     String::from_utf8(output).map_err(|e| e.to_string())
 }

@@ -33,13 +33,13 @@ jobs:
   system:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - { name: Windows x86_64, runner: windows-latest }
-          - { name: macOS arm64,    runner: macos-15 }
+          - { name: macOS arm64,    runner: macos-latest }
     steps:
       - uses: actions/checkout@v7
 
@@ -66,19 +66,9 @@ jobs:
           "$bin" --version
           echo "ZYMBOL_BIN=$bin" >> "$GITHUB_ENV"
 
-      - name: Processes, services, requests and time limits
-        run: >-
-          cargo test --release -p zymbol-cli --no-fail-fast
-          --test cli_proc --test cli_web --test cli_net_request --test cli_timeout
-
-      - name: What the engines share
-        if: always()
-        run: cargo test --release -p zymbol-common --features http --no-fail-fast
-
       # THIS branch of zyquality when it has one, its default branch otherwise:
       # the same rule as the gate.
       - name: The corpus
-        if: always()
         env:
           BRANCH: ${{ github.ref_name }}
           DEST: ${{ runner.temp }}/zyquality
@@ -91,6 +81,13 @@ jobs:
             echo "  zyquality@(default)"
           fi
 
+      # Every test, and among them what this workflow is for: cli_proc, cli_web,
+      # cli_net_request and cli_timeout.
+      - name: Unit and integration tests
+        env:
+          ZYQUALITY_DIR: ${{ runner.temp }}/zyquality
+        run: cargo test --workspace --release --no-fail-fast
+
       # zyq limits each program with coreutils' `timeout`, which macOS does not
       # have. Windows has it from Git, with the `sh`, `cat` and `printf` the
       # programs of the corpus start.
@@ -101,46 +98,21 @@ jobs:
             brew install --quiet coreutils
             export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
           fi
+          without=()
+          [ "$RUNNER_OS" = Windows ] && without=(--without SIGNAL)
           cd "$RUNNER_TEMP/zyquality"
           failed=0
           for f in stdlib/stdlib_proc stdlib/stdlib_web; do
-            python zyq expect --engines zytw,zyvm --timeout 60 --filter "$f" || failed=1
+            python zyq expect --engines zytw,zyvm --timeout 60 ${without[@]+"${without[@]}"} --filter "$f" || failed=1
           done
           exit $failed
 
-  # TEMPORARY: what else would fail there, to know it. It decides nothing.
-  survey:
-    name: Survey, ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Windows x86_64, runner: windows-latest }
-          - { name: macOS arm64,    runner: macos-15 }
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - name: The corpus
-        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" https://github.com/zymbol-lang/zyquality.git "$RUNNER_TEMP/zyquality"
-      - name: Every test
-        continue-on-error: true
-        run: ZYQUALITY_DIR="$RUNNER_TEMP/zyquality" cargo test --workspace --release --no-fail-fast
-      - name: The whole corpus
+      # For information. On Windows it cannot all agree: a missing file is told in
+      # the system's own words, and a path in a message has its `\`.
+      - name: The rest of the corpus
+        if: always()
         continue-on-error: true
         run: |
-          cargo build --release -p zymbol-cli
-          bin=target/release/zymbol
-          [ "$RUNNER_OS" = Windows ] && bin="$(cygpath -m "$PWD")/$bin.exe" || bin="$PWD/$bin"
-          export ZYMBOL_BIN="$bin"
-          if [ "$RUNNER_OS" = macOS ]; then
-            brew install --quiet coreutils
-            export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
-          fi
+          [ "$RUNNER_OS" = macOS ] && export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
           cd "$RUNNER_TEMP/zyquality"
           python zyq expect --engines zyvm --without STD_DB --timeout 30

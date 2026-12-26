@@ -344,7 +344,14 @@ fn terminal_is_reachable() -> bool {
 ///
 /// Asking by doing is the only answer that cannot drift: raw mode is enabled and
 /// immediately undone, which is exactly what the statement under test would do.
+///
+/// And the block asks first whether both its ends are a terminal: a Windows runner
+/// has a console, and the tests' output goes to a file.
 fn raw_mode_is_available() -> bool {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return false;
+    }
     if crossterm::terminal::enable_raw_mode().is_ok() {
         let _ = crossterm::terminal::disable_raw_mode();
         return true;

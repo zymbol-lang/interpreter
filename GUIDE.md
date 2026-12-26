@@ -5005,7 +5005,7 @@ the program chooses, as a connection is in `std/db`.
 - `read_err(name, ms)` is the same for its error output.
 - `close_input(name)` says there is no more input, which is what ends a `cat` or a `sort`.
 - `wait(name, ms)` gives its exit status, or `##_` while it runs. One ended by a signal
-  gives 128 and the number of the signal, as a shell does.
+  gives 128 and the number of the signal, as a shell does; Windows has no signals.
 - `stop(name)` ends it, with whatever it started, and the name is free again. A process that
   ended by itself keeps its name, and what it left to read, until `stop`.
 
@@ -5041,7 +5041,7 @@ type is a `##Type`.
 
 Every process ends with the program, however the program ends: its last line, an error,
 `--timeout`, Ctrl+C. Only a program killed from outside with no chance to act (`kill -9`)
-leaves them. Starting one is the effect `shell`, as `<\ \>` is: `--deny shell` refuses the
+leaves them, and on Windows not even that one. Starting one is the effect `shell`, as `<\ \>` is: `--deny shell` refuses the
 program before it runs. A browser cannot start a program, and the playground refuses the
 module.
 

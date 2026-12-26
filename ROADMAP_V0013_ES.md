@@ -133,7 +133,7 @@ los dos motores Rust; los del navegador rechazan el módulo. Una sola implementa
 - Lo iniciado muere con el programa, comprobado en los dos motores: la última línea, un error, `--timeout`, SIGINT y
   SIGTERM (`cli_proc.rs`).
 - De paso, D-15.
-- **Windows sin comprobar**: el código está (`taskkill` sobre el árbol) y aquí no se puede ejecutar.
+- **Windows, comprobado el 2026-12-26** en las máquinas de GitHub (`platforms.yml`): salieron GLB-173, 174 y 175, corregidos.
 - Queda la fase 2, la terminal: `start_tty` y `resize`.
 
 ### 5. `std/web` y `net::request` (D-04, D-05) — HECHO el 2026-12-25

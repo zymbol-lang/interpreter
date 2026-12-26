@@ -224,6 +224,8 @@ mod tests {
         assert!(s.contains(&("main.zy".into(), 3, "sub")), "{s:?}");
     }
 
+    // Windows has no directory to write in whose path is sure to be identifiers.
+    #[cfg(unix)]
     #[test]
     fn an_absolute_import_is_followed_although_packaging_skips_it() {
         // An absolute import path is made of identifiers, and `tempdir()` names its

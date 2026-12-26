@@ -21,7 +21,9 @@ use std::time::Duration;
 
 fn zymbol(home: &Path) -> Command {
     let mut c = Command::cargo_bin("zymbol").expect("zymbol binary not found — run `cargo build` first");
+    // Where the user's file is looked for: the second one on Windows.
     c.env("XDG_CONFIG_HOME", home)
+        .env("APPDATA", home)
         .env_remove("ZYMBOL_MEMORY_RESERVE")
         .env_remove("ZYMBOL_MEMORY_RESERVE_MIN")
         .env_remove("ZYMBOL_MEMORY_SWAP")

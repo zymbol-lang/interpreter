@@ -3669,6 +3669,7 @@ dependencies = [
  "zymbol-common",
  "zymbol-compiler",
  "zymbol-error",
+ "zymbol-host",
  "zymbol-intrinsics",
  "zymbol-lexer",
  "zymbol-parser",

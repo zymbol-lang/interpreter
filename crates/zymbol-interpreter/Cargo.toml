@@ -40,3 +40,4 @@ zymbol-lexer.workspace = true
 zymbol-parser.workspace = true
 zymbol-compiler.workspace = true
 zymbol-vm.workspace = true
+zymbol-host.workspace = true
