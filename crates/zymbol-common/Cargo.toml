@@ -13,6 +13,7 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 # `std/net`'s requests, for whoever turns `http` on.
 ureq = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 # `--timeout` ends a command's process group with kill(2), not /usr/bin/kill (GLB-150).
 [target.'cfg(unix)'.dependencies]
@@ -20,4 +21,4 @@ libc.workspace = true
 
 [features]
 default = []
-http = ["dep:ureq"]
+http = ["dep:ureq", "dep:url"]

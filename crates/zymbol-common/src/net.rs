@@ -187,65 +187,126 @@ pub fn not_a_byte(function: &str, c: char) -> String {
     )
 }
 
-/// The address as it travels: a program writes `/नमस्ते` or `/a b`, and a request line
-/// holds ASCII. What cannot be in it is written `%XX`, by the rule of the URL standard
-/// that a browser follows, so that the same address asks for the same thing in every
-/// engine (GLB-170). What is already `%C3%A9` stays; what follows `#` is never sent.
-/// A control character is left where it is, for the request to be refused.
+/// The address as it travels, by the URL standard a browser follows (the `url` crate), so
+/// that the same address asks for the same thing in every engine: a program writes
+/// `http://españa.example/a b` and `http://xn--espaa-rta.example/a%20b` is asked for
+/// (GLB-170, GLB-171). What is already `%C3%A9` stays; what follows `#` is never sent.
+/// What the standard refuses is left as it is, for the request to be refused, and so is
+/// a control character, which the standard would drop without a word.
+#[cfg(feature = "http")]
 pub fn address(url: &str) -> String {
-    let url = url.split_once('#').map_or(url, |(before, _)| before);
-    let host = url.find("://").map_or(0, |at| at + 3);
-    let path = url[host..].find(['/', '?', '\\']).map_or(url.len(), |at| host + at);
-    let mut out = url[..path].to_string();
-    let mut in_query = false;
-    for c in url[path..].chars() {
-        in_query |= c == '?';
-        let escaped = match c {
-            ' ' | '"' | '<' | '>' => true,
-            '`' | '{' | '}' | '^' => !in_query,
-            '\'' => in_query,
-            _ => !c.is_ascii(),
-        };
-        if escaped {
-            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
-                out.push_str(&format!("%{byte:02X}"));
-            }
-        } else {
-            out.push(if c == '\\' && !in_query { '/' } else { c });
-        }
+    if url.chars().any(|c| c.is_ascii_control()) {
+        return url.to_string();
     }
-    out
+    match url::Url::parse(&url.replace(' ', "%20")) {
+        Ok(mut sent) if sent.has_host() => {
+            sent.set_fragment(None);
+            // In the standard since 2023, and not in the crate.
+            if sent.path().contains('^') {
+                sent.set_path(&sent.path().replace('^', "%5E"));
+            }
+            sent.into()
+        }
+        _ => url.to_string(),
+    }
 }
 
-/// The request, made.
+/// How many redirections are followed: the Fetch standard's number.
 #[cfg(feature = "http")]
-pub fn fetch(request: Request) -> Result<Response, HttpError> {
-    let timeout = request.timeout;
-    // Out of time, in the words every engine uses (ZethyCLI G1).
-    let said = |e: ureq::Error| {
-        HttpError::Network(match (e, timeout) {
-            (ureq::Error::Timeout(_), Some(s)) => timeout_message(s),
-            (e, _) => e.to_string(),
-        })
-    };
+const REDIRECTIONS: usize = 20;
+
+/// The request a redirection asks for, by the rules of the Fetch standard (GLB-172); `None`
+/// is no redirection but an answer. A `POST` that is moved becomes a `GET`, as it always has
+/// on the web; any other method stays what it is, and goes with its body.
+#[cfg(feature = "http")]
+fn redirected(asked: &Request, status: u16, location: Option<&[u8]>) -> Result<Option<Request>, HttpError> {
+    let (301 | 302 | 303 | 307 | 308, Some(location)) = (status, location) else { return Ok(None) };
+    // In UTF-8, or byte by byte.
+    let location = std::str::from_utf8(location).map_or_else(
+        |_| location.iter().map(|&b| if b < 0x80 { (b as char).to_string() } else { format!("%{b:02X}") }).collect(),
+        str::to_string,
+    );
+    let malformed = |_| HttpError::Network(format!("the redirection's address is malformed: {location}"));
+    let from = url::Url::parse(&address(&asked.url)).map_err(malformed)?;
+    let to = from.join(&location).map_err(malformed)?;
+    let mut next = Request { url: to.to_string(), ..asked.clone() };
+    let method = asked.method.as_str();
+    if (status <= 302 && method == "POST") || (status == 303 && method != "GET" && method != "HEAD") {
+        next.method = "GET".into();
+        next.body = None;
+        drop_headers(&mut next, &["content-encoding", "content-language", "content-length", "content-location", "content-type"]);
+    }
+    // What says who is asking is for the machine it was given for.
+    if from.origin() != to.origin() {
+        drop_headers(&mut next, &["authorization", "cookie", "host", "proxy-authorization"]);
+    }
+    Ok(Some(next))
+}
+
+#[cfg(feature = "http")]
+fn drop_headers(request: &mut Request, names: &[&str]) {
+    request.headers.retain(|(name, _)| !names.iter().any(|n| name.eq_ignore_ascii_case(n)));
+}
+
+/// The request, made, and the ones its redirections ask for. The time limit is of them all.
+#[cfg(feature = "http")]
+pub fn fetch(mut request: Request) -> Result<Response, HttpError> {
+    let begun = std::time::Instant::now();
+    // More seconds than a `Duration` holds is no limit.
+    let limit = request.timeout.and_then(|s| std::time::Duration::try_from_secs_f64(s).ok());
+    for _ in 0..=REDIRECTIONS {
+        let left = match limit.map(|l| l.checked_sub(begun.elapsed()).filter(|d| !d.is_zero())) {
+            Some(None) => return Err(HttpError::Network(timeout_message(request.timeout.unwrap_or(0.0)))),
+            Some(left) => left,
+            None => None,
+        };
+        let answer = fetch_one(&request, left)?;
+        let location = answer.headers().get("location").map(|v| v.as_bytes());
+        match redirected(&request, answer.status().as_u16(), location)? {
+            Some(next) => request = next,
+            None => return read(answer, request.timeout),
+        }
+    }
+    Err(HttpError::Network(ureq::Error::TooManyRedirects.to_string()))
+}
+
+/// A failure of `ureq`, or out of time in the words every engine uses (ZethyCLI G1).
+#[cfg(feature = "http")]
+fn said(e: ureq::Error, timeout: Option<f64>) -> HttpError {
+    HttpError::Network(match (e, timeout) {
+        (ureq::Error::Timeout(_), Some(s)) => timeout_message(s),
+        (e, _) => e.to_string(),
+    })
+}
+
+/// One request and its answer, whatever it is.
+#[cfg(feature = "http")]
+fn fetch_one(
+    request: &Request,
+    left: Option<std::time::Duration>,
+) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
     let config = ureq::Agent::config_builder()
-        .timeout_global(timeout.map(std::time::Duration::from_secs_f64))
+        .timeout_global(left)
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
-        // Only a redirection could use one again, and `ureq` keeps the one of a
-        // server that is closing it: 69 of 300 failed, `Peer disconnected` (GLB-167).
-        .max_idle_connections(0)
+        // `redirected` follows them: `ureq` made a `GET` of a `DELETE` (GLB-172).
+        .max_redirects(0)
         .build();
     let mut builder = ureq::http::Request::builder().method(request.method.as_str()).uri(address(&request.url));
     for (name, value) in &request.headers {
         builder = builder.header(name, value);
     }
     let agent = ureq::Agent::new_with_config(config);
-    let sent = match request.body {
-        Some(body) => builder.body(body).map_err(ureq::Error::from).and_then(|r| agent.run(r)),
+    match &request.body {
+        Some(body) => builder.body(&body[..]).map_err(ureq::Error::from).and_then(|r| agent.run(r)),
         None => builder.body(()).map_err(ureq::Error::from).and_then(|r| agent.run(r)),
-    };
-    let mut answer = sent.map_err(said)?;
+    }
+    .map_err(|e| said(e, request.timeout))
+}
+
+/// The answer a program is given.
+#[cfg(feature = "http")]
+fn read(mut answer: ureq::http::Response<ureq::Body>, timeout: Option<f64>) -> Result<Response, HttpError> {
     let headers = answer
         .headers()
         .iter()
@@ -257,7 +318,7 @@ pub fn fetch(request: Request) -> Result<Response, HttpError> {
         .collect();
     // The memory guard is the limit of a body, and `ureq`'s own 10 MiB are not
     // (GLB-166): the browser never had them.
-    let body = answer.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(said)?;
+    let body = answer.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(|e| said(e, timeout))?;
     Ok(Response { status: answer.status().as_u16(), headers, body })
 }
 
@@ -350,7 +411,76 @@ mod tests {
         Arg::Text(t.into())
     }
 
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_redirection_asks_for_what_a_browser_would() {
+        let go = |method: &str, status, location: &[u8]| {
+            let headers = [("Content-Type", "a/b"), ("Authorization", "k"), ("X-A", "1")];
+            let asked = Request {
+                method: method.into(),
+                url: "http://h/d/f?q".into(),
+                headers: headers.map(|(n, v)| (n.to_string(), v.to_string())).to_vec(),
+                body: Some(b"hi".to_vec()),
+                timeout: None,
+            };
+            redirected(&asked, status, Some(location)).map(|next| {
+                next.map(|n| {
+                    let names = n.headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ");
+                    format!("{} {} [{names}]{}", n.method, n.url, if n.body.is_some() { " body" } else { "" })
+                })
+            })
+        };
+        let said = |r: Result<Option<String>, HttpError>| r.unwrap().unwrap_or_default();
+        for status in [301, 302] {
+            assert_eq!(said(go("POST", status, b"/e")), "GET http://h/e [Authorization X-A]");
+            assert_eq!(said(go("DELETE", status, b"/e")), "DELETE http://h/e [Content-Type Authorization X-A] body");
+        }
+        assert_eq!(said(go("PUT", 303, b"/e")), "GET http://h/e [Authorization X-A]");
+        assert_eq!(said(go("HEAD", 303, b"g")), "HEAD http://h/d/g [Content-Type Authorization X-A] body");
+        for status in [307, 308] {
+            assert_eq!(said(go("POST", status, b"/e")), "POST http://h/e [Content-Type Authorization X-A] body");
+        }
+        // Another machine, and the same one by another door.
+        for other in ["//o/z", "https://h/z", "http://h:81/z"] {
+            assert!(said(go("PUT", 307, other.as_bytes())).ends_with("/z [Content-Type X-A] body"), "{other}");
+        }
+        assert_eq!(said(go("GET", 302, "/café".as_bytes())), "GET http://h/caf%C3%A9 [Content-Type Authorization X-A] body");
+        assert_eq!(said(go("GET", 302, b"/caf\xe9")), "GET http://h/caf%E9 [Content-Type Authorization X-A] body");
+        for status in [200, 300, 304] {
+            assert_eq!(go("GET", status, b"/e"), Ok(None));
+        }
+        assert!(go("GET", 302, b"http://[z").is_err());
+    }
+
+    /// What `new URL` answers for each: the browser's engines leave it to `fetch`.
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_machine_has_its_name_in_ascii() {
+        for (written, sent) in [
+            ("españa.example", "xn--espaa-rta.example"),
+            ("ESPAÑA.example:8080", "xn--espaa-rta.example:8080"),
+            ("espan\u{303}a.example", "xn--espaa-rta.example"),
+            ("esp%C3%A1.example", "xn--esp-gla.example"),
+            ("例え.テスト", "xn--r8jz45g.xn--zckzah"),
+            ("例え。テスト", "xn--r8jz45g.xn--zckzah"),
+            ("faß.example", "xn--fa-hia.example"),
+            ("উদাহরণ.বাংলা", "xn--d5b6ci4b4b3a.xn--54b7fta0cc"),
+            ("１２７。０。０。１:81", "127.0.0.1:81"),
+            ("127.1", "127.0.0.1"),
+            ("me:pw@españa.example:1", "me:pw@xn--espaa-rta.example:1"),
+            ("a_b.example", "a_b.example"),
+            ("[::1]:81", "[::1]:81"),
+            // Refused by the standard, so left for the request to be refused.
+            ("a／b.example", "a／b.example"),
+            ("ñ b.example", "ñ b.example"),
+            ("xn--ñ.example", "xn--ñ.example"),
+        ] {
+            assert_eq!(address(&format!("http://{written}/x")), format!("http://{sent}/x"), "{written}");
+        }
+    }
+
     /// The same pairs `web/tests/test_net.mjs` asks the browser's engines for.
+    #[cfg(feature = "http")]
     #[test]
     fn an_address_travels_in_ascii() {
         for (written, sent) in [
@@ -366,11 +496,13 @@ mod tests {
             ("/it's?q='a'", "/it's?q=%27a%27"),
             ("/a\\b?c\\d", "/a/b?c\\d"),
             ("/x#é", "/x"),
-            ("?é", "?%C3%A9"),
-            ("", ""),
+            ("?é", "/?%C3%A9"),
+            ("", "/"),
+            ("/a/../b", "/b"),
+            ("/a/%2e%2e/b", "/b"),
             ("/a\nb", "/a\nb"),
         ] {
-            assert_eq!(address(&format!("http://h:80{written}")), format!("http://h:80{sent}"));
+            assert_eq!(address(&format!("http://h:81{written}")), format!("http://h:81{sent}"));
         }
     }
 

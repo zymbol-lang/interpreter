@@ -48,6 +48,8 @@ fn answer(mut c: TcpStream) {
         "/big" => ("200 OK", "", vec![b'a'; 12_000_000]),
         "/no" => ("404 Not Found", "", "no está".as_bytes().to_vec()),
         "/go" => ("302 Found", "Location: /no\r\n", Vec::new()),
+        "/302" => ("302 Found", "Location: /dónde está\r\n", Vec::new()),
+        "/307" => ("307 Temporary Redirect", "Location: /dónde está\r\n", Vec::new()),
         _ => ("200 OK", "", [format!("{line} {kind} ").as_bytes(), &body].concat()),
     };
     let head = format!("HTTP/1.1 {status}\r\n{more}X-Two: a\r\nX-Two: b\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
@@ -59,7 +61,9 @@ fn answer(mut c: TcpStream) {
 }
 
 fn says(src: &str, expected: &str) {
-    let src = format!("<# std/net => net\nu = \"http://127.0.0.1:{}\"\n{src}", server());
+    let port = server();
+    let src = src.replace("PORT", &port.to_string());
+    let src = format!("<# std/net => net\nu = \"http://127.0.0.1:{port}\"\n{src}");
     let d = tempfile::tempdir().unwrap();
     std::fs::write(d.path().join("p.zy"), src).unwrap();
     for engine in ["--vm", "--tw"] {
@@ -114,6 +118,39 @@ fn an_address_in_any_script_arrives() {
          PUT /caf%C3%A9 text/plain 1\n\
          #1\n\
          #1\n",
+    );
+}
+
+/// GLB-171: the name of a machine in any script. This one is `127.0.0.1` in the
+/// digits and the dots of Japanese, which no resolver has to know. The second is
+/// refused by the standard: `／` would be a `/` inside a name.
+#[test]
+fn a_machine_named_in_any_script_is_reached() {
+    says(
+        r#">> net::get("http://１２７。０。０。１:PORT/名") ¶
+>> net::request("PUT", "http://１２７.０.０.１:PORT/a", [], "1").body ¶
+>> net::head("http://１２７。０。０。１:PORT/a") ¶
+>> net::get("http://a／b.example/")$! ¶
+"#,
+        "GET /%E5%90%8D none \n\
+         PUT /a text/plain 1\n\
+         #1\n\
+         #1\n",
+    );
+}
+
+/// GLB-172: a redirected `DELETE` was made as a `GET`, a `POST` met by a 307 failed, and so
+/// did an address that is not ASCII in the redirection.
+#[test]
+fn a_redirection_is_followed_as_a_browser_does() {
+    says(
+        r#">> net::request("DELETE", "{u}/302", [], "x").body ¶
+>> net::request("POST", "{u}/302", [], "x").body ¶
+>> net::post("{u}/307", "x") ¶
+"#,
+        "DELETE /d%C3%B3nde%20est%C3%A1 text/plain x\n\
+         GET /d%C3%B3nde%20est%C3%A1 none \n\
+         POST /d%C3%B3nde%20est%C3%A1 text/plain x\n",
     );
 }
 

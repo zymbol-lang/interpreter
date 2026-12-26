@@ -91,6 +91,8 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 
 # HTTP (std/net) — synchronous, blocking
 ureq = "3"
+# An address as a browser reads it, the machine's name in any script included. The LSP brings it too.
+url = "2.5"
 
 # Database (std/db) — vendor-neutral via the ODBC driver manager (unixODBC).
 # Zymbol compiles no vendor DB code; the OS supplies the per-engine ODBC driver.

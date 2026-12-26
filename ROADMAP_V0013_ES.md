@@ -163,7 +163,6 @@ cuatro.
 - **La premisa AGT-4: hecha** el 2026-12-26, con el sí del autor. Ya nombra `std/proc` y `std/web`.
 - **Los manuales de la web** son un paso del lanzamiento, como en cada versión. Los 51 se adelantaron el 2026-12-26 y
   están en la rama: al cerrar hay que repasarlos contra lo que haya cambiado desde ese día y ponerles la fecha de salida.
-- **GLB-171**, abierto: un servidor cuyo nombre no es ASCII (`http://例え.jp`) sólo se alcanza desde el navegador.
 - **`std/proc` y `std/web` en Windows y macOS**: compilan, y no se han ejecutado.
 - **`std/proc`, fase 2**: otro programa en un terminal (`zymbol-design/PROCESSES.md`). No está previsto en este plan.
 

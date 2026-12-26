@@ -5310,10 +5310,16 @@ _ { >> "el servicio dice " r.status ": " r.body ¶ }
 - A body that is not UTF-8 is a soft `##IO` in its place. `request_bytes` is the same function
   with bytes both ways, a String of Chars from `0x00` to `0xFF`.
 - `GET` and `HEAD` carry no body, and the method is written in capitals; both are refused
-  otherwise. Redirections are followed, as `get` does.
+  otherwise.
+- Redirections are followed, up to 20, as a browser does. A `POST` moved by a 301, 302 or 303
+  becomes a `GET`; any other method stays what it is, body included, except that a 303 makes a
+  `GET` of it. `Authorization` is not sent to another machine.
 - An address may be written in any script, spaces included: `"{u}/नमस्ते"`. It is sent as the
   URL standard says, and what is already written `%C3%A9` stays. This holds for every function
-  of `std/net`. The name of the machine is still written in ASCII (`xn--…`).
+  of `std/net`.
+- So may the name of the machine: `http://españa.example` asks `xn--espaa-rta.example`, the name
+  the network knows it by. A name that only looks like another, a Cyrillic `а` for a Latin `a`,
+  is another machine and nothing warns of it: check an address that came from outside.
 - In the browser, a page only sees the headers the service lets it see.
 
 JSON object ↔ **dictionary** `#(…)` (key order preserved), JSON array ↔ `Array`, null ↔ `Unit`.

@@ -67,6 +67,14 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
 - In the Rust engines, an address with letters past ASCII was sent as it was written, which a server
   may refuse, and one with a space was a `##Network`. In the browser, a line break in an address
   disappeared without a word. Every engine sends the same now (GLB-170).
+- In the Rust engines, a machine whose name is not ASCII could not be asked: `http://españa.example`
+  was a `##Network`. It is asked by the name the network knows, `xn--espaa-rta.example`, as in the
+  browser (GLB-171).
+- **A redirected `PUT` or `DELETE` was made as a `GET`** in the Rust engines, and its answer given as if it
+  were the one asked for. A redirection is now followed by the browser's rules in every engine: only a `POST`
+  becomes a `GET`, and only by 301, 302 or 303; 307 and 308 keep the method and the body, where they failed;
+  up to 20 are followed and not 10; a `Location` of `//other/z` goes to the other machine; `Authorization`
+  goes with a redirection to the same machine and to no other (GLB-172).
 - In the browser, a Float went through JSON as an Int: `encode([1.0])` gave `[1]`, and `decode("1.0")`
   an Int (ZYJS-079). `#,|"12abc"|` gave `12`, and `###0.49999999999999994`, `1` (ZYJS-080).
 - `unused variable` mixed up a function's names with the file's: it reported a variable the program
