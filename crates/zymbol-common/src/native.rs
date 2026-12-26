@@ -58,7 +58,8 @@ pub fn text_of(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
-/// `f` once this process exits, by any way but a signal.
+/// `f` once this process exits, by any way but a signal. On Windows, by
+/// [`exit`] or at the end of `main`.
 pub fn at_exit(f: extern "C" fn()) {
     #[cfg(unix)]
     // SAFETY: atexit(3) with a function that lives as long as the program.
@@ -66,15 +67,43 @@ pub fn at_exit(f: extern "C" fn()) {
         libc::atexit(f);
     }
     #[cfg(windows)]
-    {
+    last::add(f);
+    #[cfg(not(any(unix, windows)))]
+    let _ = f;
+}
+
+/// End this process, after what [`at_exit`] was given: what a program is run by
+/// ends with this and never with `std::process::exit`. That one is `exit(3)` on
+/// Unix, and on Windows the system's `ExitProcess`, which knows nothing of the C
+/// runtime's `atexit`: the last answer of a `std/web` was lost there.
+pub fn exit(code: i32) -> ! {
+    #[cfg(windows)]
+    last::run();
+    std::process::exit(code)
+}
+
+#[cfg(windows)]
+mod last {
+    use std::sync::Mutex;
+
+    static LAST: Mutex<Vec<extern "C" fn()>> = Mutex::new(Vec::new());
+
+    pub fn add(f: extern "C" fn()) {
         unsafe extern "C" {
             fn atexit(f: extern "C" fn()) -> i32;
         }
-        // SAFETY: the C runtime's own, with the same promise.
-        unsafe {
-            atexit(f);
-        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the C runtime's own, with a function that lives as long as
+        // the program.
+        ONCE.call_once(|| unsafe {
+            atexit(run);
+        });
+        LAST.lock().unwrap_or_else(|e| e.into_inner()).push(f);
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = f;
+
+    /// Each once, whichever way comes first.
+    pub extern "C" fn run() {
+        let last = std::mem::take(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()));
+        last.into_iter().for_each(|f| f());
+    }
 }

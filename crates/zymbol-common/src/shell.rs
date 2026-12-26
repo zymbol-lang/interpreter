@@ -164,8 +164,13 @@ pub fn stop_running_commands() {
                 libc::kill(-pgid, libc::SIGKILL);
             }
         }
+        // Its "SUCCESS: …" is not something the program said.
         #[cfg(windows)]
-        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &id.to_string()]).status();
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &id.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 

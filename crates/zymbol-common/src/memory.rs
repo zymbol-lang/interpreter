@@ -571,7 +571,7 @@ pub fn refuse(bytes: usize) -> ! {
         RESERVE.load(Relaxed),
     );
     let _ = std::io::stderr().write_all(buf.as_bytes());
-    std::process::exit(1)
+    crate::native::exit(1)
 }
 
 /// The line of a stop. `left` is 0 when what was asked for is more than there is.

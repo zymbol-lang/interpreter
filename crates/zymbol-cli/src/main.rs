@@ -260,7 +260,7 @@ fn main() -> Result<()> {
             if let Some(secs) = timeout {
                 if !(secs.is_finite() && secs > 0.0) {
                     eprintln!("error: --timeout: {} is not a number of seconds greater than 0", secs);
-                    std::process::exit(2);
+                    zymbol_common::native::exit(2);
                 }
                 arm_timeout(secs);
             }
@@ -268,7 +268,7 @@ fn main() -> Result<()> {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("error: --deny: {}", e);
-                    std::process::exit(2);
+                    zymbol_common::native::exit(2);
                 }
             };
             on_program_stack(move || run_file(file, args, vm, tw, script, keep_temp, keys, deny))
@@ -300,7 +300,7 @@ fn main() -> Result<()> {
 fn arm_memory_guard(cli_max: Option<String>) {
     if let Err(e) = zymbol_host::memory::arm(cli_max) {
         eprintln!("error: memory configuration: {}", e);
-        std::process::exit(2);
+        zymbol_common::native::exit(2);
     }
 }
 
@@ -388,7 +388,7 @@ fn run_file(
                 Ok(k) => Some(k),
                 Err(e) => {
                     eprintln!("error: --keys {}: {}", f.display(), e);
-                    std::process::exit(2);
+                    zymbol_common::native::exit(2);
                 }
             }
         }
@@ -398,13 +398,13 @@ fn run_file(
     }
     // Named from where the user is, as they typed the entry; outside it, in full.
     if let Some(code) = refuse_denied(&path, &deny, Path::new("."), None)? {
-        std::process::exit(code);
+        zymbol_common::native::exit(code);
     }
     // The VM is the engine unless the tree-walker is asked for by name. `--vm`
     // decides nothing for a plain file: `--tw` conflicts with it, so it can only
     // repeat the default.
     let code = run_file_inner(&path, RunOpts { display_name: None, args, use_vm: !use_tw, keys })?;
-    std::process::exit(code);
+    zymbol_common::native::exit(code);
 }
 
 /// A `.zyp` is a ZIP archive, so this checks both the extension and (in case someone
@@ -479,7 +479,7 @@ fn run_zyp(
     // `src/` is where a package keeps its tree, and not part of a file's name in it.
     if let Some(code) = refuse_denied(&entry_abs, &deny, &temp.path().join("src"), Some(&shown))? {
         drop(temp);
-        std::process::exit(code);
+        zymbol_common::native::exit(code);
     }
 
     let code = run_file_inner(&entry_abs, RunOpts { display_name: Some(display_name), args, use_vm, keys })?;
@@ -498,7 +498,7 @@ fn run_zyp(
         drop(temp);
     }
 
-    std::process::exit(code);
+    zymbol_common::native::exit(code);
 }
 
 /// A `.zyp`'s extraction directory, for `--timeout` to remove: the process exits
@@ -526,7 +526,7 @@ fn arm_timeout(secs: f64) {
             let _ = fs::remove_dir_all(dir);
         }
         eprintln!("error: stopped after {} s (--timeout) — the program had not finished", secs);
-        std::process::exit(124);
+        zymbol_common::native::exit(124);
     });
 }
 
@@ -1083,7 +1083,7 @@ fn build_file(path: PathBuf, output: Option<PathBuf>, release: bool) -> Result<(
             bag.add(diag);
         }
         bag.emit_all(&source_map);
-        std::process::exit(1);
+        zymbol_common::native::exit(1);
     }
 
     let parser = ZParser::new(tokens);
@@ -1095,7 +1095,7 @@ fn build_file(path: PathBuf, output: Option<PathBuf>, release: bool) -> Result<(
                 bag.add(diag);
             }
             bag.emit_all(&source_map);
-            std::process::exit(1);
+            zymbol_common::native::exit(1);
         }
     };
 
@@ -1111,7 +1111,7 @@ fn build_file(path: PathBuf, output: Option<PathBuf>, release: bool) -> Result<(
             bag.add(err.clone());
         }
         bag.emit_all(&source_map);
-        std::process::exit(1);
+        zymbol_common::native::exit(1);
     }
 
     // Show variable analysis warnings
@@ -1138,7 +1138,7 @@ fn build_file(path: PathBuf, output: Option<PathBuf>, release: bool) -> Result<(
             bag.add(err);
         }
         bag.emit_all(&source_map);
-        std::process::exit(1);
+        zymbol_common::native::exit(1);
     }
 
     // Run type checking, with the same arity table `run` and `check` use.
@@ -1165,7 +1165,7 @@ fn build_file(path: PathBuf, output: Option<PathBuf>, release: bool) -> Result<(
             bag.add(err);
         }
         bag.emit_all(&source_map);
-        std::process::exit(1);
+        zymbol_common::native::exit(1);
     }
 
     // Show type warnings but continue build
@@ -1552,7 +1552,7 @@ fn check_file(path: PathBuf) -> Result<()> {
     }
 
     if has_errors {
-        std::process::exit(1);
+        zymbol_common::native::exit(1);
     }
 
     if entry.warnings > 0 {
@@ -1874,7 +1874,7 @@ fn format_file(path: PathBuf, write: bool, check: bool, indent: usize) -> Result
             } else {
                 eprintln!("✗ {} is not formatted", path.display());
             }
-            std::process::exit(1);
+            zymbol_common::native::exit(1);
         }
         if is_stdin {
             println!("✓ Input is formatted");

@@ -12,11 +12,12 @@
 //! empty. A fourth learns when the child ends. The language has no threads: a
 //! program sees a name, and bytes that came or did not.
 //!
-//! **A process ends with the program** (P-7), and what it started with it: each
-//! is the leader of a process group of its own, and the group is killed by
-//! `stop`, at any exit of this process, and by the signals that end it.
+//! **A process ends with the program** (P-7), and what it started with it. On Unix
+//! each is the leader of a process group of its own, and the group is killed by
+//! `stop`, at any exit of this process, and by the signals that end it; on
+//! Windows each is in a job of its own.
 //!
-//! The leader is not reaped until `stop`: while it is a zombie its number is
+//! On Unix the leader is not reaped until `stop`: while it is a zombie its number is
 //! nobody else's, so a signal to its group can never reach a stranger (GLB-150
 //! is what a wrong number costs).
 
@@ -40,8 +41,13 @@ pub const FUNCTIONS: &[(&str, i8)] = &[
 
 struct Process {
     child: Child,
+    /// It and everything it started, to be ended together.
+    family: ending::Family,
     shared: Arc<Shared>,
 }
+
+/// How many can be started and not stopped.
+const MOST: usize = 1024;
 
 #[derive(Default)]
 struct Shared {
@@ -173,15 +179,11 @@ fn start(name: String, cmd: &str, args: &[String]) -> Result<Answer, Failure> {
     }
     let mut command = Command::new(cmd);
     command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+    if table.len() >= MOST {
+        return Err(Failure::Io(format!("cannot start '{cmd}': too many processes are running")));
     }
-    ending::prepare();
-    let slot = ending::reserve().ok_or_else(|| Failure::Io(format!("cannot start '{cmd}': too many processes are running")))?;
-    let mut child = command.spawn().map_err(|e| Failure::Io(format!("cannot start '{cmd}': {e}")))?;
-    slot.keep(child.id());
+    let (mut child, family) =
+        ending::spawn(&mut command).map_err(|e| Failure::Io(format!("cannot start '{cmd}': {e}")))?;
 
     let shared = Arc::new(Shared::default());
     if let Some(pipe) = child.stdin.take() {
@@ -197,7 +199,7 @@ fn start(name: String, cmd: &str, args: &[String]) -> Result<Answer, Failure> {
         std::thread::spawn(move || drain(pipe, &shared, |s| &mut s.err));
     }
     ending::watch(&child, shared.clone());
-    table.insert(name, Process { child, shared });
+    table.insert(name, Process { child, family, shared });
     Ok(Answer::Unit)
 }
 
@@ -312,42 +314,38 @@ fn wait(name: &str, ms: u64) -> Result<Answer, Failure> {
 fn stop(name: &str) -> Result<Answer, Failure> {
     let mut process = table().remove(name).ok_or_else(|| unknown(name))?;
     process.shared.change(|s| s.stopped = true);
-    ending::end(&mut process.child);
+    ending::end(&mut process.child, process.family);
     Ok(Answer::Unit)
 }
 
 /// Ending what was started: by name, and all of it with the program.
 #[cfg(unix)]
 mod ending {
-    use super::{Arc, Child, Shared};
+    use super::{Arc, Child, Command, Shared, MOST};
+    use std::os::unix::process::CommandExt;
     use std::sync::Once;
     use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+
+    /// The process group the child leads: its number is the child's.
+    pub struct Family;
 
     /// The groups that are alive, by the number of their leader. A plain array
     /// of atomics because a signal handler reads it, and one may not take a lock
     /// or allocate. `0` is free, `RESERVED` is about to be used.
-    static GROUPS: [AtomicI32; 1024] = [const { AtomicI32::new(0) }; 1024];
+    static GROUPS: [AtomicI32; MOST] = [const { AtomicI32::new(0) }; MOST];
     const RESERVED: i32 = -1;
 
-    pub struct Slot(Option<&'static AtomicI32>);
-    impl Slot {
-        pub fn keep(mut self, pid: u32) {
-            if let Some(slot) = self.0.take() {
-                slot.store(i32::try_from(pid).unwrap_or(0), SeqCst);
-            }
-        }
-    }
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            if let Some(slot) = self.0 {
-                slot.store(0, SeqCst);
-            }
-        }
-    }
-
-    /// Room for one more, given back if the process does not start.
-    pub fn reserve() -> Option<Slot> {
-        GROUPS.iter().find(|g| g.compare_exchange(0, RESERVED, SeqCst, SeqCst).is_ok()).map(|g| Slot(Some(g)))
+    /// Start it at the head of a group of its own, and write the group down.
+    pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Family)> {
+        prepare();
+        // Its place first: a process with none would outlive the program.
+        let slot = GROUPS
+            .iter()
+            .find(|g| g.compare_exchange(0, RESERVED, SeqCst, SeqCst).is_ok())
+            .ok_or_else(|| std::io::Error::other("too many processes are running"))?;
+        let started = command.process_group(0).spawn();
+        slot.store(started.as_ref().map_or(0, |c| i32::try_from(c.id()).unwrap_or(0)), SeqCst);
+        Ok((started?, Family))
     }
 
     /// Kill every group: async-signal-safe, for the handler and for `atexit`.
@@ -378,7 +376,7 @@ mod ending {
     }
 
     /// Before the first process: from now on none outlives this program.
-    pub fn prepare() {
+    fn prepare() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             crate::native::at_exit(kill_all);
@@ -420,7 +418,7 @@ mod ending {
     }
 
     /// End the process and everything in its group, now.
-    pub fn end(child: &mut Child) {
+    pub fn end(child: &mut Child, _: Family) {
         let pid = i32::try_from(child.id()).unwrap_or(0);
         kill_group(pid);
         // The slot goes before the number does.
@@ -431,82 +429,98 @@ mod ending {
     }
 }
 
+/// On Windows a process does not know who it started, so each goes in a job of
+/// its own, with all that comes from it. The job ends with its last handle, and
+/// that is ours: the system closes it however this program ends, an "End task"
+/// included.
 #[cfg(windows)]
 mod ending {
-    use super::{Arc, Child, Shared};
-    use std::sync::{Mutex, Once};
-    use std::time::Duration;
+    use super::{Arc, Child, Command, Shared};
+    use std::io::{Error, Result};
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::{ChildExt, CommandExt};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, ResumeThread, WaitForSingleObject, CREATE_SUSPENDED, INFINITE,
+    };
 
-    static ALIVE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    /// The job.
+    pub struct Family(OwnedHandle);
 
-    pub struct Slot;
-    impl Slot {
-        pub fn keep(self, pid: u32) {
-            if let Ok(mut alive) = ALIVE.lock() {
-                alive.push(pid);
+    fn done(ok: i32) -> Result<()> {
+        if ok == 0 { Err(Error::last_os_error()) } else { Ok(()) }
+    }
+
+    fn job() -> Result<OwnedHandle> {
+        // SAFETY: no name and no attributes, so no child inherits it; the
+        // handle is ours once it is known not to be null.
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(Error::last_os_error());
             }
-        }
-    }
-    pub fn reserve() -> Option<Slot> {
-        Some(Slot)
-    }
-
-    fn kill_tree(pid: u32) {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-
-    extern "C" fn kill_all() {
-        let alive = ALIVE.lock().map(|a| a.clone()).unwrap_or_default();
-        alive.into_iter().for_each(kill_tree);
+            OwnedHandle::from_raw_handle(job)
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the structure is the one this class of information names.
+        done(unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        })?;
+        Ok(job)
     }
 
-    /// Ctrl+C reaches the whole console, the children included.
-    pub fn prepare() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| crate::native::at_exit(kill_all));
-    }
-
-    pub fn watch(child: &Child, shared: Arc<Shared>) {
-        use std::os::windows::io::AsRawHandle;
-        unsafe extern "system" {
-            fn GetExitCodeProcess(process: *mut std::ffi::c_void, code: *mut u32) -> i32;
-        }
-        const STILL_ACTIVE: u32 = 259;
-        let handle = child.as_raw_handle() as usize;
-        std::thread::spawn(move || {
-            loop {
-                {
-                    // `stop` closes the handle after it sets this, under the lock.
-                    let mut state = shared.lock();
-                    if state.stopped {
-                        return;
-                    }
-                    let mut code = 0u32;
-                    // SAFETY: the handle is open while the process is in the table.
-                    let ok = unsafe { GetExitCodeProcess(handle as *mut std::ffi::c_void, &mut code) };
-                    if ok != 0 && code != STILL_ACTIVE {
-                        state.status = Some(i64::from(code as i32));
-                        break;
-                    }
+    /// Start it stopped, and let it run once it is in its job: nothing it starts
+    /// can be outside.
+    pub fn spawn(command: &mut Command) -> Result<(Child, Family)> {
+        let job = job()?;
+        let mut child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+        // SAFETY: the three handles are open while `job` and `child` live.
+        let running = unsafe {
+            done(AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle())).and_then(|()| {
+                match ResumeThread(child.main_thread_handle().as_raw_handle()) {
+                    u32::MAX => Err(Error::last_os_error()),
+                    _ => Ok(()),
                 }
-                std::thread::sleep(Duration::from_millis(5));
+            })
+        };
+        if let Err(e) = running {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Ok((child, Family(job)))
+    }
+
+    /// A thread that learns when the process ends, by a handle of its own.
+    pub fn watch(child: &Child, shared: Arc<Shared>) {
+        let Ok(process) = child.as_handle().try_clone_to_owned() else { return };
+        std::thread::spawn(move || {
+            let mut code = 0u32;
+            // SAFETY: the handle is this thread's, and `code` is ours.
+            let ok = unsafe {
+                WaitForSingleObject(process.as_raw_handle(), INFINITE);
+                GetExitCodeProcess(process.as_raw_handle(), &mut code)
+            };
+            if ok != 0 {
+                shared.change(|s| s.status = Some(i64::from(code as i32)));
             }
-            shared.changed.notify_all();
         });
     }
 
-    pub fn end(child: &mut Child) {
-        let pid = child.id();
-        // A process that has ended may have lent its number to another.
-        if matches!(child.try_wait(), Ok(None)) {
-            kill_tree(pid);
-        }
-        if let Ok(mut alive) = ALIVE.lock() {
-            alive.retain(|&p| p != pid);
+    /// End the process and everything in its job, now.
+    pub fn end(child: &mut Child, family: Family) {
+        // SAFETY: the job is open until `family` is dropped.
+        unsafe {
+            TerminateJobObject(family.0.as_raw_handle(), 1);
         }
         let _ = child.wait();
     }
@@ -514,17 +528,13 @@ mod ending {
 
 #[cfg(not(any(unix, windows)))]
 mod ending {
-    use super::{Arc, Child, Shared};
-    pub struct Slot;
-    impl Slot {
-        pub fn keep(self, _pid: u32) {}
+    use super::{Arc, Child, Command, Shared};
+    pub struct Family;
+    pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Family)> {
+        Ok((command.spawn()?, Family))
     }
-    pub fn reserve() -> Option<Slot> {
-        Some(Slot)
-    }
-    pub fn prepare() {}
     pub fn watch(_child: &Child, _shared: Arc<Shared>) {}
-    pub fn end(child: &mut Child) {
+    pub fn end(child: &mut Child, _: Family) {
         let _ = child.kill();
         let _ = child.wait();
     }
