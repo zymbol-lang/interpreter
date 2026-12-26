@@ -1,0 +1,146 @@
+name: Windows and macOS
+
+# What each system answers in its own way: starting processes and ending them
+# with everything they started (std/proc, `<\ \>` under --timeout), and listening
+# on a socket (std/web). The gate runs on Linux, where a `cfg(windows)` is not
+# even compiled: std/proc was written for Windows on 2026-12-25 and first run
+# there by this workflow.
+#
+# On every push that touches the engines. The binary is the release's: default
+# features, release profile.
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/platforms.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  system:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x86_64, runner: windows-latest }
+          - { name: macOS arm64,    runner: macos-15 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: platforms-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}
+
+      # 3.11 or later: zyq reads TOML with the standard library
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Build zymbol
+        run: |
+          cargo build --release -p zymbol-cli
+          bin=target/release/zymbol
+          [ "$RUNNER_OS" = Windows ] && bin="$(cygpath -m "$PWD")/$bin.exe" || bin="$PWD/$bin"
+          "$bin" --version
+          echo "ZYMBOL_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Processes, services, requests and time limits
+        run: >-
+          cargo test --release -p zymbol-cli --no-fail-fast
+          --test cli_proc --test cli_web --test cli_net_request --test cli_timeout
+
+      - name: What the engines share
+        if: always()
+        run: cargo test --release -p zymbol-common --features http --no-fail-fast
+
+      # THIS branch of zyquality when it has one, its default branch otherwise:
+      # the same rule as the gate.
+      - name: The corpus
+        if: always()
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DEST: ${{ runner.temp }}/zyquality
+        run: |
+          url=https://github.com/zymbol-lang/zyquality.git
+          if git clone --depth 1 --branch "$BRANCH" "$url" "$DEST" 2>/dev/null; then
+            echo "  zyquality@$BRANCH"
+          else
+            git clone --depth 1 "$url" "$DEST"
+            echo "  zyquality@(default)"
+          fi
+
+      # zyq limits each program with coreutils' `timeout`, which macOS does not
+      # have. Windows has it from Git, with the `sh`, `cat` and `printf` the
+      # programs of the corpus start.
+      - name: std/proc and std/web, against their goldens
+        if: always()
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install --quiet coreutils
+            export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          fi
+          cd "$RUNNER_TEMP/zyquality"
+          failed=0
+          for f in stdlib/stdlib_proc stdlib/stdlib_web; do
+            python zyq expect --engines zytw,zyvm --timeout 60 --filter "$f" || failed=1
+          done
+          exit $failed
+
+  # TEMPORARY: what else would fail there, to know it. It decides nothing.
+  survey:
+    name: Survey, ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x86_64, runner: windows-latest }
+          - { name: macOS arm64,    runner: macos-15 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: The corpus
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" https://github.com/zymbol-lang/zyquality.git "$RUNNER_TEMP/zyquality"
+      - name: Every test
+        continue-on-error: true
+        run: ZYQUALITY_DIR="$RUNNER_TEMP/zyquality" cargo test --workspace --release --no-fail-fast
+      - name: The whole corpus
+        continue-on-error: true
+        run: |
+          cargo build --release -p zymbol-cli
+          bin=target/release/zymbol
+          [ "$RUNNER_OS" = Windows ] && bin="$(cygpath -m "$PWD")/$bin.exe" || bin="$PWD/$bin"
+          export ZYMBOL_BIN="$bin"
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install --quiet coreutils
+            export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          fi
+          cd "$RUNNER_TEMP/zyquality"
+          python zyq expect --engines zyvm --without STD_DB --timeout 30
