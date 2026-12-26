@@ -187,6 +187,36 @@ pub fn not_a_byte(function: &str, c: char) -> String {
     )
 }
 
+/// The address as it travels: a program writes `/नमस्ते` or `/a b`, and a request line
+/// holds ASCII. What cannot be in it is written `%XX`, by the rule of the URL standard
+/// that a browser follows, so that the same address asks for the same thing in every
+/// engine (GLB-170). What is already `%C3%A9` stays; what follows `#` is never sent.
+/// A control character is left where it is, for the request to be refused.
+pub fn address(url: &str) -> String {
+    let url = url.split_once('#').map_or(url, |(before, _)| before);
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let path = url[host..].find(['/', '?', '\\']).map_or(url.len(), |at| host + at);
+    let mut out = url[..path].to_string();
+    let mut in_query = false;
+    for c in url[path..].chars() {
+        in_query |= c == '?';
+        let escaped = match c {
+            ' ' | '"' | '<' | '>' => true,
+            '`' | '{' | '}' | '^' => !in_query,
+            '\'' => in_query,
+            _ => !c.is_ascii(),
+        };
+        if escaped {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(if c == '\\' && !in_query { '/' } else { c });
+        }
+    }
+    out
+}
+
 /// The request, made.
 #[cfg(feature = "http")]
 pub fn fetch(request: Request) -> Result<Response, HttpError> {
@@ -206,7 +236,7 @@ pub fn fetch(request: Request) -> Result<Response, HttpError> {
         // server that is closing it: 69 of 300 failed, `Peer disconnected` (GLB-167).
         .max_idle_connections(0)
         .build();
-    let mut builder = ureq::http::Request::builder().method(request.method.as_str()).uri(&request.url);
+    let mut builder = ureq::http::Request::builder().method(request.method.as_str()).uri(address(&request.url));
     for (name, value) in &request.headers {
         builder = builder.header(name, value);
     }
@@ -318,6 +348,30 @@ mod tests {
 
     fn text(t: &str) -> Arg {
         Arg::Text(t.into())
+    }
+
+    /// The same pairs `web/tests/test_net.mjs` asks the browser's engines for.
+    #[test]
+    fn an_address_travels_in_ascii() {
+        for (written, sent) in [
+            ("/café", "/caf%C3%A9"),
+            ("/a b", "/a%20b"),
+            ("/x?q=ñ&r=1", "/x?q=%C3%B1&r=1"),
+            ("/%C3%A9", "/%C3%A9"),
+            ("/a%zz", "/a%zz"),
+            ("/a|b[1]", "/a|b[1]"),
+            ("/a\"b<c>", "/a%22b%3Cc%3E"),
+            ("/`{x}^", "/%60%7Bx%7D%5E"),
+            ("/x?`{x}^", "/x?`{x}^"),
+            ("/it's?q='a'", "/it's?q=%27a%27"),
+            ("/a\\b?c\\d", "/a/b?c\\d"),
+            ("/x#é", "/x"),
+            ("?é", "?%C3%A9"),
+            ("", ""),
+            ("/a\nb", "/a\nb"),
+        ] {
+            assert_eq!(address(&format!("http://h:80{written}")), format!("http://h:80{sent}"));
+        }
     }
 
     #[test]

@@ -5311,6 +5311,9 @@ _ { >> "el servicio dice " r.status ": " r.body ¶ }
   with bytes both ways, a String of Chars from `0x00` to `0xFF`.
 - `GET` and `HEAD` carry no body, and the method is written in capitals; both are refused
   otherwise. Redirections are followed, as `get` does.
+- An address may be written in any script, spaces included: `"{u}/नमस्ते"`. It is sent as the
+  URL standard says, and what is already written `%C3%A9` stays. This holds for every function
+  of `std/net`. The name of the machine is still written in ASCII (`xn--…`).
 - In the browser, a page only sees the headers the service lets it see.
 
 JSON object ↔ **dictionary** `#(…)` (key order preserved), JSON array ↔ `Array`, null ↔ `Unit`.

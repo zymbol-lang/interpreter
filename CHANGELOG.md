@@ -64,6 +64,9 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
 - `t == ##]` was refused naming a `#`. The error says that the symbols `#?` answers with are text, and how
   to compare them (IDEA-TET-007, D-28).
 - After a redirection, `net::get` could fail with `Peer disconnected` (GLB-167).
+- In the Rust engines, an address with letters past ASCII was sent as it was written, which a server
+  may refuse, and one with a space was a `##Network`. In the browser, a line break in an address
+  disappeared without a word. Every engine sends the same now (GLB-170).
 - In the browser, a Float went through JSON as an Int: `encode([1.0])` gave `[1]`, and `decode("1.0")`
   an Int (ZYJS-079). `#,|"12abc"|` gave `12`, and `###0.49999999999999994`, `1` (ZYJS-080).
 - `unused variable` mixed up a function's names with the file's: it reported a variable the program

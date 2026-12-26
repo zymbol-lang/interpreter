@@ -96,6 +96,27 @@ show(net::request("GET", "{u}/bin"))
     );
 }
 
+/// GLB-170: an address in any script. It went out as it was written, in bytes a
+/// request line does not hold, and one with a space was refused.
+#[test]
+fn an_address_in_any_script_arrives() {
+    says(
+        r#"@ path:["/नमस्ते", "/a b", "/x?q=ñ&r=1", "/%C3%A9", "/x#é"] { >> net::get((u path)) ¶ }
+>> net::request("PUT", "{u}/café", [], "1").body ¶
+>> net::head("{u}/a b") ¶
+>> net::get("{u}/a\nb")$! ¶
+"#,
+        "GET /%E0%A4%A8%E0%A4%AE%E0%A4%B8%E0%A5%8D%E0%A4%A4%E0%A5%87 none \n\
+         GET /a%20b none \n\
+         GET /x?q=%C3%B1&r=1 none \n\
+         GET /%C3%A9 none \n\
+         GET /x none \n\
+         PUT /caf%C3%A9 text/plain 1\n\
+         #1\n\
+         #1\n",
+    );
+}
+
 #[test]
 fn bytes_go_and_come_as_they_are() {
     says(
