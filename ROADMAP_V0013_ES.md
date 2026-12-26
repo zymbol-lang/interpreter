@@ -160,10 +160,10 @@ cuatro.
 
 ## Lo que queda para cerrar la versión
 
-- **La premisa AGT-4** (`zymbol-design/PREMISES.md`) enumera los módulos con efectos y no nombra `std/proc` ni `std/web`.
-  Las premisas sólo las cambia el autor.
-- **Los manuales de la web** siguen describiendo la v0.0.12: `/`, `/!`, los 64 bits, `std/proc`, `std/web` y `net::request`.
-  Además, dicen que el color `0` de `>>~` es el del terminal, y es negro: el del terminal es la casilla vacía.
+- **La premisa AGT-4: hecha** el 2026-12-26, con el sí del autor. Ya nombra `std/proc` y `std/web`.
+- **Los manuales de la web: hechos** el 2026-12-26, en los 51 idiomas. Falta la fecha de salida en su registro de cambios,
+  y ningún hablante los ha revisado. Al escribirlos salió GLB-170, corregido.
+- **GLB-171**, abierto: un servidor cuyo nombre no es ASCII (`http://例え.jp`) sólo se alcanza desde el navegador.
 - **`std/proc` y `std/web` en Windows y macOS**: compilan, y no se han ejecutado.
 - **`std/proc`, fase 2**: otro programa en un terminal (`zymbol-design/PROCESSES.md`). No está previsto en este plan.
 
