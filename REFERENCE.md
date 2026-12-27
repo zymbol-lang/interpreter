@@ -971,34 +971,11 @@ collections reference counted is the real fix and is not this release's.
 
 ---
 
-### L45 — `zymbol fmt` refuses `expr#?[i]`, which runs
+### ~~L45 — `zymbol fmt` refused `expr#?[i]`, which runs~~ Fixed in v0.0.13
 
-```zymbol
-x = [1, 2]
->> x#?[1] ¶            // runs, in all three engines
-```
-
-```text
-safety gate: token stream changed at token #8: source has "Ident(\"x\")",
-formatted output has "LParen"
-```
-
-`format_index` parenthesises unconditionally when the indexed expression is a
-`#?`, on the grounds that *"without parens the parser sees `expr#?` as a complete
-statement and then `[i]` at statement level"*. That is true where a statement
-starts and false inside an expression, which is where this form actually appears
-— and the visitor does not know which of the two it is in.
-
-The added parenthesis changes the token stream, so the fail-closed gate refuses
-the file rather than rewriting it. Nothing is corrupted; the file simply cannot
-be formatted, silently unless somebody was formatting. Same shape as L43.
-
-**Workaround**: write `(expr#?)[i]`, which is what the formatter wanted to
-produce anyway. Two corpus files do.
-
-**Fix**: thread the statement-versus-expression position into `format_index` and
-parenthesise only at statement level. Found while adding `##(` and `##[`, not
-caused by it — the form has never formatted.
+The formatter wrote it `(expr#?)[i]`, and its own gate refused the file for the
+two parentheses. It adds none now: the ones that were written are in the tree,
+and what was written without them is written without them (GLB-178).
 
 ### ~~L46 — la homogeneidad se comprobaba en el literal y en `$+`, y en nada más~~ Corregido en v0.0.9
 

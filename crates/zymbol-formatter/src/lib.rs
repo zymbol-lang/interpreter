@@ -50,12 +50,11 @@
 //!
 //! # Comment Preservation
 //!
-//! Comments are re-emitted by source position (span interleaving, see the
-//! `comments` module): trailing `//` comments stay on their line, standalone
-//! comments keep their own line at the surrounding indent, and block comments
-//! move as a unit. A safety gate (see the `gate` module) verifies that the
-//! output is token-equivalent to the source — including the comment count —
-//! and returns an error instead of ever emitting corrupted output.
+//! A comment never moves in relation to the code: only the blanks and the line
+//! breaks around it change (see the `comments` module). A safety gate (see the
+//! `gate` module) verifies that the output has the tokens and the comments of the
+//! source, in the same order, and returns an error instead of ever emitting
+//! anything else.
 
 mod comments;
 mod config;
@@ -70,7 +69,7 @@ use zymbol_lexer::Lexer;
 use zymbol_parser::Parser;
 use zymbol_span::FileId;
 
-use comments::CommentStream;
+use comments::Comments;
 use output::OutputBuilder;
 use visitor::FormatVisitor;
 
@@ -138,28 +137,29 @@ pub fn format_with_config(source: &str, config: FormatterConfig) -> Result<Strin
         return Err(FormatError::LexerError(error_msgs.join("; ")));
     }
 
-    // Collect comments (span-ordered) before the parser consumes the tokens
-    let comments = CommentStream::from_tokens(&tokens);
+    // Where the comments are, before the parser consumes the tokens and skips them
+    let comments = Comments::new(source, &tokens);
+    let unit = config.indent_string(1);
 
-    // Parse the tokens (parser skips comment tokens)
-    let parser = Parser::new(tokens);
+    let parser = Parser::new(tokens.clone());
     let program = parser.parse().map_err(|errors| {
         let error_msgs: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
         FormatError::ParserError(error_msgs.join("; "))
     })?;
 
-    // Format the AST, interleaving comments by source position
+    // The code, and then each comment back in its gap
     let mut output = OutputBuilder::new(config);
     let mut visitor = FormatVisitor::new(&mut output, comments, source);
     visitor.format_program(&program);
 
-    let result = output.finish();
+    let code = gate::restore_spellings(source, &tokens, output.finish());
+    let result = comments::weave(source, &tokens, code.clone(), &unit).unwrap_or(code);
 
     // Safety gate: never return output that is not equivalent to the source.
     gate::verify(source, &program, &result).map_err(FormatError::SafetyGate)?;
 
-    // Names as they were written (D-20): the AST holds each name in NFC.
-    Ok(gate::restore_spellings(source, result))
+    // The byte order mark is no token.
+    Ok(if source.starts_with('\u{feff}') { format!("\u{feff}{result}") } else { result })
 }
 
 /// Check if source code is already formatted according to the configuration
@@ -486,7 +486,7 @@ mod tests {
 
     // ── Regression tests for hallasgos_fmt.md ─────────────────────────────────
 
-    // BUG-1: format_output must only add parens to && / || (§11)
+    // BUG-1: format_output must only add parens to && / || (§2.1)
     #[test]
     fn test_output_arithmetic_no_parens() {
         let result = format(">> a + b ¶").unwrap();
@@ -700,7 +700,7 @@ mod tests {
         // `d.x["y"]$~ 5` RUNS as a deep write at `d["x">"y"]` — the only shape
         // that can be assigned back to `d` without replacing it — but that is
         // not what the author wrote. `Assignment::written` carries the surface
-        // form; without it the token gate refuses the file (§2.1, §12).
+        // form; without it the token gate refuses the file (§2.1).
         unchanged("d = #(a: 1)\nd.x[\"y\"]$~ 5\n");
         unchanged("d = #(a: 1)\nd[\"x\"].y$~ 5\n");
         unchanged("d = #(a: 1)\nd.x.y$~ 5\n");

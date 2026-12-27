@@ -53,6 +53,13 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
 
 ### Fixed
 
+- **`zymbol fmt` no longer moves a comment**: it stays between the two pieces of code it was
+  between, behind a `¶` or a `}`, in front of a statement, inside a table or an export block. The
+  safety gate now compares code and comments as one sequence (GLB-176).
+- `zymbol fmt` puts the blank line before a function above the comments that explain it, and not
+  between (GLB-177); formats `x#?[1]`, `m[[1, 2]]` and `s = 1 + 2 3 * 4`, which it refused
+  (GLB-178); and keeps the digits of `#.२|x|`, a line break written in the text of a `<<`, the blanks
+  of `</ a.zy   b />` and the byte order mark.
 - On Windows, `--timeout` wrote the "SUCCESS: …" of `taskkill` among the program's output when a
   `<\ \>` was running (GLB-175).
 - `t$+ x` on a text copied the whole text every time in the register VM (ZYVM-035).

@@ -25,7 +25,7 @@ use zymbol_ast::AssignSugar;
 use zymbol_ast::InputCast;
 use zymbol_ast::PipeExpr;
 
-use crate::comments::{Comment, CommentStream};
+use crate::comments::Comments;
 
 /// Surface token for a compound-assignment operator (`+=`, `-=`, …).
 fn compound_op_str(op: BinaryOp) -> Option<&'static str> {
@@ -53,18 +53,16 @@ pub struct FormatVisitor<'a> {
     ///
     /// A literal reaches the AST as a value: `४२`, `0x2A` and `42` all arrive
     /// as `Int(42)`, and printing the value threw the other two away. The span
-    /// is still on the node, and §12 of FORMATTER_RULES.md names this exact
+    /// is still on the node, and §2.1 of FORMATTER_RULES.md names this exact
     /// remedy — record the surface form the AST would otherwise lose. Here the
     /// record already existed; nothing was reading it.
     source: &'a str,
-    /// Source comments in span order, consumed as statements are emitted.
-    comments: CommentStream,
-    /// Source end-line of the last emitted statement or comment; drives
-    /// blank-line preservation (gap > 1 in the source → one blank line).
+    /// Where the source has comments: what holds one takes more than one line.
+    /// They are not written here: `comments::weave` puts them back.
+    comments: Comments,
+    /// Source end-line of the last emitted statement; drives blank-line
+    /// preservation (a blank line in the source → one blank line).
     last_src_line: u32,
-    /// The last emitted line ended with a trailing `// comment` — joining
-    /// anything onto it would swallow the joined token into the comment.
-    last_had_trailing: bool,
     /// Inside an output statement, where a line break is not layout.
     ///
     /// `>>` and `>>~` are terminated by the end of the line, so wrapping a long
@@ -82,92 +80,29 @@ pub struct FormatVisitor<'a> {
 
 impl<'a> FormatVisitor<'a> {
     /// Create a new format visitor
-    pub fn new(output: &'a mut OutputBuilder, comments: CommentStream, source: &'a str) -> Self {
+    pub fn new(output: &'a mut OutputBuilder, comments: Comments, source: &'a str) -> Self {
         Self {
             output,
             comments,
             source,
             last_src_line: 0,
-            last_had_trailing: false,
             no_wrap: false,
-        }
-    }
-
-    // ── Comment emission (span-ordered; replaces the old merge_comments) ────
-
-    /// Write one comment (no trailing newline). Block-comment continuation
-    /// lines lose the opening line's original indentation and inherit the
-    /// current indent from the OutputBuilder (spec §9.3).
-    fn emit_comment(&mut self, c: &Comment) {
-        if !c.is_block {
-            self.output.write("//");
-            self.output.write(&c.text);
-            return;
-        }
-        self.output.write("/*");
-        let strip = c.start_col.saturating_sub(1) as usize;
-        let mut first = true;
-        for line in c.text.split('\n') {
-            if first {
-                self.output.write(line);
-                first = false;
-            } else {
-                self.output.newline();
-                let mut rest = line;
-                for _ in 0..strip {
-                    match rest.strip_prefix(' ') {
-                        Some(r) => rest = r,
-                        None => break,
-                    }
-                }
-                self.output.write(rest);
-            }
-        }
-        self.output.write("*/");
-    }
-
-    /// Emit every standalone comment that starts before `line`, preserving
-    /// one blank line where the source had a gap.
-    fn flush_comments_before(&mut self, line: u32) {
-        while let Some(c) = self.comments.next_before_line(line) {
-            if self.last_src_line > 0 && c.start_line > self.last_src_line + 1 {
-                self.output.newline();
-            }
-            self.emit_comment(&c);
-            self.output.newline();
-            self.last_src_line = c.end_line;
-        }
-    }
-
-    /// Emit comments trailing on `end_line` (call after the statement text,
-    /// before its newline).
-    fn emit_trailing_comments(&mut self, end_line: u32) {
-        self.last_had_trailing = false;
-        while let Some(c) = self.comments.next_on_line(end_line) {
-            self.output.write(" ");
-            self.emit_comment(&c);
-            self.last_src_line = self.last_src_line.max(c.end_line);
-            if !c.is_block {
-                self.last_had_trailing = true;
-            }
         }
     }
 
     /// One blank line when the source had one or more blank lines before `line`.
     fn blank_gap_before(&self, line: u32) -> bool {
-        self.last_src_line > 0 && line > self.last_src_line + 1
+        self.last_src_line > 0 && self.comments.blank_between(self.last_src_line, line)
     }
 
-    /// Emit the module export block like a statement: comments before it,
-    /// source-gap blank line, trailing comments, newline.
+    /// Emit the module export block like a statement: source-gap blank line,
+    /// block, newline.
     fn emit_export_block_stmt(&mut self, eb: &ExportBlock) {
-        self.flush_comments_before(eb.span.start.line);
         if self.blank_gap_before(eb.span.start.line) {
             self.output.newline();
         }
         self.format_export_block(eb);
         self.last_src_line = eb.span.end.line;
-        self.emit_trailing_comments(eb.span.end.line);
         self.output.newline();
     }
 
@@ -177,8 +112,6 @@ impl<'a> FormatVisitor<'a> {
         let mut export_emitted_before_imports = false;
 
         if let Some(ref module_decl) = program.module_decl {
-            // Header comments above `# name {`
-            self.flush_comments_before(module_decl.span.start.line);
             self.output.write("# ");
             self.output.write(&module_decl.name);
             self.output.open_brace();
@@ -214,19 +147,15 @@ impl<'a> FormatVisitor<'a> {
             }
 
             for import in &program.imports {
-                self.flush_comments_before(import.span.start.line);
                 self.format_import(import);
                 self.last_src_line = import.span.end.line;
-                self.emit_trailing_comments(import.span.end.line);
                 self.output.newline();
             }
         } else {
             // Non-module file: imports at top level
             for import in &program.imports {
-                self.flush_comments_before(import.span.start.line);
                 self.format_import(import);
                 self.last_src_line = import.span.end.line;
-                self.emit_trailing_comments(import.span.end.line);
                 self.output.newline();
             }
         }
@@ -262,16 +191,15 @@ impl<'a> FormatVisitor<'a> {
 
             // Join ¶ onto the previous line (only when prev wasn't already a ¶),
             // and chained outputs that shared a source line: `>> a >> b`.
-            // Never join onto a line that ends in a `//` comment.
+            // Not over a comment, which would have to move.
             let join = ((is_newline && i > 0 && !prev_was_newline) || join_output)
-                && !self.last_had_trailing;
+                && !prev_stmt.is_some_and(|p| self.comments.part(&p.span(), &stmt.span()));
 
             if join {
                 self.output.backspace_newline();
                 self.output.space();
             } else {
                 let line = stmt.span().start.line;
-                self.flush_comments_before(line);
                 // Blank line: preserved source gap, or §5.3 around functions
                 let func_blank = i > 0 && (is_function || prev_was_function) && !is_newline;
                 if self.blank_gap_before(line) || func_blank {
@@ -281,7 +209,6 @@ impl<'a> FormatVisitor<'a> {
 
             self.format_statement(stmt);
             self.last_src_line = stmt.span().end.line;
-            self.emit_trailing_comments(stmt.span().end.line);
             self.output.newline();
 
             prev_was_function = is_function;
@@ -295,23 +222,9 @@ impl<'a> FormatVisitor<'a> {
         }
 
         if in_module {
-            // Comments between the last statement and the module's closing }
-            if let Some(ref module_decl) = program.module_decl {
-                self.flush_comments_before(module_decl.span.end.line);
-            }
             self.output.dedent();
             self.output.close_brace();
             self.output.newline();
-        }
-
-        // End-of-file flush: comments after the last statement
-        for c in self.comments.drain_rest() {
-            if self.last_src_line > 0 && c.start_line > self.last_src_line + 1 {
-                self.output.newline();
-            }
-            self.emit_comment(&c);
-            self.output.newline();
-            self.last_src_line = c.end_line;
         }
     }
 
@@ -496,7 +409,7 @@ impl<'a> FormatVisitor<'a> {
         for expr in &output.exprs {
             self.output.space();
             // Only && and || cause a parse error in >> (parser sees two items).
-            // Arithmetic binaries parse fine without parens — do not add them (§11).
+            // Arithmetic binaries parse fine without parens — do not add them (§2.1).
             let needs_parens = matches!(
                 expr,
                 Expr::Binary(b) if matches!(b.op, BinaryOp::And | BinaryOp::Or)
@@ -519,7 +432,7 @@ impl<'a> FormatVisitor<'a> {
         if assign.sugar == AssignSugar::InPlaceEdit {
             // `written` holds the edit as the author spelled it when `value` is
             // a rewritten form of it — `d.x["y"]$~ 5` runs as a deep write at
-            // `d["x">"y"]`, which is not what was written (§2.1, §12).
+            // `d["x">"y"]`, which is not what was written (§2.1).
             self.format_expr(assign.written.as_deref().unwrap_or(&assign.value));
             return;
         }
@@ -876,9 +789,7 @@ impl<'a> FormatVisitor<'a> {
         let single_stmt = block.statements.len() == 1;
         let is_simple = single_stmt && self.is_simple_statement(&block.statements[0]);
         // A block holding a comment must stay multi-line so the comment has a home
-        let has_comment = self
-            .comments
-            .has_within(block.span.start.line, block.span.end.line);
+        let has_comment = self.comments.inside(&block.span);
 
         if config.inline_single_statement && is_simple && !has_comment {
             self.output.write(" { ");
@@ -898,27 +809,22 @@ impl<'a> FormatVisitor<'a> {
                 let join_output = i > 0
                     && Self::joins_previous_output(Some(&stmts[i - 1]), &stmts[i]);
                 let join = ((is_newline && i > 0 && !prev_was_newline) || join_output)
-                    && !self.last_had_trailing;
+                    && !(i > 0 && self.comments.part(&stmts[i - 1].span(), &stmts[i].span()));
                 if join {
                     self.output.backspace_newline();
                     self.output.space();
                 } else {
                     let line = stmts[i].span().start.line;
-                    self.flush_comments_before(line);
                     if self.blank_gap_before(line) {
                         self.output.newline();
                     }
                 }
                 self.format_statement(&stmts[i]);
                 self.last_src_line = stmts[i].span().end.line;
-                self.emit_trailing_comments(stmts[i].span().end.line);
                 self.output.newline();
                 prev_was_newline = is_newline;
                 i += 1;
             }
-
-            // Comments between the last statement and the closing }
-            self.flush_comments_before(block.span.end.line);
 
             self.output.dedent();
             self.output.close_brace();
@@ -1118,15 +1024,9 @@ impl<'a> FormatVisitor<'a> {
             && !matches!(binary.op, BinaryOp::Range)
             && self.is_breakable_binary(binary);
 
-        // Check if we need parentheses for left operand
-        let needs_left_parens = self.needs_parens_for_child(&binary.left, binary.op, true);
-        if needs_left_parens {
-            self.output.write("(");
-        }
+        // No parentheses of its own: the ones that were written are in the tree
+        // (`Expr::Group`), and what has none needs none (§2.1).
         self.format_expr(&binary.left);
-        if needs_left_parens {
-            self.output.write(")");
-        }
 
         // Format operator with appropriate spacing
         match binary.op {
@@ -1154,15 +1054,7 @@ impl<'a> FormatVisitor<'a> {
             }
         }
 
-        // Check if we need parentheses for right operand
-        let needs_right_parens = self.needs_parens_for_child(&binary.right, binary.op, false);
-        if needs_right_parens {
-            self.output.write("(");
-        }
         self.format_expr(&binary.right);
-        if needs_right_parens {
-            self.output.write(")");
-        }
 
         if should_break {
             self.output.dedent();
@@ -1183,46 +1075,6 @@ impl<'a> FormatVisitor<'a> {
         matches!(binary.op, BinaryOp::And | BinaryOp::Or)
             || matches!(&*binary.left, Expr::Binary(_))
             || matches!(&*binary.right, Expr::Binary(_))
-    }
-
-    /// Check if a child expression needs parentheses
-    fn needs_parens_for_child(&self, child: &Expr, parent_op: BinaryOp, is_left: bool) -> bool {
-        if let Expr::Binary(child_binary) = child {
-            let child_prec = self.operator_precedence(child_binary.op);
-            let parent_prec = self.operator_precedence(parent_op);
-
-            if child_prec < parent_prec {
-                return true;
-            }
-
-            // Handle right associativity for power operator
-            if child_prec == parent_prec && !is_left && parent_op == BinaryOp::Pow {
-                return false;
-            }
-
-            // Same precedence on right side needs parens for left-associative ops
-            if child_prec == parent_prec && !is_left {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Get operator precedence (higher = binds tighter)
-    fn operator_precedence(&self, op: BinaryOp) -> u8 {
-        match op {
-            BinaryOp::Or => 1,
-            BinaryOp::And => 2,
-            BinaryOp::Eq | BinaryOp::Neq => 3,
-            BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge => 4,
-            BinaryOp::Add | BinaryOp::Sub => 5,
-            BinaryOp::Mul | BinaryOp::Div | BinaryOp::IntDiv | BinaryOp::Mod => 6,
-            BinaryOp::Pow => 7,
-            BinaryOp::Pipe => 0,
-            BinaryOp::Comma => 0,
-            BinaryOp::Range => 8,
-            BinaryOp::Concat => 9, // tightest: juxtaposition binds tighter than arithmetic
-        }
     }
 
     /// Format a unary expression
@@ -1258,7 +1110,8 @@ impl<'a> FormatVisitor<'a> {
     /// Format an array literal
     fn format_array_literal(&mut self, arr: &ArrayLiteralExpr) {
         let config = self.output.config().clone();
-        let should_inline = self.estimate_array_length(arr) <= config.max_inline_array_length;
+        let should_inline = self.estimate_array_length(arr) <= config.max_inline_array_length
+            && !self.comments.opens(&arr.span, arr.elements.iter());
 
         // `#[…]` — the declared mix. Without the mark the formatter reprinted it
         // as `[…]`, which is a DIFFERENT program: the homogeneity check applies
@@ -1340,10 +1193,11 @@ impl<'a> FormatVisitor<'a> {
         self.output.write("(");
 
         let estimated_len = self.estimate_args_length(&tuple.elements);
+        let commented = !self.no_wrap && self.comments.opens(&tuple.span, tuple.elements.iter());
         let should_break =
             !self.no_wrap && self.output.would_exceed_line_length(estimated_len + 1);
 
-        if should_break && tuple.elements.len() > 2 {
+        if (should_break && tuple.elements.len() > 2) || (commented && tuple.elements.len() > 1) {
             // Multi-line tuple
             self.output.newline();
             self.output.indent();
@@ -1432,10 +1286,11 @@ impl<'a> FormatVisitor<'a> {
         let estimated_len: usize = named_tuple.fields.iter()
             .map(|(name, value)| name.len() + 2 + self.estimate_expr_length(value) + 2)
             .sum();
+        let commented = !self.no_wrap && self.comments.opens(&named_tuple.span, named_tuple.fields.iter().map(|f| &f.1));
         let should_break =
             !self.no_wrap && self.output.would_exceed_line_length(estimated_len + 1);
 
-        if should_break && named_tuple.fields.len() > 1 {
+        if (should_break || commented) && named_tuple.fields.len() > 1 {
             // Multi-line named tuple
             self.output.newline();
             self.output.indent();
@@ -1478,10 +1333,7 @@ impl<'a> FormatVisitor<'a> {
 
     /// Format an index expression
     fn format_index(&mut self, index: &IndexExpr) {
-        // TypeMetadata (#?) followed by [i] requires parens: (expr#?)[i]
-        // Without parens the parser sees `expr#?` as complete statement then `[i]` at stmt level.
-        let needs_parens = matches!(index.array.as_ref(), Expr::TypeMetadata(_))
-            || Self::expr_needs_postfix_parens(&index.array);
+        let needs_parens = Self::expr_needs_postfix_parens(&index.array);
         if needs_parens { self.output.write("("); }
         self.format_expr(&index.array);
         if needs_parens { self.output.write(")"); }
@@ -1554,10 +1406,13 @@ impl<'a> FormatVisitor<'a> {
             self.output.write("[");
             self.format_nav_path(&fe.paths[0]);
             self.output.write("]");
-        } else if fe.paths.len() == 1 {
-            // Explicit double-bracket spelling: arr[[path]]
+        } else if fe.double_bracket {
+            // Explicit double-bracket spelling: arr[[path]], arr[[p1, p2]]
             self.output.write("[[");
-            self.format_nav_path(&fe.paths[0]);
+            for (i, path) in fe.paths.iter().enumerate() {
+                if i > 0 { self.output.write(", "); }
+                self.format_nav_path(path);
+            }
             self.output.write("]]");
         } else {
             // Multi-path flat extract: arr[p1 ; p2 ; p3]
@@ -1605,8 +1460,12 @@ impl<'a> FormatVisitor<'a> {
         // that marks an argument at all (REFERENCE.md L36, L43).
         let estimated_len =
             self.estimate_args_length(&call.arguments) + call.out_args.len() * 2;
-        let should_break =
-            !self.no_wrap && self.output.would_exceed_line_length(estimated_len + 1);
+        let should_break = !self.no_wrap
+            && (self.output.would_exceed_line_length(estimated_len + 1)
+                || self.comments.opens(
+                    &zymbol_span::Span::new(call.callable.span().end, call.span.end, call.span.file_id),
+                    call.arguments.iter(),
+                ));
 
         if should_break && !call.arguments.is_empty() {
             // Multi-line arguments
@@ -1667,18 +1526,13 @@ impl<'a> FormatVisitor<'a> {
         self.last_src_line = self.last_src_line.max(match_expr.scrutinee.span().end.line);
 
         for case in &match_expr.cases {
-            self.flush_comments_before(case.span.start.line);
             if self.blank_gap_before(case.span.start.line) {
                 self.output.newline();
             }
             self.format_match_case(case);
             self.last_src_line = case.span.end.line;
-            self.emit_trailing_comments(case.span.end.line);
             self.output.newline();
         }
-
-        // Comments between the last arm and the closing }
-        self.flush_comments_before(match_expr.span.end.line);
 
         self.output.dedent();
         self.output.close_brace();
@@ -2036,6 +1890,12 @@ impl<'a> FormatVisitor<'a> {
 
     /// Format execute expression
     fn format_execute(&mut self, exec: &ExecuteExpr) {
+        // One token, blanks included: as it was written.
+        let written = self.source.get(exec.span.start.byte_offset as usize..exec.span.end.byte_offset as usize);
+        if let Some(written) = written.filter(|w| w.starts_with("</") && w.ends_with("/>")) {
+            self.output.write(written);
+            return;
+        }
         self.output.write("</");
         if exec.quoted {
             self.output.write("\"");

@@ -7,8 +7,8 @@
 //! corrupted output:
 //!
 //! - **G1 — token equivalence**: the token streams of original and formatted
-//!   source must be identical after dropping trivia (comments, physical
-//!   newlines, semicolons, EOF). Line breaks and `;` are legitimate layout
+//!   source must be identical after dropping trivia (physical newlines,
+//!   semicolons, EOF). Line breaks and `;` are legitimate layout
 //!   changes; everything else is not.
 //! - **G2 — reparse**: the formatted output must parse without errors.
 //! - **G3 — statement shape**: the statement trees of original and formatted
@@ -16,11 +16,12 @@
 //!   closes the G1 blind spot opened by skipping newline/semicolon tokens
 //!   (e.g. a juxtaposition concatenation split across lines parses as two
 //!   statements with the same token stream).
+//! - **G4 — comments**: each one is there, and between the same two tokens.
 
 use std::mem::{discriminant, Discriminant};
 
 use zymbol_ast::{Block, Program, Statement};
-use zymbol_lexer::{Lexer, TokenKind};
+use zymbol_lexer::{Lexer, Token, TokenKind};
 use zymbol_parser::Parser;
 use zymbol_span::FileId;
 
@@ -33,19 +34,15 @@ pub fn verify(
     original_program: &Program,
     formatted: &str,
 ) -> Result<(), String> {
-    // G1 — token equivalence (G4: comment counts must also survive)
-    let (orig_tokens, orig_comments) = significant_tokens(original_src)
+    // G1 — the same tokens, and G4 — the same comments, each between the same two
+    let original = pieces(original_src)
         .map_err(|e| format!("internal: original source stopped lexing: {e}"))?;
-    let (fmt_tokens, fmt_comments) = significant_tokens(formatted)
+    let result = pieces(formatted)
         .map_err(|e| format!("formatted output no longer lexes: {e}"))?;
-
-    if orig_comments != fmt_comments {
-        return Err(format!(
-            "comment count changed: source has {orig_comments} comments, formatted output has \
-             {fmt_comments} (file left unchanged)"
-        ));
-    }
-
+    let code = |all: &[Piece]| -> Vec<TokenKind> {
+        all.iter().filter_map(|p| if let Piece::Code(k) = p { Some(k.clone()) } else { None }).collect()
+    };
+    let (orig_tokens, fmt_tokens) = (code(&original), code(&result));
     if orig_tokens != fmt_tokens {
         let idx = orig_tokens
             .iter()
@@ -57,6 +54,16 @@ pub fn verify(
         return Err(format!(
             "token stream changed at token #{idx}: source has {expected:?}, formatted output has {got:?} \
              (the file uses syntax the formatter cannot yet reprint faithfully; file left unchanged)"
+        ));
+    }
+    if original != result {
+        let moved = original.iter().zip(&result).find(|(a, b)| a != b).map(|(a, b)| match (a, b) {
+            (Piece::Comment(c), _) | (_, Piece::Comment(c)) => c.as_str(),
+            _ => "",
+        });
+        return Err(format!(
+            "a comment moved or changed: {:?} (file left unchanged)",
+            moved.unwrap_or_default()
         ));
     }
 
@@ -88,90 +95,71 @@ pub fn verify(
     Ok(())
 }
 
-/// Lex `src` and return its token kinds minus trivia, plus the comment count.
+/// What the formatter keeps, in order.
+#[derive(PartialEq)]
+enum Piece {
+    Code(TokenKind),
+    /// Without the margin of its lines, which is layout (§9.3).
+    Comment(String),
+}
+
+/// Lex `src` into what must survive.
 ///
 /// Note: `TokenKind::Newline` is the *semantic* `¶` token (physical line
 /// breaks never become tokens), so it must NOT be filtered — dropping a `¶`
-/// changes program output. Only comments, `;` separators and EOF are layout,
-/// and comments are counted separately so G4 can verify none were lost.
-fn significant_tokens(src: &str) -> Result<(Vec<TokenKind>, usize), String> {
+/// changes program output. Only `;` separators and EOF are layout.
+fn pieces(src: &str) -> Result<Vec<Piece>, String> {
     let lexer = Lexer::new(src, FileId(0));
     let (tokens, errors) = lexer.tokenize();
     if !errors.is_empty() {
         return Err(errors[0].message.clone());
     }
-    let mut comment_count = 0usize;
-    let significant = tokens
+    let comment = |mark: &str, text: &str| {
+        Piece::Comment(mark.to_string() + &text.split('\n').map(str::trim_start).collect::<Vec<_>>().join("\n"))
+    };
+    Ok(tokens
         .into_iter()
-        .map(|t| t.kind)
-        .filter(|k| {
-            if matches!(k, TokenKind::LineComment(_) | TokenKind::BlockComment(_)) {
-                comment_count += 1;
-                return false;
-            }
-            !matches!(k, TokenKind::Semicolon | TokenKind::Eof)
+        .filter(|t| !matches!(t.kind, TokenKind::Semicolon | TokenKind::Eof))
+        .map(|t| match t.kind {
+            TokenKind::LineComment(c) => comment("//", &c),
+            TokenKind::BlockComment(c) => comment("/*", &c),
+            code => Piece::Code(code),
         })
-        .collect();
-    Ok((significant, comment_count))
+        .collect())
 }
 
-/// Put back every name the way the source spells it.
+/// Write every token the way the source spells it.
 ///
-/// A name is known by its NFC (D-20), and the AST the formatter prints from
-/// holds that form, so a name the source spells decomposed — `и` + U+0306 for
-/// `й` — would come out composed. The two spell one name and the program is
-/// the same either way, but the formatter does not rewrite what was written
-/// (the rule L47 set for literals, decided again for names on 2026-11-23).
+/// A token carries its value, and several spellings share one: a name is known
+/// by its NFC (D-20), so `й` written as `и` + U+0306 comes out of the AST
+/// composed, and the `२` of `#.२|x|` comes out `2`. The program is the same
+/// either way, but the formatter does not rewrite what was written (the rule L47
+/// set for literals, decided again for names on 2026-11-23).
 ///
-/// Run after `verify`, so the two token streams are known to be equal: the
-/// significant tokens pair up one to one, and each name token whose text in the
-/// output differs from its text in the source gets the source's back. Nothing
-/// else is touched, and a source with nothing at or above U+0300 has nothing
-/// to put back.
-pub(crate) fn restore_spellings(original_src: &str, formatted: String) -> String {
-    if original_src.chars().all(|c| (c as u32) < 0x300) {
-        return formatted;
-    }
-    let names = |src: &str| -> Vec<(usize, usize)> {
-        let (tokens, _) = Lexer::new(src, FileId(0)).tokenize();
-        tokens
-            .into_iter()
-            .filter(|t| {
-                !matches!(
-                    t.kind,
-                    TokenKind::LineComment(_) | TokenKind::BlockComment(_) | TokenKind::Semicolon | TokenKind::Eof
-                )
-            })
-            .map(|t| {
-                let named = matches!(
-                    t.kind,
-                    TokenKind::Ident(_)
-                        | TokenKind::HotIdent(_)
-                        | TokenKind::PreHotIdent(_)
-                        | TokenKind::AtLabel(_)
-                        | TokenKind::AtColonLabel(_)
-                        | TokenKind::AtColonLabelBreak(_)
-                        | TokenKind::AtColonLabelContinue(_)
-                );
-                if named { (t.span.start.byte_offset as usize, t.span.end.byte_offset as usize) } else { (0, 0) }
-            })
-            .collect()
+/// `formatted` has no comments yet. Its tokens pair up one to one with the
+/// source's; when they do not, `verify` says so afterwards.
+pub(crate) fn restore_spellings(source: &str, tokens: &[Token], formatted: String) -> String {
+    let code = |t: &&Token| {
+        !matches!(
+            t.kind,
+            TokenKind::LineComment(_) | TokenKind::BlockComment(_) | TokenKind::Semicolon | TokenKind::Eof
+        )
     };
-    let (from, to) = (names(original_src), names(&formatted));
-    if from.len() != to.len() {
+    let (printed, _) = Lexer::new(&formatted, FileId(0)).tokenize();
+    if tokens.iter().filter(code).count() != printed.iter().filter(code).count() {
         return formatted;
     }
     let mut out = String::with_capacity(formatted.len());
     let mut at = 0;
-    for (&(a, b), &(c, d)) in from.iter().zip(&to) {
-        if a == b || c < at {
-            continue;
-        }
-        let (written, printed) = (&original_src[a..b], &formatted[c..d]);
-        if written != printed {
-            out.push_str(&formatted[at..c]);
-            out.push_str(written);
-            at = d;
+    for (a, b) in tokens.iter().filter(code).zip(printed.iter().filter(code)) {
+        let (from, to) = (b.span.start.byte_offset as usize, b.span.end.byte_offset as usize);
+        let written = source.get(a.span.start.byte_offset as usize..a.span.end.byte_offset as usize);
+        if let (Some(written), Some(now)) = (written, formatted.get(from..to)) {
+            if a.kind == b.kind && written != now && from >= at {
+                out.push_str(&formatted[at..from]);
+                out.push_str(written);
+                at = to;
+            }
         }
     }
     out.push_str(&formatted[at..]);
