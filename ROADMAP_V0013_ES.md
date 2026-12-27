@@ -145,7 +145,7 @@ cuatro.
 - Un servidor propio, sin dependencias, probado con un cliente de sockets (`cli_web.rs`): 400, 408, 413, 431, 501, 503 y
   505 los contesta él y el programa no se entera.
 - Dos defectos de la v0.0.12 salieron al compartir el código de `std/net`: GLB-166 y GLB-167.
-- **Windows y macOS sin comprobar** hasta que corran sus puertas.
+- **Windows y macOS, comprobados el 2026-12-26** (`platforms.yml`): en Windows se perdía la última respuesta (GLB-173), corregido.
 
 ### 6. Las cuatro ideas aplazadas de la v0.0.12 — HECHO el 2026-12-25
 
@@ -163,7 +163,8 @@ cuatro.
 - **La premisa AGT-4: hecha** el 2026-12-26, con el sí del autor. Ya nombra `std/proc` y `std/web`.
 - **Los manuales de la web** son un paso del lanzamiento, como en cada versión. Los 51 se adelantaron el 2026-12-26 y
   están en la rama: al cerrar hay que repasarlos contra lo que haya cambiado desde ese día y ponerles la fecha de salida.
-- **`std/proc` y `std/web` en Windows y macOS**: compilan, y no se han ejecutado.
+- **`std/proc` y `std/web` en Windows y macOS: hecho** el 2026-12-26. Todas las pruebas de Rust corren allí en cada subida que
+  toca los motores (`platforms.yml`).
 - **`std/proc`, fase 2**: otro programa en un terminal (`zymbol-design/PROCESSES.md`). No está previsto en este plan.
 
 ---
