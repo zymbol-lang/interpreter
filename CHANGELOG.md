@@ -11,7 +11,8 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 
 **What can break a program from v0.0.12**: `/` between two Ints gives a Float, and `/!` is the
 integer division; `#.N` and `#!N` read the digits as written; an error in `:>` no longer replaces
-the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `##Range`.
+the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `##Range`; an output argument is
+marked `<~` also when the function comes through a layer that re-exports it.
 `IMPL_V0013.md` has the table with the form that replaces each one.
 
 ### Added
@@ -60,6 +61,9 @@ the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `
   between (GLB-177); formats `x#?[1]`, `m[[1, 2]]` and `s = 1 + 2 3 * 4`, which it refused
   (GLB-178); and keeps the digits of `#.२|x|`, a line break written in the text of a `<<`, the blanks
   of `</ a.zy   b />` and the byte order mark.
+- **The mark `<~` was refused on a function that comes through a layer that re-exports it**, and nothing
+  was said when it was missing. It is required there too now, as at any other call, in every engine;
+  and the browser counts the arguments of such a function, which it did not (GLB-180).
 - On Windows, `--timeout` wrote the "SUCCESS: …" of `taskkill` among the program's output when a
   `<\ \>` was running (GLB-175).
 - `t$+ x` on a text copied the whole text every time in the register VM (ZYVM-035).

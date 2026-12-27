@@ -22,6 +22,7 @@
 | `9007199254740991 + 1` is `##Range` | `9007199254740992`: an Int goes to ±(2⁶³ − 1) | a program that used the old limit as its own compares with it |
 | a JSON integer past 2⁵³ is a rounded Float; a `BIGINT` past it, a String | both are an Int, exact | — |
 | `1250000000000003.25` prints `…3.3` in the Rust engines | `…3.2`, as in Python and the browser | — |
+| `capa::f(x)`, where `capa` re-exports `f(n<~)`, passes without a mark | it is asked for, as in a direct call (GLB-180) | `capa::f(x<~)` |
 
 ## What landed
 

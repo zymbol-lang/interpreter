@@ -80,7 +80,7 @@ pub struct ModuleTables {
     parsed: HashMap<PathBuf, Option<std::rc::Rc<Program>>>,
     arities: Memo<ModuleArities>,
     exports: Memo<ModuleExports>,
-    out_slots: HashMap<PathBuf, Option<ModuleOutSlots>>,
+    out_slots: Memo<ModuleOutSlots>,
 }
 
 impl ModuleTables {
@@ -134,15 +134,7 @@ impl ModuleTables {
                 continue;
             }
             let Some(path) = import.path.resolve_from(base_dir) else { continue };
-            let slots = match self.out_slots.get(&path) {
-                Some(known) => known.clone(),
-                None => {
-                    let slots = out_slots_of_file(&path, self);
-                    self.out_slots.insert(path.clone(), slots.clone());
-                    slots
-                }
-            };
-            let Some(slots) = slots else { continue };
+            let Some(slots) = out_slots_of_file(&path, 0, self) else { continue };
             if !slots.is_empty() {
                 table.insert(import.alias.clone(), slots);
             }
@@ -419,7 +411,20 @@ pub fn module_out_slots(imports: &[ImportStmt], base_dir: &Path) -> AliasOutSlot
 }
 
 /// The exported functions of one module file that take output parameters.
-fn out_slots_of_file(path: &Path, tables: &mut ModuleTables) -> Option<ModuleOutSlots> {
+fn out_slots_of_file(path: &Path, depth: usize, tables: &mut ModuleTables) -> Option<ModuleOutSlots> {
+    let key = (path.to_path_buf(), depth);
+    if let Some(known) = tables.out_slots.get(&key) {
+        return known.clone();
+    }
+    let slots = out_slots_of_file_uncached(path, depth, tables);
+    tables.out_slots.insert(key, slots.clone());
+    slots
+}
+
+fn out_slots_of_file_uncached(path: &Path, depth: usize, tables: &mut ModuleTables) -> Option<ModuleOutSlots> {
+    if depth > MAX_REEXPORT_DEPTH {
+        return None;
+    }
     let program = tables.program(path)?;
     let module_decl = program.module_decl.as_ref()?;
     let export_block = module_decl.export_block.as_ref()?;
@@ -441,15 +446,29 @@ fn out_slots_of_file(path: &Path, tables: &mut ModuleTables) -> Option<ModuleOut
         })
         .collect();
 
+    let module_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut out = ModuleOutSlots::new();
     for item in &export_block.items {
-        if let ExportItem::Own { name, rename, .. } = item {
-            if let Some(slots) = declared.get(name.as_str()) {
-                if !slots.is_empty() {
-                    let public = rename.clone().unwrap_or_else(|| name.clone());
-                    out.insert(public, slots.clone());
-                }
+        let (public, slots) = match item {
+            ExportItem::Own { name, rename, .. } => {
+                (rename.as_ref().unwrap_or(name), declared.get(name.as_str()).cloned())
             }
+            // The signature is the one of the module it came from. Until v0.0.13
+            // these were left out, and a mark on `capa::f(x<~)` was refused as if
+            // `f` declared no output parameter (GLB-180).
+            ExportItem::ReExport { module_alias, item_name, rename, .. } => {
+                let slots = program
+                    .imports
+                    .iter()
+                    .find(|i| &i.alias == module_alias && !i.path.is_stdlib())
+                    .and_then(|i| i.path.resolve_from(module_dir))
+                    .and_then(|source| out_slots_of_file(&source, depth + 1, tables))
+                    .and_then(|known| known.get(item_name.as_str()).cloned());
+                (rename.as_ref().unwrap_or(item_name), slots)
+            }
+        };
+        if let Some(slots) = slots.filter(|s| !s.is_empty()) {
+            out.insert(public.clone(), slots);
         }
     }
     Some(out)
@@ -616,6 +635,19 @@ mod tests {
                 .and_then(|m| m.function("width"))
                 .map(|f| &f.arity)
         );
+    }
+
+    #[test]
+    fn output_parameters_go_through_a_re_export() {
+        let dir = TempDir::new("reexport-outs");
+        write(&dir.0, "base.zy", "# base {\n    #> { f, g }\n    f(a, b<~) { b = a }\n    g(a) { <~ a }\n}\n");
+        write(&dir.0, "capa.zy", "# capa {\n    #> {\n        b::f => efe\n        b::g\n    }\n    <# ./base => b\n}\n");
+        write(&dir.0, "otra.zy", "# otra {\n    #> { c::efe => effe }\n    <# ./capa => c\n}\n");
+
+        let table = module_out_slots(&imports_of("<# ./otra => o\n<# ./capa => c\n"), &dir.0);
+        assert_eq!(table["o"].get("effe"), Some(&vec![1]));
+        assert_eq!(table["c"].get("efe"), Some(&vec![1]));
+        assert_eq!(table["c"].get("g"), None);
     }
 
     #[test]
