@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SERVICE: &str = r#"<# std/web => w
 port = w::listen("api", "127.0.0.1", 0)
@@ -261,7 +261,7 @@ fn a_full_house_is_told_so() {
         assert_eq!(status(&everything(last)), "200");
         drop(held);
         // They leave in their own time.
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         while status(&s.ask(request("GET", "/echo", "\r\n"))) != "200" {
             assert!(start.elapsed() < Duration::from_secs(10), "the connections were not given back");
             std::thread::sleep(Duration::from_millis(20));

@@ -5101,6 +5101,13 @@ not HTTP or says two things at once (400), a body of more than 16 MiB (413) or t
 not fit in memory (503), headers of more than 16 KiB (431), one that does not finish coming
 (408) and, with 100,000 connections open or as many as the system lets the process have, the next one (503).
 
+**On a small board, keep the program off the CPU that serves the network.** Some boards give
+every interrupt of the network to one CPU: `/proc/interrupts` tells which. The program is one
+thread, and when Linux puts it on that same CPU each holds up the other. On a Raspberry Pi 4
+it is CPU 0, and `taskset -c 1-3 zymbol run service.zy` took a small service, with 64
+connections asking at once, from 39,000 requests a second to 120,000 (2026-12-28). It is for
+whoever runs the machine to say, so Zymbol does not choose a CPU by itself.
+
 > **What comes in is somebody else's.** `path` may be `/../../etc/passwd`: a program that
 > opens files by the path it is given has to look at it first. And what goes into a
 > `std/db` statement goes as a parameter, never joined to it.
