@@ -60,7 +60,7 @@ Y cinco al escribir `WEB_SERVICES.md`, que las razona:
 |---|---|---|---|
 | D-20 | ¿Qué es una petición? | Un diccionario: `id`, `method`, `path` y `query` ya leídos, `headers` en minúsculas, `body`, `target` tal como vino y `client` | Un tipo nuevo; un Array de pares para las cabeceras |
 | D-21 | ¿El cuerpo es texto o bytes? | **Texto**, y `body_bytes` y `reply_bytes` para los bytes, como `std/io`. Si no es UTF-8, un `##IO` en su lugar | Siempre bytes: funcionaría con `cliente` y fallaría con `café` sin decirlo |
-| D-22 | ¿Qué límites tiene el servidor? | 16 MiB de cuerpo, 16 KiB de cabeceras, 256 conexiones, 10 s para las cabeceras. Escrito aquí, sin dependencias | Una biblioteca que decida por su cuenta qué deja pasar |
+| D-22 | ¿Qué límites tiene el servidor? | 16 MiB de cuerpo, 16 KiB de cabeceras, 100 000 conexiones, o las que permitan los descriptores del sistema (eran 256 hasta el 2026-12-28), 10 s para las cabeceras. El protocolo, escrito aquí; `mio` sólo dice qué conexión tiene algo | Una biblioteca que decida por su cuenta qué deja pasar |
 | D-23 | ¿Qué es un error? | De fuera, `##Network` suave. Un cliente que se va no lo es. Una cabecera con un salto de línea, `##Range` | |
 | D-24 | ¿Cuándo falla `net::request`? | Sólo si nadie contesta: un 404 es una respuesta, con su cuerpo | Que un 4xx sea un error, como en `get` |
 

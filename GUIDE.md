@@ -5099,7 +5099,7 @@ time, so what one takes is what the others wait.
 **What is not a request never reaches the program.** The server answers by itself what is
 not HTTP or says two things at once (400), a body of more than 16 MiB (413) or that does
 not fit in memory (503), headers of more than 16 KiB (431), one that does not finish coming
-(408) and the connection after the 256th (503).
+(408) and, with 100,000 connections open or as many as the system lets the process have, the next one (503).
 
 > **What comes in is somebody else's.** `path` may be `/../../etc/passwd`: a program that
 > opens files by the path it is given has to look at it first. And what goes into a

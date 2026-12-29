@@ -45,9 +45,22 @@ struct Service {
 
 impl Service {
     fn start(engine: &str) -> Service {
+        Service::with(engine, "ulimit -S -n 256")
+    }
+    /// With the descriptors that `limits` leaves it.
+    fn with(engine: &str, limits: &str) -> Service {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("s.zy"), SERVICE).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zymbol"))
+        // `start` gives it the fewest a system does (macOS): the server makes room
+        // for its connections by itself.
+        let mut command = if cfg!(unix) {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", &format!("{limits} && exec \"$0\" \"$@\""), env!("CARGO_BIN_EXE_zymbol")]);
+            sh
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_zymbol"))
+        };
+        let mut child = command
             .current_dir(dir.path())
             .args(["run", engine, "--timeout", "60", "s.zy"])
             .stdin(Stdio::null())
@@ -219,21 +232,77 @@ fn what_is_not_a_request_never_reaches_the_program() {
     });
 }
 
+/// Thousands of connections that ask for nothing, and each is answered when it does.
 #[test]
-fn a_full_house_is_told_so_and_a_client_that_leaves_is_no_error() {
+fn two_thousand_connections_at_once() {
+    // This client holds as many as the server.
+    zymbol_common::web::make_room(1);
     each(|s| {
-        let held: Vec<_> = (0..256).map(|_| s.connect()).collect();
+        let mut held: Vec<_> = (0..2000).map(|_| s.connect()).collect();
+        for c in &mut held {
+            c.write_all(request("GET", "/echo", "\r\n").as_bytes()).unwrap();
+        }
+        assert!(held.iter_mut().all(|c| status(&everything(c)) == "200"));
+    });
+}
+
+/// With 512 descriptors and no way to more, 256 are for connections.
+#[cfg(unix)]
+#[test]
+fn a_full_house_is_told_so() {
+    for engine in ["--vm", "--tw"] {
+        let s = Service::with(engine, "ulimit -n 512");
+        let mut held: Vec<_> = (0..256).map(|_| s.connect()).collect();
         let a = s.ask(request("GET", "/echo", "\r\n"));
-        assert_eq!(status(&a), "503", "{a}");
+        assert_eq!(status(&a), "503", "{engine}: {a}");
+        // The last that came in is answered as any other.
+        let last = held.last_mut().unwrap();
+        last.write_all(request("GET", "/echo", "\r\n").as_bytes()).unwrap();
+        assert_eq!(status(&everything(last)), "200");
         drop(held);
-        // They leave in their own time; and one more asks and does not wait.
+        // They leave in their own time.
         let start = Instant::now();
         while status(&s.ask(request("GET", "/echo", "\r\n"))) != "200" {
             assert!(start.elapsed() < Duration::from_secs(10), "the connections were not given back");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[test]
+fn a_client_that_leaves_is_no_error() {
+    each(|s| {
         s.connect().write_all(request("GET", "/echo", "\r\n").as_bytes()).unwrap();
         assert_eq!(status(&s.ask(request("GET", "/echo", "\r\n"))), "200");
+    });
+}
+
+/// A request that comes byte by byte, two in one go, and an answer that is waited
+/// for with `Expect`.
+#[test]
+fn a_request_comes_in_any_pieces() {
+    each(|s| {
+        let mut c = s.connect();
+        c.set_nodelay(true).unwrap();
+        let stays = |r: String| r.replace("Connection: close\r\n", "");
+        let pieces = "Transfer-Encoding: chunked\r\n\r\n2;x=1\r\nab\r\n1\r\nc\r\n0\r\nT: 1\r\n\r\n";
+        for b in stays(request("POST", "/echo", pieces)).bytes() {
+            c.write_all(&[b]).unwrap();
+        }
+        let two = stays(request("GET", "/echo", "\r\n"));
+        c.write_all(format!("{two}{}", request("GET", "/json", "\r\n")).as_bytes()).unwrap();
+        let a = everything(&mut c);
+        assert_eq!(a.matches("HTTP/1.1 20").count(), 3, "{a}");
+        assert!(a.contains("abc") && a.ends_with("[1]"), "{a}");
+
+        let mut c = s.connect();
+        c.write_all(request("POST", "/echo", "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut first = [0u8; 25];
+        c.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"HTTP/1.1 100 Continue\r\n\r\n");
+        c.write_all(b"ab").unwrap();
+        assert_eq!(status(&everything(&mut c)), "200");
     });
 }
 

@@ -3591,6 +3591,7 @@ dependencies = [
  "foldhash",
  "indexmap",
  "libc",
+ "mio",
  "unicode-segmentation",
  "unicode-width",
  "ureq",

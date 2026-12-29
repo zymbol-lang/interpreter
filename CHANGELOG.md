@@ -27,8 +27,8 @@ marked `<~` also when the function comes through a layer that re-exports it.
   effect `shell`. Not in the browser (D-32 of v0.0.12; `zymbol-design/PROCESSES.md`).
 - **`std/web`**, a web service: `listen`, `next` with a limit of time, `reply`, `reply_json`,
   `reply_bytes`, `body_bytes` and `close`. The program asks for each request and answers it; what is
-  not a request the server answers by itself. The effect `net`; not in the browser (D-04, D-12, D-13,
-  D-20 to D-23; `zymbol-design/WEB_SERVICES.md`).
+  not a request the server answers by itself, with up to 100,000 connections open. The effect `net`; not
+  in the browser (D-04, D-12, D-13, D-20 to D-23; `zymbol-design/WEB_SERVICES.md`).
 - **`net::request`** and **`net::request_bytes`**: any method, and any answer with its status, its
   headers and its body, in every engine (D-05, D-24).
 

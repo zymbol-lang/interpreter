@@ -15,6 +15,10 @@ unicode-width.workspace = true
 ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
+# `std/web`: which of thousands of sockets has something. `crossterm` brings it already.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+mio = { version = "1", features = ["os-poll", "net"] }
+
 # `--timeout` ends a command's process group with kill(2), not /usr/bin/kill (GLB-150).
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

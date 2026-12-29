@@ -95,13 +95,22 @@ and `web/tests/test_vm_size.mjs` fails before the limit.
 
 ### `std/web` and `net::request` (D-04, D-05, D-12, D-13, D-20 to D-24; 2026-12-25)
 
-- **`zymbol_common::web`** is the server, over the sockets of the standard library and with no dependency: one thread
-  listens, one for each connection reads a request whole and writes its answer, and the program takes them one by one.
+- **`zymbol_common::web`** is the server: up to eight threads have the connections, read each request whole and write its
+  answer, and the program takes them one by one. The protocol is written here; `mio` says which socket has something.
 - **Strict where HTTP lets a reader guess**: two lengths, a length and `chunked`, a folded header or a bare `\n` are a 400,
   so that a proxy in front never sees other requests in the same bytes.
 - **The memory of what arrives is the server's to answer for** (D-12). A body is admitted before it is read, with what
   the others were promised, and the connections' threads raise no `##Memory` in the program. The first version did:
   the clients got their 503 and the program was stopped all the same.
+- **From 256 connections to 100,000, and close to three times as fast** (2026-12-28). Until then each connection had a thread. Raising
+  the number alone made it slower, because every answer woke every connection that waited; and with only its own woken,
+  more than half of the program's time was the system call that woke it. Now a worker is woken only if it sleeps, the
+  program takes the waiting requests all at once, and the queue of who is coming in is 4096 and not 128.
+- **What this machine gives** (Ryzen 7 4800H; the server on 4 of its 8 cores and a client in Rust on the other 4; the least
+  answer, 1000 connections asking without pause), in requests a second: Rust (tokio, 8 threads) 399,000; Python (uvloop, 8
+  processes) 394,000; `std/web` 330,000, from 117,000 with a thread for each connection; one thread of Rust, 81,000; one
+  process of Python, 72,000; Julia (`Sockets`), 33,000 to 38,000. The program's own thread spends 2.5 µs on each request:
+  what is left is the system's. With 60,000 connections held it answers the same, at 0.7 KiB of memory each.
 - **`zymbol_common::native`** is what a module written once takes and gives. `std/net` moved there: both Rust engines had a
   copy of it, and the host of the VM now has one function, a request and its answer.
 - **Found on the way**: GLB-166 and GLB-167, both in v0.0.12.
