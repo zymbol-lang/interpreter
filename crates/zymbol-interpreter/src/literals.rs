@@ -69,7 +69,7 @@ impl<W: Write> Interpreter<W> {
                     // `var_name` alone evaluates to (GLB-018 H: `{f}` printed
                     // itself here while `>> f` printed <funct/1>).
                     let maybe_value = self.get_variable(&var_name).cloned()
-                        .or_else(|| self.functions.get(&var_name)
+                        .or_else(|| self.functions.borrow().get(&var_name)
                             .map(|def| Value::function(self.func_def_to_value(def))));
                     if let Some(value) = maybe_value {
                         if !result.is_empty() {
@@ -90,9 +90,16 @@ impl<W: Write> Interpreter<W> {
                                 span: *span,
                             });
                         }
-                        result.push('{');
-                        result.push_str(&var_name);
-                        result.push('}');
+                        // The analyzer refuses a name nothing defines, so this
+                        // one has no value YET — a `°x` whose loop has not run.
+                        // What `x` alone says; it printed `{x}` (GLB-189).
+                        return Err(RuntimeError::Generic {
+                            message: format!(
+                                "'{0}' is undefined — did you mean '{0}°' (hot definition)?",
+                                var_name
+                            ),
+                            span: *span,
+                        });
                     }
                     i = end + 1;
                 } else {

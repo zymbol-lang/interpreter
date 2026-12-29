@@ -58,15 +58,18 @@ impl<W: Write> Interpreter<W> {
         let string_value = self.eval_expr(&op.string)?;
         let pattern_value = self.eval_expr(&op.pattern)?;
         let replacement_value = self.eval_expr(&op.replacement)?;
+        // All four before any is asked what it is, as in every operation.
+        let count_value = op.count.as_ref().map(|c| self.eval_expr(c)).transpose()?;
 
         // Extract string
         let string = match string_value {
             Value::String(ref s) => s.clone(),
             _ => {
-                return Err(RuntimeError::Generic {
-                    message: format!("$~~ requires a string, got {}", string_value.type_label()),
-                    span: op.span,
-                })
+                return Err(RuntimeError::kinded(
+                    "Type",
+                    format!("$~~ requires a string, got {}", string_value.type_label()),
+                    op.span,
+                ))
             }
         };
 
@@ -83,8 +86,7 @@ impl<W: Write> Interpreter<W> {
         };
 
         // Extract optional count
-        let max_replacements = if let Some(count_expr) = &op.count {
-            let count_value = self.eval_expr(count_expr)?;
+        let max_replacements = if let Some(count_value) = count_value {
             match count_value {
                 Value::Int(n) if n < 0 => {
                     return Err(RuntimeError::kinded(
@@ -161,11 +163,16 @@ impl<W: Write> Interpreter<W> {
                 }
                 Ok(Value::Array(arr))
             }
-            other => Err(RuntimeError::kinded(
-                "Type",
-                format!("$++ requires a string or array as base, got {}", other.type_label()),
-                op.span,
-            )),
+            other => {
+                for item in &op.items {
+                    self.eval_expr(item)?;
+                }
+                Err(RuntimeError::kinded(
+                    "Type",
+                    format!("$++ requires a string or array as base, got {}", other.type_label()),
+                    op.span,
+                ))
+            }
         }
     }
 

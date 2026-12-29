@@ -27,18 +27,36 @@ impl Parser {
 
     /// Parse pipe expression: expr |> func(_)
     pub(crate) fn parse_pipe(&mut self) -> Result<Expr, Diagnostic> {
-        let mut left = self.parse_logic_or()?;
+        self.parse_pipe_of(Self::parse_logic_or)
+    }
 
-        // Handle pipe operator: left |> callable(args)
+    /// `operand |> callable |> callable(args)`, where `operand` is what a value
+    /// and an argument may be here: any expression, or — in a match arm — one
+    /// with no bare comparison.
+    fn parse_pipe_of(
+        &mut self,
+        operand: fn(&mut Self) -> Result<Expr, Diagnostic>,
+    ) -> Result<Expr, Diagnostic> {
+        let mut left = operand(self)?;
+
         while matches!(self.peek().kind, TokenKind::PipeOp) {
             self.advance(); // consume |>
 
-            // Parse the callable (identifier, lambda, member access, but NOT function calls)
-            // We need to parse postfix operations like indexing and member access, but NOT function calls
+            // The callable: an identifier, a lambda, a member or an index, but
+            // not a call — its arguments are the pipe's.
+            // Nor a sign or a `!`: what they give is never a function.
+            if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus | TokenKind::Not) {
+                return Err(Diagnostic::error(format!(
+                    "expected expression, found {}", self.peek().kind.quoted()))
+                    .with_span(self.peek().span));
+            }
             let callable = self.parse_postfix_without_calls()?;
 
-            // Implicit first-position pipe: x |> f  ≡  f(x)
-            if !matches!(self.peek().kind, TokenKind::LParen) {
+            // Implicit first-position pipe: x |> f  ≡  f(x). A `(` on the next
+            // line starts a statement, as after any other callable.
+            let has_arguments = matches!(self.peek().kind, TokenKind::LParen)
+                && self.peek().span.start.line == callable.span().end.line;
+            if !has_arguments {
                 let span = left.span().to(&callable.span());
                 left = Expr::Pipe(zymbol_ast::PipeExpr {
                     left: Box::new(left),
@@ -51,30 +69,22 @@ impl Parser {
             }
             self.advance(); // consume (
 
-            // Parse arguments with _ placeholders
             let mut arguments = Vec::new();
-
             if !matches!(self.peek().kind, TokenKind::RParen) {
                 loop {
-                    // Check for _ placeholder
                     if matches!(self.peek().kind, TokenKind::Underscore) {
                         self.advance(); // consume _
                         arguments.push(zymbol_ast::PipeArg::Placeholder);
                     } else {
-                        // Regular expression argument
-                        let arg_expr = self.parse_logic_or()?;
-                        arguments.push(zymbol_ast::PipeArg::Expr(arg_expr));
+                        arguments.push(zymbol_ast::PipeArg::Expr(operand(self)?));
                     }
-
-                    if matches!(self.peek().kind, TokenKind::Comma) {
-                        self.advance(); // consume ,
-                    } else {
+                    if !matches!(self.peek().kind, TokenKind::Comma) {
                         break;
                     }
+                    self.advance(); // consume ,
                 }
             }
 
-            // Expect )
             let rparen_token = self.peek().clone();
             if !matches!(rparen_token.kind, TokenKind::RParen) {
                 return Err(Diagnostic::error("expected ')' after pipe arguments")
@@ -84,8 +94,6 @@ impl Parser {
             self.advance(); // consume )
 
             let span = left.span().to(&rparen_token.span);
-
-            // Create pipe expression
             left = Expr::Pipe(zymbol_ast::PipeExpr {
                 left: Box::new(left),
                 callable: Box::new(callable),
@@ -103,53 +111,7 @@ impl Parser {
     /// at the top level — these would be ambiguous with the next arm's comparison pattern.
     /// Comparison operators are still valid inside parentheses.
     pub(crate) fn parse_match_arm_value(&mut self) -> Result<Expr, Diagnostic> {
-        self.parse_pipe_no_comparison()
-    }
-
-    fn parse_pipe_no_comparison(&mut self) -> Result<Expr, Diagnostic> {
-        let mut left = self.parse_logic_or_no_comparison()?;
-        while matches!(self.peek().kind, TokenKind::PipeOp) {
-            self.advance();
-            let callable = self.parse_postfix_without_calls()?;
-            // Implicit first-position pipe: x |> f  ≡  f(x)
-            if !matches!(self.peek().kind, TokenKind::LParen) {
-                let span = left.span().to(&callable.span());
-                left = Expr::Pipe(zymbol_ast::PipeExpr {
-                    left: Box::new(left),
-                    callable: Box::new(callable),
-                    arguments: vec![zymbol_ast::PipeArg::Placeholder],
-                    implicit: true,
-                    span,
-                });
-                continue;
-            }
-            self.advance();
-            let mut arguments = Vec::new();
-            if !matches!(self.peek().kind, TokenKind::RParen) {
-                loop {
-                    if matches!(self.peek().kind, TokenKind::Underscore) {
-                        self.advance();
-                        arguments.push(zymbol_ast::PipeArg::Placeholder);
-                    } else {
-                        let arg_expr = self.parse_logic_or_no_comparison()?;
-                        arguments.push(zymbol_ast::PipeArg::Expr(arg_expr));
-                    }
-                    if !matches!(self.peek().kind, TokenKind::Comma) { break; }
-                    self.advance();
-                }
-            }
-            let end_paren = self.peek().clone();
-            self.advance(); // consume )
-            let span = left.span().to(&end_paren.span);
-            left = Expr::Pipe(zymbol_ast::PipeExpr {
-                left: Box::new(left),
-                callable: Box::new(callable),
-                arguments,
-                implicit: false,
-                span,
-            });
-        }
-        Ok(left)
+        self.parse_pipe_of(Self::parse_logic_or_no_comparison)
     }
 
     fn parse_logic_or_no_comparison(&mut self) -> Result<Expr, Diagnostic> {
@@ -473,9 +435,9 @@ impl Parser {
 
         loop {
             let token = self.peek().clone();
-            // Stop if next token is on a different source line than the current expression.
+            // Stop if next token is not on the line the current expression ends on.
             // This prevents >>~ items greedily consuming `[`, `.`, `(` from the next line.
-            if token.span.start.line != expr.span().start.line {
+            if token.span.start.line != expr.span().end.line {
                 break;
             }
             match token.kind {
@@ -508,7 +470,8 @@ impl Parser {
                         name.clone()
                     } else {
                         return Err(Diagnostic::error("expected field name after '.'")
-                            .with_span(field_token.span));
+                            .with_span(field_token.span)
+                            .with_help("member access requires a field name: object.field"));
                     };
                     self.advance(); // consume identifier
 
@@ -537,7 +500,7 @@ impl Parser {
                     let mut out_args: Vec<usize> = Vec::new();
                     if !matches!(self.peek().kind, TokenKind::RParen) {
                         loop {
-                            arguments.push(self.parse_expr()?);
+                            arguments.push(self.parse_expr_juxt()?);
                             // `x<~` — the call-site output mark (REFERENCE.md L36)
                             if matches!(self.peek().kind, TokenKind::Return) {
                                 self.advance();

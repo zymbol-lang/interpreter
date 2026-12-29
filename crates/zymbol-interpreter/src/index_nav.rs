@@ -253,7 +253,8 @@ fn descend(
     index_span: zymbol_span::Span,
     op_span: zymbol_span::Span,
 ) -> Result<Value> {
-    if index == 0 {
+    // What holds nothing says so before its position is looked at.
+    if index == 0 && matches!(collection, Value::Array(_) | Value::Tuple(_) | Value::String(_)) {
         return Err(RuntimeError::Generic {
             message: "index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)".to_string(),
             span: index_span,

@@ -25,7 +25,7 @@ pub(crate) struct LoadedModule {
     /// Exported functions only (for external callers via alias::fn)
     pub(crate) functions: HashMap<String, Rc<FunctionDef>>,
     /// ALL module functions: exported + private (for intra-module calls — BUG-01)
-    pub(crate) all_functions: HashMap<String, Rc<FunctionDef>>,
+    pub(crate) all_functions: crate::FunctionTable,
     /// Exported constants/variables (for external access via module.CONSTANT)
     pub(crate) constants: HashMap<String, Value>,
     /// All module variables (for function execution context - includes private variables)
@@ -242,7 +242,7 @@ impl<W: Write> Interpreter<W> {
                             // Mutable module variables (declared with `=`) are private — they
                             // cannot be exported directly and are silently skipped here.
                             // They remain accessible only via exported getter/setter functions.
-                            if let Some(func) = module_interp.functions.get(name) {
+                            if let Some(func) = module_interp.functions.borrow().get(name) {
                                 loaded_module.functions.insert(public_name, func.clone());
                             } else if module_interp.is_const(name) {
                                 if let Some(val) = module_interp.get_variable(name) {
@@ -287,12 +287,12 @@ impl<W: Write> Interpreter<W> {
                 }
             } else {
                 // No export block - export everything
-                loaded_module.functions = module_interp.functions.clone();
+                loaded_module.functions = module_interp.functions.borrow().clone();
                 loaded_module.constants = module_interp.get_all_variables();
             }
         } else {
             // No module declaration - export everything
-            loaded_module.functions = module_interp.functions.clone();
+            loaded_module.functions = module_interp.functions.borrow().clone();
             loaded_module.constants = module_interp.get_all_variables();
         }
 

@@ -260,7 +260,6 @@ impl Parser {
                 TokenKind::Question        // if statement
                 | TokenKind::DoubleQuestion // match statement
                 | TokenKind::At            // loop/break/continue
-                | TokenKind::AtLabel(_)       // labeled loop (legacy)
                 | TokenKind::AtColonLabel(_) // labeled loop
                 | TokenKind::AtTilde       // sleep statement
                 | TokenKind::Input         // input statement

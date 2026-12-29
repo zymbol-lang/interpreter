@@ -17,7 +17,7 @@ use zymbol_ast::{
     InputPrompt, InputCast,
 };
 use zymbol_lexer::StringPart;
-use zymbol_ast::AssignSugar;
+use zymbol_ast::{AssignSugar, HotAnchor, HotNeutral};
 use zymbol_ast::Pattern;
 use zymbol_ast::BasePrefix;
 use zymbol_ast::CastKind;
@@ -28,6 +28,11 @@ use zymbol_common::{BinaryOp, Literal, UnaryOp};
 // Simple static types for type-directed code generation
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// What a TEMPORARY is certain to hold: a literal, a comparison, a `/`, a text put
+/// together. Never what a variable held when it was last written: a loop comes
+/// back with another type, a branch leaves another, and `m = f(x)` has none, so
+/// `m = 1.5  m = f(9007199254740993)` had `m * 1` computed as a Float, and
+/// `m = "ab"  m = f([1, 2])` refused `m$[1..1]` (GLB-194).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaticType {
     Int,
@@ -126,6 +131,8 @@ struct TryCtx {
     /// pending in: a cleanup that fails must not replace that error (D-07).
     cleanup: Option<Reg>,
     finally: Option<std::rc::Rc<zymbol_ast::Block>>,
+    /// The `_err` in view where the `!?` stands, which is the one its `:>` reads.
+    outer_err: Option<Reg>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -244,10 +251,22 @@ struct FunctionCtx {
     /// jumps to its end. A jump written in that `:>` and aimed outside it only
     /// ends the copy: what was already leaving goes on (D-10).
     exit_copies: Vec<(usize, Vec<usize>)>,
+    /// For each `:>` being compiled, the jumps to its end: a `<~` or a `$!!`
+    /// written in it ends it (`leave_finally`).
+    finally_ends: Vec<Vec<usize>>,
+    /// The names that are functions where this body is written.
+    functions_in_view: std::rc::Rc<HashSet<String>>,
     /// Name of this function (for error messages)
     name: String,
-    /// Hot variables (both x° and °x): persist across block scopes, never zeroed by zero_new_vars
-    hot_vars: HashSet<String>,
+    /// The names `°` brought into being that are in scope: they live where
+    /// their mark anchors them, not in the block that wrote it.
+    hot: HashMap<String, HotVar>,
+    /// Of those, the ones known to have a value at this point: every path here
+    /// has passed their first use, or an assignment. Reading any other checks.
+    sure: HashSet<String>,
+    /// Names whose block has ended and whose register is still theirs. Only a
+    /// first use asks: `@ i:1..3 { x = i }  @ i:1..3 { °x += i }` sums from 0.
+    dead: HashSet<String>,
     /// The variables the statement being compiled writes through an output
     /// argument (`f(x<~)`). A read of one of them is pinned — copied to a
     /// temporary where it is evaluated — because a variable's register is read
@@ -270,8 +289,6 @@ struct FunctionCtx {
     /// collection itself: `d.a[1]` leaves `d.a` in one. Same danger, same cure
     /// — see `let_go_of_operands`.
     elem_temps: Vec<Reg>,
-    /// Postfix-hot variables (x° only): scoped to their loop, reset to Unit when loop ends
-    postfix_hot_vars: HashSet<String>,
     /// Source position of every emitted instruction, one entry per instruction.
     src: Vec<SrcPos>,
     /// The statement currently being compiled. `emit` stamps it onto whatever
@@ -301,16 +318,32 @@ struct FunctionCtx {
     collection_temps: HashSet<Reg>,
 }
 
+/// A name brought into being by `°`.
+struct HotVar {
+    /// Holds `##_` until the first use has run — see `Instruction::HotInit`.
+    born: Reg,
+    /// How many loops are open where it lives: 0 is the frame itself.
+    depth: usize,
+}
+
+/// What a block found when it began: see `FunctionCtx::save_scope`.
+struct ScopeMark {
+    names: HashSet<String>,
+    sure: HashSet<String>,
+    dead: HashSet<String>,
+}
+
 impl FunctionCtx {
     fn new(name: impl Into<String>) -> Self {
         Self {
             register_map: HashMap::new(),
-            hot_vars: HashSet::new(),
+            hot: HashMap::new(),
+            sure: HashSet::new(),
+            dead: HashSet::new(),
             pinned: HashSet::new(),
             params: HashSet::new(),
             state_temps: Vec::new(),
             elem_temps: Vec::new(),
-            postfix_hot_vars: HashSet::new(),
             destroyable: HashSet::new(),
             collection_temps: HashSet::new(),
             reg_types: Vec::new(),
@@ -324,8 +357,16 @@ impl FunctionCtx {
             loop_stack: Vec::new(),
             try_stack: Vec::new(),
             exit_copies: Vec::new(),
+            finally_ends: Vec::new(),
+            functions_in_view: Default::default(),
             name: name.into(),
         }
+    }
+
+    /// `name` was a variable of a block that has ended, and is a function: it
+    /// is the function again (GLB-198).
+    fn function_again(&self, name: &str) -> bool {
+        self.dead.contains(name) && self.functions_in_view.contains(name)
     }
 
     fn set_reg_type(&mut self, reg: Reg, ty: StaticType) {
@@ -449,6 +490,7 @@ impl FunctionCtx {
         self.register_map
             .get(name)
             .copied()
+            .filter(|_| !self.function_again(name))
             .ok_or_else(|| CompileError::UndefinedVariable(name.to_string()))
     }
 
@@ -509,50 +551,96 @@ impl FunctionCtx {
         }
     }
 
-    /// Snapshot current variable names for block scoping.
-    fn save_scope(&self) -> std::collections::HashSet<String> {
-        self.register_map.keys().cloned().collect()
-    }
-
-    /// After a loop ends: reset postfix-hot (x°) registers that were created DURING this loop
-    /// to Unit, mirroring the tree-walker's loop-scope lifetime for x°.
-    /// `pre_loop_hot` is the snapshot of hot_vars taken before the loop body was compiled.
-    fn reset_postfix_hot_after_loop(&mut self, pre_loop_hot: &std::collections::HashSet<String>) {
-        let to_reset: Vec<(String, Reg)> = self.postfix_hot_vars
-            .iter()
-            .filter(|name| !pre_loop_hot.contains(*name))
-            .filter_map(|name| self.register_map.get(name).map(|&r| (name.clone(), r)))
-            .collect();
-        for (name, reg) in to_reset {
-            // Through `emit`, so `src` keeps one position per instruction: a bare
-            // push shifted every later position by one (BUG-VMJS-004).
-            self.emit(Instruction::LoadUnit(reg));
-            self.register_map.remove(&name);
-            self.hot_vars.remove(&name);
-            self.postfix_hot_vars.remove(&name);
+    /// What is in scope where a block begins, for `leave_scope`.
+    fn save_scope(&self) -> ScopeMark {
+        ScopeMark {
+            names: self.register_map.keys().cloned().collect(),
+            sure: self.sure.clone(),
+            dead: self.dead.clone(),
         }
     }
 
-    /// After compiling a block: zero out registers for variables newly introduced in that block
-    /// and remove them from the register_map (they're now out of scope).
-    /// Hot variables (both x° and °x) are exempt — they persist across block scopes within a loop.
-    fn zero_new_vars(&mut self, saved: &std::collections::HashSet<String>) {
+    /// The block that began at `mark` has ended, or may not have run: the names
+    /// born in it are gone, and nothing it did to a hot name is known.
+    fn leave_scope(&mut self, mark: ScopeMark) {
+        self.dead = mark.dead;
+        for name in self.register_map.keys() {
+            if !mark.names.contains(name) && !self.hot.contains_key(name) {
+                self.dead.insert(name.clone());
+            }
+        }
+        self.sure = mark.sure;
+    }
+
+    /// `leave_scope`, letting go of what the block's names held.
+    fn zero_new_vars(&mut self, mark: ScopeMark) {
         let new_vars: Vec<(String, Reg)> = self.register_map
             .iter()
-            .filter(|(name, _)| !saved.contains(name.as_str()) && !self.hot_vars.contains(name.as_str()))
+            .filter(|(name, _)| !mark.names.contains(name.as_str()) && !self.hot.contains_key(name.as_str()))
             .map(|(n, &r)| (n.clone(), r))
             .collect();
         for (name, reg) in new_vars {
-            self.emit(Instruction::LoadUnit(reg));  // BUG-VMJS-004, as above
+            self.emit(Instruction::LoadUnit(reg));  // BUG-VMJS-004, as below
             self.register_map.remove(&name);
         }
+        self.leave_scope(mark);
+    }
+
+    /// `name` is a variable here, whatever its register says.
+    fn in_scope(&self, name: &str) -> bool {
+        self.register_map.contains_key(name) && !self.dead.contains(name)
+    }
+
+    /// `name`, marked `°` and not in scope yet, will live `depth` loops deep.
+    fn declare_hot(&mut self, name: &str, depth: usize) -> Result<Reg, CompileError> {
+        self.alloc_reg(name)?;
+        self.dead.remove(name);
+        let born = self.fresh_reg()?;
+        self.hot.insert(name.to_string(), HotVar { born, depth });
+        Ok(born)
+    }
+
+    /// The register that says whether `name` has been born, when it has to be
+    /// asked: `name` is hot and its first use may not have run.
+    fn unborn(&self, name: &str) -> Option<Reg> {
+        if self.sure.contains(name) {
+            return None;
+        }
+        self.hot.get(name).map(|h| h.born)
+    }
+
+    /// `name` has just been given a value.
+    fn wrote(&mut self, name: &str) {
+        self.dead.remove(name);
+        if self.hot.contains_key(name) {
+            self.sure.insert(name.to_string());
+        }
+    }
+
+    /// The loop just popped off `loop_stack` has ended, and with it its names.
+    fn leave_loop(&mut self, mark: ScopeMark) {
+        let depth = self.loop_stack.len() + 1;
+        let mut ended: Vec<String> = self.hot.iter()
+            .filter(|(_, h)| h.depth == depth)
+            .map(|(name, _)| name.clone())
+            .collect();
+        ended.sort();
+        for name in ended {
+            self.hot.remove(&name);
+            if let Some(reg) = self.register_map.remove(&name) {
+                // Through `emit`, so `src` keeps one position per instruction: a
+                // bare push shifted every later position by one (BUG-VMJS-004).
+                self.emit(Instruction::LoadUnit(reg));
+            }
+        }
+        self.leave_scope(mark);
     }
 
     /// Inside a `:>` — at any depth, including a `!?` written inside one.
     ///
     /// BUG-ZYB-011: a `:>` is cleanup and does not decide the return value, so
     /// a `<~` inside one evaluates its expression (for the side effects it may
-    /// have) and then does nothing. Without this the block, emitted inline,
+    /// have) and ends the block. Without this the block, emitted inline,
     /// would return from the function and discard the value the try block was
     /// carrying — and it would do it differently in each engine.
     fn in_finally(&self) -> bool {
@@ -719,6 +807,8 @@ pub struct Compiler {
     /// Local function scope active during module compilation (plain name → FuncIdx).
     /// Allows module functions to call private sibling functions.
     module_scope: HashMap<String, FuncIdx>,
+    /// The names that are functions where the body being compiled is written.
+    functions_in_view: std::rc::Rc<HashSet<String>>,
     /// Module-level mutable variables: name → global var index.
     /// Active during module function compilation so references emit LoadGlobal/StoreGlobal.
     global_var_map: HashMap<String, u16>,
@@ -736,9 +826,6 @@ pub struct Compiler {
     /// Known module aliases (registered via import). Used to distinguish
     /// "private function" errors from "completely unknown" errors at call sites.
     known_module_aliases: HashSet<String>,
-    /// Source of named functions: name → (param_names, body_statements).
-    /// Used to recompile named functions as closures when they capture outer variables.
-    fn_source: HashMap<String, (Vec<String>, Vec<Statement>)>,
     /// Auto-free (v0.0.8): program-wide exclusion set for the program (or
     /// module) currently being compiled — names never freed early. Saved and
     /// restored around module compilation.
@@ -794,11 +881,11 @@ impl Compiler {
             cur_file: 0,
             cur_dir: None,
             module_scope: HashMap::new(),
+            functions_in_view: Default::default(),
             global_var_map: HashMap::new(),
             global_var_inits: Vec::new(),
             file_var_map: HashMap::new(),
             known_module_aliases: HashSet::new(),
-            fn_source: HashMap::new(),
             compiled_modules: HashMap::new(),
             builtin_map: HashMap::new(),
             func_arity: HashMap::new(),
@@ -818,6 +905,10 @@ impl Compiler {
             }
         }
 
+        compiler.functions_in_view = std::rc::Rc::new(program.statements.iter().filter_map(|s| match s {
+            Statement::FunctionDecl(d) => Some(d.name.clone()),
+            _ => None,
+        }).collect());
         // First pass: register function names so forward calls work (Fase 4B)
         // Also register output param info so compile_call can set up writeback.
         for stmt in &program.statements {
@@ -832,11 +923,6 @@ impl Compiler {
                 if out_flags.iter().any(|&b| b) {
                     compiler.output_param_map.insert(idx, out_flags);
                 }
-                // Store body + param names for potential closure recompilation (Gap 3)
-                let param_names: Vec<String> = decl.parameters.iter()
-                    .map(|p| p.name.clone())
-                    .collect();
-                compiler.fn_source.insert(decl.name.clone(), (param_names, decl.body.statements.clone()));
                 // placeholder — will be replaced in second pass
                 compiler.functions.push(Chunk::new(&decl.name));
             }
@@ -897,10 +983,18 @@ impl Compiler {
                 }
             }
             for stmt in &program.statements {
-                if let Statement::Assignment(a) = stmt {
-                    if !reachable.contains(&a.name)
-                        || compiler.global_var_map.contains_key(&a.name)
-                        || compiler.file_var_map.contains_key(&a.name)
+                // A constant that is computed — `K := 5 + 5` — is not a value a
+                // function can hold a copy of, and is read where it is, like a
+                // variable: a constant is global (MEM-1, GLB-195).
+                let name = match stmt {
+                    Statement::Assignment(a) => &a.name,
+                    Statement::ConstDecl(c) if !compiler.global_consts.contains_key(&c.name) => &c.name,
+                    _ => continue,
+                };
+                {
+                    if !reachable.contains(name)
+                        || compiler.global_var_map.contains_key(name)
+                        || compiler.file_var_map.contains_key(name)
                     {
                         continue;
                     }
@@ -908,7 +1002,7 @@ impl Compiler {
                     compiler
                         .global_var_inits
                         .push(zymbol_bytecode::GlobalInit::Unit);
-                    compiler.file_var_map.insert(a.name.clone(), idx);
+                    compiler.file_var_map.insert(name.clone(), idx);
                 }
             }
         }
@@ -939,7 +1033,7 @@ impl Compiler {
             &[],
             &compiler.auto_free_excluded,
         );
-        let mut ctx = FunctionCtx::new("<main>");
+        let mut ctx = compiler.new_ctx("<main>");
         destroyed_names(&program.statements, &mut ctx.destroyable);
         for (i, stmt) in program.statements.iter().enumerate() {
             if !matches!(stmt, Statement::FunctionDecl(_)) {
@@ -1285,6 +1379,8 @@ impl Compiler {
 
         // Activate module_scope so compile_call finds private sibling functions
         let saved_module_scope = std::mem::replace(&mut self.module_scope, local_scope);
+        let saved_in_view = std::mem::replace(&mut self.functions_in_view,
+            std::rc::Rc::new(self.module_scope.keys().cloned().collect()));
 
         // Auto-free (v0.0.8): module function bodies use the module's own
         // exclusion set (its module-level bindings are never freed early).
@@ -1310,6 +1406,7 @@ impl Compiler {
 
         // Restore module_scope, global_consts, and remove this module's global var entries
         self.module_scope = saved_module_scope;
+        self.functions_in_view = saved_in_view;
         self.auto_free_excluded = saved_auto_free_excluded;
         self.global_consts = saved_global_consts;
         for (name, prev) in shadowed_gvars.iter().rev() {
@@ -1392,8 +1489,12 @@ impl Compiler {
         self.known_module_aliases.insert(alias.to_string());
     }
 
+    fn new_ctx(&self, name: &str) -> FunctionCtx {
+        FunctionCtx { functions_in_view: self.functions_in_view.clone(), ..FunctionCtx::new(name) }
+    }
+
     fn compile_function(&mut self, decl: &FunctionDecl) -> Result<Chunk, CompileError> {
-        let mut ctx = FunctionCtx::new(&decl.name);
+        let mut ctx = self.new_ctx(&decl.name);
         destroyed_names(&decl.body.statements, &mut ctx.destroyable);
         // Bind parameters to the first N registers
         for param in &decl.parameters {
@@ -1439,48 +1540,6 @@ impl Compiler {
         Ok(chunk)
     }
 
-    /// Recompile a named function as a closure with captured upvalues.
-    /// Used when a named function is used as a first-class value and its body
-    /// references variables from the enclosing scope.
-    fn compile_named_fn_as_closure(
-        &mut self,
-        original_name: &str,
-        params: Vec<String>,
-        stmts: Vec<Statement>,
-        free_vars: &[String],
-    ) -> Result<FuncIdx, CompileError> {
-        let closure_name = format!("<closure#{}/{}>", self.functions.len(), original_name);
-        let func_idx = self.functions.len() as FuncIdx;
-        self.functions.push(Chunk::new(&closure_name));
-        self.function_index.insert(closure_name.clone(), func_idx);
-
-        let mut closure_ctx = FunctionCtx::new(&closure_name);
-        destroyed_names(&stmts, &mut closure_ctx.destroyable);
-        for param in &params {
-            closure_ctx.alloc_reg(param)?;
-            closure_ctx.params.insert(param.clone());
-        }
-        let num_params = params.len() as u16;
-        // Upvalues occupy registers [num_params..num_params+k)
-        for fv in free_vars {
-            closure_ctx.alloc_reg(fv)?;
-        }
-
-        let prev_in_fn = self.in_function_body;
-        self.in_function_body = true;
-        for stmt in &stmts {
-            self.compile_stmt(stmt, &mut closure_ctx)?;
-        }
-        self.in_function_body = prev_in_fn;
-
-        let unit_reg = closure_ctx.alloc_temp()?;
-        closure_ctx.emit(Instruction::LoadUnit(unit_reg));
-        closure_ctx.emit(Instruction::Return(unit_reg));
-        let chunk = closure_ctx.into_chunk(num_params);
-        self.functions[func_idx as usize] = chunk;
-        Ok(func_idx)
-    }
-
     // ── Statement compilation ───────────────────────────────────────────────
 
     fn compile_stmt(
@@ -1523,23 +1582,10 @@ impl Compiler {
         ctx.cur_src = SrcPos { file: self.cur_file, line: sp.start.line, column: sp.start.column };
         match stmt {
             Statement::Assignment(a) => {
-                // Hot/pre_hot assignment (x° or °x): pre-initialize to neutral element if variable is new
-                // A name that is module state stays module state, hot mark or
-                // not (GLB-119): `n° = n + i` gave the module's `n` a register
-                // of its own, initialised to the neutral element, and the
-                // module's `n` was then overwritten with what that one summed
-                // — 3 where the other two engines answer 16 (ZYVM-020).
-                let module_state = self.global_var_map.contains_key(&a.name)
-                    && !ctx.params.contains(&a.name);
-                if (a.hot || a.pre_hot) && ctx.get_reg(&a.name).is_err() && !module_state {
-                    let neutral_reg = ctx.alloc_reg(&a.name)?;
-                    let neutral = hot_neutral_instr(&a.value, &a.name, neutral_reg);
-                    ctx.emit(neutral);
-                    ctx.hot_vars.insert(a.name.clone());
-                    if a.hot {
-                        // Postfix (x°) scopes to its loop; tracked separately for reset on loop exit
-                        ctx.postfix_hot_vars.insert(a.name.clone());
-                    }
+                // `°`, on either side: the name gets the neutral of its
+                // operation the first time this runs.
+                if let Some(anchor) = a.anchor {
+                    self.compile_first_use(a, anchor, ctx)?;
                 }
                 self.compile_assignment(&a.name, &a.value, a.sugar, ctx)
             }
@@ -1563,7 +1609,7 @@ impl Compiler {
                     if let Some(val) = &r.value {
                         self.compile_expr(val, ctx)?;
                     }
-                    return Ok(());
+                    return self.leave_finally(ctx);
                 }
                 // TCO: if `<~ f(args)` where f is the current function → TailCall.
                 // Suppressed inside any `!?`: the call must not replace a frame
@@ -1579,9 +1625,7 @@ impl Compiler {
                                     // and looking only in `function_index` made a
                                     // tail call in a module never one — the
                                     // tree-walker's was (ZYVM-027).
-                                    if let Some(&func_idx) = self.function_index.get(&id.name)
-                                        .or_else(|| self.module_scope.get(&id.name))
-                                    {
+                                    if let Some(func_idx) = self.called_by_name(&id.name, ctx) {
                                         let mut arg_regs = Vec::with_capacity(call.arguments.len());
                                         for arg in &call.arguments {
                                             arg_regs.push(self.compile_expr(arg, ctx)?);
@@ -1659,6 +1703,7 @@ impl Compiler {
                                 }
                                 StringPart::Variable(name) => {
                                     if let Ok(r) = ctx.get_reg(name) {
+                                        self.check_born(name, ctx);
                                         build_parts.push(BuildPart::Reg(r));
                                     } else {
                                         let text = format!("{{{}}}", name);
@@ -1685,6 +1730,7 @@ impl Compiler {
                     InputCast::Char => InputKind::Char,
                 };
                 ctx.emit(Instruction::ReadLine(dst, prompt_reg, kind));
+                ctx.wrote(&input.variable);
                 Ok(())
             }
             Statement::Try(ts) => self.compile_try(ts, ctx),
@@ -1705,6 +1751,11 @@ impl Compiler {
                 if let Ok(r) = ctx.get_reg(name) {
                     ctx.emit(Instruction::LoadUnit(r));
                     ctx.register_map.remove(name);
+                    ctx.dead.remove(name);
+                    ctx.sure.remove(name);
+                    if let Some(hot) = ctx.hot.remove(name) {
+                        ctx.emit(Instruction::LoadUnit(hot.born));
+                    }
                 }
                 // GLB-008: a file variable also lives in `global_vars`, so
                 // dropping the register binding left the value reachable and
@@ -1742,6 +1793,7 @@ impl Compiler {
             Statement::CliArgsCapture(cap) => {
                 let dst = ctx.alloc_reg(&cap.variable_name)?;
                 ctx.emit(Instruction::LoadCliArgs(dst));
+                ctx.wrote(&cap.variable_name);
                 Ok(())
             }
             Statement::SetNumeralMode { base, .. } => {
@@ -1768,8 +1820,10 @@ impl Compiler {
                     Some(m) => {
                         let mods = if let Ok(r) = ctx.get_reg(m) { r } else { ctx.alloc_reg(m)? };
                         ctx.emit(Instruction::ReadKeyMods(dst, mods, ki.blocking));
+                        ctx.wrote(m);
                     }
                 }
+                ctx.wrote(&ki.variable);
                 Ok(())
             }
             Statement::OutputPos(op) if op.caret => {
@@ -1825,7 +1879,9 @@ impl Compiler {
             }
             Statement::TuiBlock(tb) => {
                 ctx.emit(Instruction::EnterTui);
+                let scope = ctx.save_scope();
                 self.compile_block(&tb.body, ctx)?;
+                ctx.leave_scope(scope);
                 ctx.emit(Instruction::ExitTui);
                 Ok(())
             }
@@ -1868,6 +1924,67 @@ impl Compiler {
             && (ctx.name != "<main>" || !self.file_var_map.contains_key(name))
     }
 
+    /// Module state stays module state, mark or not (GLB-119): `n° = n + i`
+    /// gave the module's `n` a register of its own, and the module's `n` was
+    /// then overwritten with what that one summed (ZYVM-020).
+    fn is_module_state(&self, name: &str, ctx: &FunctionCtx) -> bool {
+        self.global_var_map.contains_key(name) && !ctx.params.contains(name)
+    }
+
+    /// The first use of the name a marked assignment writes.
+    fn compile_first_use(
+        &mut self,
+        a: &zymbol_ast::Assignment,
+        anchor: HotAnchor,
+        ctx: &mut FunctionCtx,
+    ) -> Result<(), CompileError> {
+        if self.is_module_state(&a.name, ctx) {
+            return Ok(());
+        }
+        if !ctx.in_scope(&a.name) {
+            // The loops around have declared the names that live in one of
+            // them (`enter_loop`), so what is left lives in the frame.
+            let open = ctx.loop_stack.len();
+            let depth = if anchor == HotAnchor::Above { open.saturating_sub(1) } else { open };
+            ctx.declare_hot(&a.name, depth)?;
+        }
+        if let Some(born) = ctx.unborn(&a.name) {
+            let reg = ctx.get_reg(&a.name)?;
+            ctx.emit(Instruction::HotInit(reg, born, match a.neutral() {
+                HotNeutral::Zero => zymbol_bytecode::HotNeutral::Int,
+                HotNeutral::One => zymbol_bytecode::HotNeutral::IntOne,
+                HotNeutral::EmptyArray => zymbol_bytecode::HotNeutral::Array,
+                HotNeutral::EmptyText => zymbol_bytecode::HotNeutral::String,
+            }));
+            ctx.wrote(&a.name);
+        }
+        Ok(())
+    }
+
+    /// Where a loop starts, before its first pass: the hot names that live in
+    /// it are not born yet, whatever the last time it ran left. Done here and
+    /// not where the loop ends, because an `@:outer>` leaves it by another door
+    /// — `@:a k:1..3 { @ i:1..3 { x° += i  >> x  @:a> } }` printed 1 2 3
+    /// (GLB-189).
+    fn enter_loop(&mut self, body: &Block, ctx: &mut FunctionCtx) -> Result<ScopeMark, CompileError> {
+        let mark = ctx.save_scope();
+        for (name, _) in zymbol_ast::HotNames::of_loop(body).here {
+            if !ctx.in_scope(&name) && !self.is_module_state(&name, ctx) {
+                let born = ctx.declare_hot(&name, ctx.loop_stack.len() + 1)?;
+                ctx.emit(Instruction::LoadUnit(born));
+            }
+        }
+        Ok(mark)
+    }
+
+    /// A read of `name`: when its first use may not have run, ask.
+    fn check_born(&mut self, name: &str, ctx: &mut FunctionCtx) {
+        if let Some(born) = ctx.unborn(name) {
+            let idx = self.intern_string(name);
+            ctx.emit(Instruction::HotCheck(born, idx));
+        }
+    }
+
     fn compile_assignment(
         &mut self,
         name: &str,
@@ -1875,7 +1992,13 @@ impl Compiler {
         sugar: AssignSugar,
         ctx: &mut FunctionCtx,
     ) -> Result<(), CompileError> {
+        // An edit in place reads its receiver without going through a read.
+        if ctx.unborn(name).is_some() && starts_from(value, name) {
+            self.check_born(name, ctx);
+            ctx.wrote(name);
+        }
         self.compile_assignment_inner(name, value, sugar, ctx)?;
+        ctx.wrote(name);
         // Assigning a destroyed local gives it a life again (after the value is
         // computed, so a read of the name on the right still sees it dead).
         if self.destroyed_locally(name, ctx) {
@@ -1929,7 +2052,7 @@ impl Compiler {
         // STATE is loaded first, like any read, and `DetachGlobal` edits in
         // place only if the slot still holds the value that was loaded.
         let is_receiver = |e: &Expr| {
-            matches!(e.unwrap_group(), Expr::Identifier(id) if id.name == name && !id.hot && !id.pre_hot)
+            matches!(e.unwrap_group(), Expr::Identifier(id) if id.name == name)
         };
         // A name that has a register AND is module state without being a
         // parameter — a loop variable or a destructured name that coincides
@@ -2029,7 +2152,7 @@ impl Compiler {
             Expr::CollectionRemoveRange(cr) => match receiver_of(&cr.collection) {
                 Receiver::Own(mirror) => {
                     let reg = ctx.get_reg(name)?;
-                    let r_lo = self.compile_remove_range_bounds(cr, reg, ctx)?;
+                    let r_lo = self.compile_remove_range_bounds(cr, ctx)?;
                     if let Some(g) = mirror {
                         ctx.emit(Instruction::DetachGlobal(g, reg));
                     }
@@ -2041,7 +2164,7 @@ impl Compiler {
                 }
                 Receiver::State(g) => {
                     let t = self.compile_expr(&cr.collection, ctx)?;
-                    let r_lo = self.compile_remove_range_bounds(cr, t, ctx)?;
+                    let r_lo = self.compile_remove_range_bounds(cr, ctx)?;
                     Self::release_state_temps(g, &[t, r_lo, r_lo + 1], ctx);
                     ctx.emit(Instruction::DetachGlobal(g, t));
                     ctx.emit(Self::remove_range_instruction(cr, t, r_lo));
@@ -2150,7 +2273,6 @@ impl Compiler {
                         if let Some(g) = mirror {
                             ctx.emit(Instruction::StoreGlobal(g, reg));
                         }
-                        ctx.set_reg_type(reg, StaticType::String);
                         return Ok(());
                     }
                     Receiver::State(g) => {
@@ -2196,9 +2318,6 @@ impl Compiler {
                         if let Some(g) = slot {
                             ctx.emit(Instruction::StoreGlobal(g, reg));
                         }
-                        if state.is_none() {
-                            ctx.set_reg_type(reg, StaticType::String);
-                        }
                         return Ok(());
                     }
                 }
@@ -2212,13 +2331,6 @@ impl Compiler {
         if let Expr::CollectionAppend(ca) = value.unwrap_group() {
             if let Expr::Identifier(ident) = ca.collection.unwrap_group() {
                 if ident.name == name && !ctx.pinned.contains(name) {
-                    // Hot/pre_hot RHS self-ref (arr = arr°$+ i  or  arr = °arr$+ i):
-                    // initialize to [] on first use
-                    if (ident.hot || ident.pre_hot) && ctx.get_reg(name).is_err() {
-                        let arr_reg = ctx.alloc_reg(name)?;
-                        ctx.emit(Instruction::HotInit(arr_reg, zymbol_bytecode::HotNeutral::Array));
-                        ctx.hot_vars.insert(name.to_string());
-                    }
                     if let Ok(arr_reg) = ctx.get_reg(name) {
                         let r_elem = self.compile_expr(&ca.element, ctx)?;
                         ctx.emit(Instruction::ArrayPush(arr_reg, r_elem));
@@ -2263,8 +2375,6 @@ impl Compiler {
     fn store_to_name_with(&mut self, name: &str, src: Reg, retarget: bool, ctx: &mut FunctionCtx)
         -> Result<(), CompileError>
     {
-        let src_ty = ctx.get_reg_type(src);
-
         // If this name is a module global var, emit StoreGlobal instead of local
         // register assign — unless it is a parameter, which shadows it.
         if !ctx.params.contains(name) {
@@ -2292,10 +2402,6 @@ impl Compiler {
         } else {
             ctx.alloc_reg(name)?
         };
-        // Propagate type to destination register
-        if src_ty != StaticType::Unknown {
-            ctx.set_reg_type(dst, src_ty);
-        }
         if src != dst {
             // Only a temporary: a register some name holds is that name's
             // value, and writing over its producer would change the name.
@@ -2358,6 +2464,9 @@ impl Compiler {
         if self.destroyed_locally(name, ctx) && ctx.get_reg(name).ok() == Some(reg) {
             ctx.emit(Instruction::Revive(reg));
         }
+        if slot.is_none() {
+            ctx.wrote(name);
+        }
     }
 
     fn compile_destructure_assign(
@@ -2405,9 +2514,9 @@ impl Compiler {
                                         trailing as u32,
                                     ));
                                 } else {
-                                    let r_idx = ctx.alloc_temp()?;
-                                    ctx.emit(Instruction::LoadInt(r_idx, idx + 1));
-                                    ctx.emit(Instruction::ArrayGet(dst, r_rhs, r_idx));
+                                    // A name with no element is Unit: a pattern
+                                    // never fails on a length (L33).
+                                    ctx.emit(Instruction::DestructureTail(dst, r_rhs, 0, (idx + 1) as u32, 0));
                                 }
                             }
                             self.finish_binding(name, dst, slot, ctx);
@@ -2475,7 +2584,7 @@ impl Compiler {
         let skip_then = ctx.emit_jump_cond_placeholder(cond_reg);
         let saved = ctx.save_scope();
         self.compile_block(&if_stmt.then_block, ctx)?;
-        ctx.zero_new_vars(&saved);
+        ctx.zero_new_vars(saved);
         let jump_to_end = ctx.emit_jump_placeholder();
         end_patches.push(jump_to_end);
         let next_label = ctx.current_label();
@@ -2487,7 +2596,7 @@ impl Compiler {
             let skip = ctx.emit_jump_cond_placeholder(cond_reg);
             let saved = ctx.save_scope();
             self.compile_block(&elif.block, ctx)?;
-            ctx.zero_new_vars(&saved);
+            ctx.zero_new_vars(saved);
             let j = ctx.emit_jump_placeholder();
             end_patches.push(j);
             let next_label = ctx.current_label();
@@ -2498,7 +2607,7 @@ impl Compiler {
         if let Some(else_block) = &if_stmt.else_block {
             let saved = ctx.save_scope();
             self.compile_block(else_block, ctx)?;
-            ctx.zero_new_vars(&saved);
+            ctx.zero_new_vars(saved);
         }
 
         let end_label = ctx.current_label();
@@ -2597,7 +2706,7 @@ impl Compiler {
         ctx.emit(Instruction::LoadInt(r_one, 1));
         ctx.emit(Instruction::LoadBool(r_fwd, true));
 
-        let pre_loop_hot = ctx.hot_vars.clone();
+        let scope = self.enter_loop(&lp.body, ctx)?;
         let body_label = ctx.current_label();
         ctx.loop_stack.push(LoopCtx { break_patches: Vec::new(), continue_patches: Vec::new(), label: lp.label.clone(), try_depth: ctx.try_stack.len() });
 
@@ -2611,7 +2720,7 @@ impl Compiler {
         let lctx = ctx.loop_stack.pop().unwrap();
         for pos in lctx.break_patches { ctx.patch_jump(pos, loop_end); }
         for pos in lctx.continue_patches { ctx.patch_jump(pos, inc_label); }
-        ctx.reset_postfix_hot_after_loop(&pre_loop_hot);
+        ctx.leave_loop(scope);
         Ok(())
     }
 
@@ -2642,7 +2751,7 @@ impl Compiler {
         ctx.emit(Instruction::LoadInt(r_i, 0));
         ctx.emit(Instruction::LoadInt(r_zero, 0));
 
-        let pre_loop_hot = ctx.hot_vars.clone();
+        let scope = self.enter_loop(&lp.body, ctx)?;
         let loop_start = ctx.current_label();
         ctx.loop_stack.push(LoopCtx { break_patches: Vec::new(), continue_patches: Vec::new(), label: lp.label.clone(), try_depth: ctx.try_stack.len() });
 
@@ -2692,7 +2801,7 @@ impl Compiler {
         let lctx = ctx.loop_stack.pop().unwrap();
         for pos in lctx.break_patches { ctx.patch_jump(pos, loop_end); }
         for pos in lctx.continue_patches { ctx.patch_jump(pos, inc_label); }
-        ctx.reset_postfix_hot_after_loop(&pre_loop_hot);
+        ctx.leave_loop(scope);
         Ok(())
     }
 
@@ -2701,7 +2810,7 @@ impl Compiler {
         lp: &Loop,
         ctx: &mut FunctionCtx,
     ) -> Result<(), CompileError> {
-        let pre_loop_hot = ctx.hot_vars.clone();
+        let scope = self.enter_loop(&lp.body, ctx)?;
         let loop_start = ctx.current_label();
         ctx.loop_stack.push(LoopCtx {
             break_patches: Vec::new(),
@@ -2721,7 +2830,7 @@ impl Compiler {
         for pos in lctx.continue_patches {
             ctx.patch_jump(pos, loop_start);
         }
-        ctx.reset_postfix_hot_after_loop(&pre_loop_hot);
+        ctx.leave_loop(scope);
         Ok(())
     }
 
@@ -2731,7 +2840,7 @@ impl Compiler {
         ctx: &mut FunctionCtx,
     ) -> Result<(), CompileError> {
         let cond_expr = lp.condition.as_ref().unwrap();
-        let pre_loop_hot = ctx.hot_vars.clone();
+        let scope = self.enter_loop(&lp.body, ctx)?;
         let loop_start = ctx.current_label();
 
         ctx.loop_stack.push(LoopCtx {
@@ -2757,7 +2866,7 @@ impl Compiler {
         for pos in lctx.continue_patches {
             ctx.patch_jump(pos, loop_start);
         }
-        ctx.reset_postfix_hot_after_loop(&pre_loop_hot);
+        ctx.leave_loop(scope);
         Ok(())
     }
 
@@ -2787,6 +2896,7 @@ impl Compiler {
         // the leftover value after the loop is the last executed one (never the
         // first out-of-range value), and body writes to the iterator variable
         // cannot alter the iteration.
+        let turned = !ctx.in_scope(iter_var);
         let (r_i, i_slot) = self.binding_target(iter_var, ctx)?;
         let r_cnt = ctx.alloc_temp()?;
         let r_end = ctx.alloc_temp()?;
@@ -2829,7 +2939,7 @@ impl Compiler {
         // Range is INCLUSIVE and its direction is read from its bounds, so
         // the first pass always runs — `start` is within `start..end` either
         // way — and the only test is `RangeStep`'s, at the end of each pass.
-        let pre_loop_hot = ctx.hot_vars.clone();
+        let scope = self.enter_loop(&lp.body, ctx)?;
         let body_label = ctx.current_label();
 
         ctx.loop_stack.push(LoopCtx {
@@ -2862,7 +2972,10 @@ impl Compiler {
         for pos in lctx.continue_patches {
             ctx.patch_jump(pos, inc_label);
         }
-        ctx.reset_postfix_hot_after_loop(&pre_loop_hot);
+        ctx.leave_loop(scope);
+        if turned {
+            ctx.dead.insert(iter_var.clone());
+        }
         Ok(())
     }
 
@@ -2917,6 +3030,31 @@ impl Compiler {
         let jump = ctx.emit_jump_placeholder();
         ctx.exit_copies.last_mut().expect("looked at above").1.push(jump);
         Ok(true)
+    }
+
+    /// A `<~` in a `:>` — or a `$!!`, which is one — ends that `:>` and nothing
+    /// else: what follows it in the block does not run, as `check` says
+    /// (GLB-197), and what was already leaving goes on.
+    fn leave_finally(&mut self, ctx: &mut FunctionCtx) -> Result<(), CompileError> {
+        let at = ctx.try_stack.iter().rposition(|t| t.region == TryRegion::Finally).expect("asked by in_finally");
+        self.emit_try_exits(ctx, at + 1)?;
+        let jump = ctx.emit_jump_placeholder();
+        ctx.finally_ends.last_mut().expect("a `:>` is being compiled").push(jump);
+        Ok(())
+    }
+
+    /// The `:>` block itself; a `<~` in it lands at its end.
+    fn compile_finally_block(&mut self, block: &zymbol_ast::Block, ctx: &mut FunctionCtx) -> Result<(), CompileError> {
+        ctx.finally_ends.push(Vec::new());
+        let scope = ctx.save_scope();
+        let result = self.compile_block(block, ctx);
+        ctx.leave_scope(scope);
+        let ends = ctx.finally_ends.pop().expect("pushed above");
+        let end = ctx.current_label();
+        for pos in ends {
+            ctx.patch_jump(pos, end);
+        }
+        result
     }
 
     /// The loop a jump is aimed at: the innermost one with the label, or the
@@ -2999,28 +3137,15 @@ impl Compiler {
                         let nidx = self.intern_string(&id.name) as u16;
                         ctx.emit(Instruction::CheckAlive(r, nidx));
                     }
+                    self.check_born(&id.name, ctx);
                     // Written through `<~` later in this statement: take its
                     // value now, where it is evaluated (ZYVM-015).
                     if ctx.pinned.contains(&id.name) {
-                        let ty = ctx.get_reg_type(r);
                         let tmp = ctx.alloc_temp()?;
                         ctx.emit(Instruction::CopyReg(tmp, r));
-                        if ty != StaticType::Unknown {
-                            ctx.set_reg_type(tmp, ty);
-                        }
                         return Ok(tmp);
                     }
                     return Ok(r);
-                }
-                // Hot/pre_hot variable (x° or °x) on RHS: auto-initialize to neutral element if not yet defined
-                if id.hot || id.pre_hot {
-                    let dst = ctx.alloc_reg(&id.name)?;
-                    ctx.emit(Instruction::HotInit(dst, zymbol_bytecode::HotNeutral::Int));
-                    ctx.hot_vars.insert(id.name.clone());
-                    if id.hot {
-                        ctx.postfix_hot_vars.insert(id.name.clone());
-                    }
-                    return Ok(dst);
                 }
                 // Fall back to global constant inlining (module-level consts in function bodies)
                 if let Some(mc) = self.global_consts.get(&id.name).cloned() {
@@ -3054,28 +3179,11 @@ impl Compiler {
                 if self.function_index.contains_key(&id.name)
                     || self.module_scope.contains_key(&id.name)
                 {
-                    // Check if the function body captures variables from the current scope
-                    let maybe_source = self.fn_source.get(&id.name).cloned();
-                    if let Some((params, stmts)) = maybe_source {
-                        let mut locals: HashSet<String> = params.iter().cloned().collect();
-                        let mut seen = HashSet::new();
-                        let mut free: Vec<String> = Vec::new();
-                        collect_free_in_stmts(&stmts, &mut locals, ctx, &mut seen, &mut free);
-                        if !free.is_empty() {
-                            let new_func_idx = self.compile_named_fn_as_closure(
-                                &id.name.clone(),
-                                params,
-                                stmts,
-                                &free,
-                            )?;
-                            let captured: Vec<Reg> = free.iter()
-                                .map(|v| ctx.get_reg(v))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let dst = ctx.alloc_temp()?;
-                            ctx.emit(Instruction::MakeClosure(dst, new_func_idx, captured));
-                            return Ok(dst);
-                        }
-                    }
+                    // It captures nothing (MEM-2): the constants its body names
+                    // are read where they are. It was compiled again as a
+                    // closure over what the names in it meant HERE, so `f` was
+                    // not equal to itself and a parameter of the caller took the
+                    // place of a function `f` calls (GLB-200).
                     // Same precedence as `compile_call`: the qualified table
                     // first, the enclosing module's own names second.
                     let func_idx = *self
@@ -3215,19 +3323,21 @@ impl Compiler {
             Expr::ErrorPropagate(ep) => {
                 // expr$!! — if value is an error, return it early from the current function
                 let r_val = self.compile_expr(&ep.expr, ctx)?;
-                // Inside a `:>` a return is not a return (BUG-ZYB-011), and
-                // `$!!` is one.
-                if ctx.in_finally() {
-                    return Ok(r_val);
-                }
                 let r_is_err = ctx.alloc_temp()?;
                 ctx.emit(Instruction::IsError(r_is_err, r_val));
                 let skip = ctx.emit_jump_if_not_placeholder(r_is_err);
-                // The same way out as a `<~`: it crosses the same `!?`.
-                if !ctx.try_stack.is_empty() {
+                // The same way out as a `<~`: it crosses the same `!?`, and
+                // inside a `:>` it ends it (BUG-ZYB-011).
+                if ctx.in_finally() {
+                    self.leave_finally(ctx)?;
+                } else if !ctx.try_stack.is_empty() {
+                    let held = ctx.alloc_temp()?;
+                    ctx.emit(Instruction::CopyReg(held, r_val));
                     self.emit_try_exits(ctx, 0)?;
+                    ctx.emit(Instruction::Return(held));
+                } else {
+                    ctx.emit(Instruction::Return(r_val));
                 }
-                ctx.emit(Instruction::Return(r_val));
                 let after = ctx.current_label();
                 ctx.patch_jump(skip, after);
                 Ok(r_val)
@@ -3405,6 +3515,7 @@ impl Compiler {
                 let mut current = r_base;
                 for step in steps {
                     let r_idx = self.compile_expr(&step.index, ctx)?;
+                    ctx.emit(Instruction::NavStepCheck(current, r_idx));
                     let dst = ctx.alloc_temp()?;
                     ctx.emit(Instruction::ArrayGet(dst, current, r_idx));
                     ctx.elem_temps.push(dst);
@@ -3418,6 +3529,7 @@ impl Compiler {
                 let mut r_mid = r_base;
                 for step in &steps[..k] {
                     let r_idx = self.compile_expr(&step.index, ctx)?;
+                    ctx.emit(Instruction::NavStepCheck(r_mid, r_idx));
                     let dst = ctx.alloc_temp()?;
                     ctx.emit(Instruction::ArrayGet(dst, r_mid, r_idx));
                     ctx.elem_temps.push(dst);
@@ -3616,9 +3728,9 @@ impl Compiler {
                             _ => ctx.alloc_temp()?,
                         };
                         let opt_instr: Option<Instruction> = match bin.op {
-                            BinaryOp::Add => { ctx.set_reg_type(dst, StaticType::Int); Some(Instruction::AddIntImm(dst, r_l, imm)) }
-                            BinaryOp::Sub => { ctx.set_reg_type(dst, StaticType::Int); Some(Instruction::SubIntImm(dst, r_l, imm)) }
-                            BinaryOp::Mul => { ctx.set_reg_type(dst, StaticType::Int); Some(Instruction::MulIntImm(dst, r_l, imm)) }
+                            BinaryOp::Add => Some(Instruction::AddIntImm(dst, r_l, imm)),
+                            BinaryOp::Sub => Some(Instruction::SubIntImm(dst, r_l, imm)),
+                            BinaryOp::Mul => Some(Instruction::MulIntImm(dst, r_l, imm)),
                             BinaryOp::Eq  => { ctx.set_reg_type(dst, StaticType::Bool); Some(Instruction::CmpEqImm(dst, r_l, imm)) }
                             BinaryOp::Neq => { ctx.set_reg_type(dst, StaticType::Bool); Some(Instruction::CmpNeImm(dst, r_l, imm)) }
                             BinaryOp::Lt  => { ctx.set_reg_type(dst, StaticType::Bool); Some(Instruction::CmpLtImm(dst, r_l, imm)) }
@@ -3651,33 +3763,9 @@ impl Compiler {
             }
         }
 
-        // A hot identifier on the left of a JUXTAPOSITION starts at `""`.
-        //
-        // The generic identifier path (`compile_expr`, the `id.hot || id.pre_hot`
-        // branch) has no idea which operator it sits under, so it emitted
-        // `HotNeutral::Int` for everything — and `s = °s "x"` accumulated onto a
-        // `0`, giving `0xxx` where the tree-walker gives `xxx`. The neutral is a
-        // property of the operator, and the operator is only known here.
-        // GLB-002; the assignment path already knew (`hot_neutral_instr`).
-        let r_l = if let Some(r) = left_done {
-            r
-        } else if bin.op == BinaryOp::Concat {
-            match bin.left.unwrap_group() {
-                Expr::Identifier(id)
-                    if (id.hot || id.pre_hot) && ctx.get_reg(&id.name).is_err() =>
-                {
-                    let dst = ctx.alloc_reg(&id.name)?;
-                    ctx.emit(Instruction::HotInit(dst, zymbol_bytecode::HotNeutral::String));
-                    ctx.hot_vars.insert(id.name.clone());
-                    if id.hot {
-                        ctx.postfix_hot_vars.insert(id.name.clone());
-                    }
-                    dst
-                }
-                _ => self.compile_expr(&bin.left, ctx)?,
-            }
-        } else {
-            self.compile_expr(&bin.left, ctx)?
+        let r_l = match left_done {
+            Some(r) => r,
+            None => self.compile_expr(&bin.left, ctx)?,
         };
         let r_r = self.compile_expr(&bin.right, ctx)?;
 
@@ -3701,7 +3789,6 @@ impl Compiler {
                     ctx.set_reg_type(dst, StaticType::Float);
                     Instruction::AddFloat(dst, r_l, r_r)
                 } else {
-                    ctx.set_reg_type(dst, StaticType::Int);
                     Instruction::AddInt(dst, r_l, r_r)
                 }
             }
@@ -3807,14 +3894,7 @@ impl Compiler {
             }
             UnaryOp::Not => Instruction::Not(dst, r),
             UnaryOp::Pos => {
-                // A copy only when the operand is known to be a number; `+"a"`
-                // used to come out as `a` (GLB-019 B).
-                let ty = ctx.get_reg_type(r);
-                if matches!(ty, StaticType::Int | StaticType::Float) {
-                    ctx.emit(Instruction::CopyReg(dst, r));
-                    ctx.set_reg_type(dst, ty);
-                    return Ok(dst);
-                }
+                // Asked when it runs: `+"a"` used to come out as `a` (GLB-019 B).
                 Instruction::Pos(dst, r)
             }
         };
@@ -3872,6 +3952,17 @@ impl Compiler {
         Ok(dst)
     }
 
+    /// The function `name(…)` calls, when the call can be bound here: one of the
+    /// file, or of the enclosing module. A name of the running function hides it
+    /// (MEM-2) and is called through its value: `g() { f = x -> x + 1  <~ f(2) }`
+    /// called the file's `f` (GLB-192).
+    fn called_by_name(&self, name: &str, ctx: &FunctionCtx) -> Option<FuncIdx> {
+        if ctx.get_reg(name).is_ok() {
+            return None;
+        }
+        self.function_index.get(name).or_else(|| self.module_scope.get(name)).copied()
+    }
+
     fn compile_call(
         &mut self,
         call: &zymbol_ast::FunctionCallExpr,
@@ -3909,9 +4000,7 @@ impl Compiler {
 
         // Check if the callable is a known static function name or a module call (alias::func)
         let maybe_func_idx = match call.callable.unwrap_group() {
-            Expr::Identifier(id) => self.function_index.get(&id.name)
-                .or_else(|| self.module_scope.get(&id.name))
-                .copied(),
+            Expr::Identifier(id) => self.called_by_name(&id.name, ctx),
             Expr::MemberAccess(ma) if Self::local_hides_alias(ma, ctx) => None,
             Expr::MemberAccess(ma) => {
                 if let Expr::Identifier(obj) = ma.object.unwrap_group() {
@@ -4340,6 +4429,7 @@ impl Compiler {
                 // The value first, then the arm's block: `p => v { … }` gives
                 // `v` and runs the block, as the tree-walker does. The `else`
                 // here dropped the block whenever there was a value (ZYVM-009).
+                let scope = ctx.save_scope();
                 if let Some(val) = &case.value {
                     let r = self.compile_expr(val, ctx)?;
                     ctx.emit(Instruction::CopyReg(dst, r));
@@ -4347,6 +4437,7 @@ impl Compiler {
                 if let Some(block) = &case.block {
                     self.compile_block(block, ctx)?;
                 }
+                ctx.leave_scope(scope);
                 let j = ctx.emit_jump_placeholder();
                 end_patches.push(j);
                 break; // Wildcard is always last
@@ -4362,6 +4453,7 @@ impl Compiler {
                 ctx.patch_jump(p, body_label);
             }
 
+            let scope = ctx.save_scope();
             // `##Kind(m) =>`: the message goes into `m` as `m = …` would — the
             // register of a visible `m` (no shadowing, MEM-7), a new one
             // otherwise. The analyser keeps a new `m` from being read after
@@ -4371,6 +4463,7 @@ impl Compiler {
                 ctx.emit(Instruction::ErrorMessage(r_msg, r_sub));
                 ctx.set_reg_type(r_msg, StaticType::String);
                 self.store_to_name(name, r_msg, ctx)?;
+                ctx.wrote(name);
             }
 
             if let Some(val) = &case.value {
@@ -4380,6 +4473,7 @@ impl Compiler {
             if let Some(block) = &case.block {
                 self.compile_block(block, ctx)?;
             }
+            ctx.leave_scope(scope);
 
             let j = ctx.emit_jump_placeholder();
             end_patches.push(j);
@@ -4855,6 +4949,7 @@ impl Compiler {
     ) -> Result<Reg, CompileError> {
         // Load the variable; if array → containment, else → equality
         let r_var = if let Ok(r) = ctx.get_reg(name) {
+            self.check_born(name, ctx);
             r
         } else if let Some(mc) = self.global_consts.get(name).cloned() {
             self.emit_module_const(&mc, ctx)?
@@ -5006,7 +5101,7 @@ impl Compiler {
             }
             Expr::CollectionRemoveRange(cr) if inside(&cr.collection) => {
                 let elem = self.compile_element(&cr.collection, ctx)?;
-                let r_lo = self.compile_remove_range_bounds(cr, elem, ctx)?;
+                let r_lo = self.compile_remove_range_bounds(cr, ctx)?;
                 edit.operands.extend([r_lo, r_lo + 1]);
                 edit.steps.push(Self::remove_range_instruction(cr, elem, r_lo));
                 elem
@@ -5182,12 +5277,9 @@ impl Compiler {
             // `$[2:0]` arrive as `2..1`, which D3 now reads as a direction.
             ctx.emit(Instruction::CopyReg(r_hi, r_end));
         } else {
-            // slice to end: use length
-            if ctx.get_reg_type(r_coll) == StaticType::String {
-                ctx.emit(Instruction::StrLen(r_hi, r_coll));
-            } else {
-                ctx.emit(Instruction::ArrayLen(r_hi, r_coll));
-            }
+            // To the end, which the slice itself knows. Asking the length
+            // first made what has none answer about its length.
+            ctx.emit(Instruction::LoadInt(r_hi, zymbol_common::num::OPEN_END));
         }
         let coll_ty = ctx.get_reg_type(r_coll);
         let dst = ctx.dst_over(r_coll, mark)?;
@@ -5248,7 +5340,7 @@ impl Compiler {
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
         let r_coll = self.compile_expr(&cr.collection, ctx)?;
-        let r_lo = self.compile_remove_range_bounds(cr, r_coll, ctx)?;
+        let r_lo = self.compile_remove_range_bounds(cr, ctx)?;
         let dst = ctx.alloc_temp()?;
         ctx.emit(Instruction::CopyReg(dst, r_coll));
         ctx.emit(Self::remove_range_instruction(cr, dst, r_lo));
@@ -5256,12 +5348,10 @@ impl Compiler {
     }
 
     /// The two bounds of `$-[a..b]` / `$-[a:n]`, in a consecutive pair whose
-    /// first register is returned: the VM reads `lo` and `lo + 1`. `r_coll`
-    /// is measured when the end is left out.
+    /// first register is returned: the VM reads `lo` and `lo + 1`.
     fn compile_remove_range_bounds(
         &mut self,
         cr: &zymbol_ast::CollectionRemoveRangeExpr,
-        r_coll: Reg,
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
         // Pre-allocate both bounds consecutively BEFORE any compile_expr calls, so
@@ -5287,7 +5377,7 @@ impl Compiler {
             ctx.emit(Instruction::CopyReg(r_hi, r_end));
         } else {
             // `$-[start:]` has no count; removing to the end is the range form.
-            ctx.emit(Instruction::ArrayLen(r_hi, r_coll));
+            ctx.emit(Instruction::LoadInt(r_hi, zymbol_common::num::OPEN_END));
         }
         Ok(r_lo)
     }
@@ -5465,7 +5555,7 @@ impl Compiler {
         self.functions.push(Chunk::new(&lambda_name));
         self.function_index.insert(lambda_name.clone(), func_idx);
 
-        let mut lambda_ctx = FunctionCtx::new(&lambda_name);
+        let mut lambda_ctx = self.new_ctx(&lambda_name);
         if let LambdaBody::Block(block) = &lam.body {
             destroyed_names(&block.statements, &mut lambda_ctx.destroyable);
         }
@@ -5584,6 +5674,7 @@ impl Compiler {
                             let nidx = self.intern_string(&var_name) as u16;
                             ctx.emit(Instruction::CheckAlive(r, nidx));
                         }
+                        self.check_born(&var_name, ctx);
                         parts.push(BuildPart::Reg(r));
                     } else if let Some(mc) = self.global_consts.get(&var_name).cloned() {
                         // A top-level constant, which is in scope inside every
@@ -5672,6 +5763,7 @@ impl Compiler {
 
         let r_len = ctx.alloc_temp()?;
         let r_idx = ctx.alloc_temp()?;
+        let turned = !ctx.in_scope(iter_var);
         let (r_item, item_slot) = self.binding_target(iter_var, ctx)?;
         let r_cmp = ctx.alloc_temp()?;
         ctx.emit(Instruction::ArrayLen(r_len, r_coll));
@@ -5680,7 +5772,7 @@ impl Compiler {
         let r_cur = ctx.alloc_temp()?;
         ctx.emit(Instruction::LoadInt(r_cur, 0));
 
-        let pre_loop_hot = ctx.hot_vars.clone();
+        let scope = self.enter_loop(&lp.body, ctx)?;
         // Tested once on the way in — an empty collection runs nothing — and
         // after that by `IterStep`, at the end of each pass.
         ctx.emit(Instruction::CmpGt(r_cmp, r_idx, r_len));
@@ -5711,7 +5803,10 @@ impl Compiler {
         for pos in lctx.continue_patches { ctx.patch_jump(pos, inc_label); }
         // The loop is over, and so is its hold on what it walked.
         ctx.emit(Instruction::LoadUnit(r_coll));
-        ctx.reset_postfix_hot_after_loop(&pre_loop_hot);
+        ctx.leave_loop(scope);
+        if turned {
+            ctx.dead.insert(iter_var.clone());
+        }
         Ok(())
     }
 
@@ -5800,7 +5895,15 @@ impl Compiler {
                 // Left with nothing pending: an error in this copy is the only one.
                 ctx.try_stack.push(TryCtx { region: TryRegion::Finally, cleanup: None, ..t.clone() });
                 ctx.exit_copies.push((k, Vec::new()));
-                result = self.compile_block(fin, ctx);
+                let in_view = match t.outer_err {
+                    Some(r) => ctx.register_map.insert("_err".to_string(), r),
+                    None => ctx.register_map.remove("_err"),
+                };
+                result = self.compile_finally_block(fin, ctx);
+                match in_view {
+                    Some(r) => { ctx.register_map.insert("_err".to_string(), r); }
+                    None => { ctx.register_map.remove("_err"); }
+                }
                 let (_, ends) = ctx.exit_copies.pop().expect("pushed above");
                 if result.is_err() {
                     break;
@@ -5823,6 +5926,13 @@ impl Compiler {
         let has_finally = ts.finally_clause.is_some();
         let finally = ts.finally_clause.as_ref().map(|f| std::rc::Rc::new(f.block.clone()));
 
+        // `_err` is born as `m = …` is (MEM-7): the one already in view — of the
+        // `:!` this `!?` stands in — is the one a clause here writes, and
+        // otherwise it lives in the clause and ends with it. A register of its
+        // own for each `!?`, left in the map, made the outer clause read the
+        // inner one's after it, and Unit where the inner one had not failed
+        // (GLB-196).
+        let outer_err = ctx.register_map.get("_err").copied();
         let save = ctx.alloc_temp()?;
         let r_err = ctx.alloc_temp()?;
         // One guard for the whole statement: only one clause ever runs.
@@ -5834,10 +5944,12 @@ impl Compiler {
 
         // ── body ──
         let try_begin_pos = ctx.emit(Instruction::TryBegin(0, save));
-        ctx.try_stack.push(TryCtx { region: TryRegion::Body, save, guard, cleanup: None, finally: finally.clone() });
+        ctx.try_stack.push(TryCtx { region: TryRegion::Body, save, guard, cleanup: None, finally: finally.clone(), outer_err });
+        let scope = ctx.save_scope();
         let body = self.compile_block(&ts.try_block, ctx);
         ctx.try_stack.pop();
         body?;
+        ctx.leave_scope(scope);
         ctx.emit(Instruction::TryEnd(save));
         let mut to_finally = vec![ctx.emit_jump_placeholder()];
 
@@ -5846,8 +5958,9 @@ impl Compiler {
         ctx.patch_try_begin(try_begin_pos, handler);
         ctx.emit(Instruction::TryLand(save, r_err));
         ctx.let_go_of_failed(try_begin_pos);
-        // Map "_err" to r_err so a clause can read it
-        ctx.register_map.insert("_err".to_string(), r_err);
+        if outer_err.is_none() {
+            ctx.register_map.insert("_err".to_string(), r_err);
+        }
 
         let mut guard_begins: Vec<usize> = Vec::new();
         let typed = ts.catch_clauses.iter()
@@ -5872,13 +5985,18 @@ impl Compiler {
                 _ => None,
             };
             ctx.emit(Instruction::TryHandled(save));
+            if let Some(outer) = outer_err {
+                ctx.emit(Instruction::CopyReg(outer, r_err));
+            }
             if let Some(g) = guard {
                 guard_begins.push(ctx.emit(Instruction::TryBegin(0, g)));
             }
-            ctx.try_stack.push(TryCtx { region: TryRegion::Catch, save, guard, cleanup: None, finally: finally.clone() });
+            ctx.try_stack.push(TryCtx { region: TryRegion::Catch, save, guard, cleanup: None, finally: finally.clone(), outer_err });
+            let scope = ctx.save_scope();
             let block = self.compile_block(&clause.block, ctx);
             ctx.try_stack.pop();
             block?;
+            ctx.leave_scope(scope);
             if let Some(g) = guard {
                 ctx.emit(Instruction::TryEnd(g));
             }
@@ -5892,6 +6010,9 @@ impl Compiler {
                 // can never run.
                 None => break,
             }
+        }
+        if outer_err.is_none() {
+            ctx.register_map.remove("_err");
         }
         // Nothing matched (or there was no clause): the error stays pending.
         to_finally.push(ctx.emit_jump_placeholder());
@@ -5916,9 +6037,9 @@ impl Compiler {
             let cleanup = ctx.alloc_temp()?;
             let begin = ctx.emit(Instruction::TryBegin(0, cleanup));
             ctx.try_stack.push(TryCtx {
-                region: TryRegion::Finally, save, guard, cleanup: Some(cleanup), finally: finally.clone(),
+                region: TryRegion::Finally, save, guard, cleanup: Some(cleanup), finally: finally.clone(), outer_err,
             });
-            let block = self.compile_block(fin, ctx);
+            let block = self.compile_finally_block(fin, ctx);
             ctx.try_stack.pop();
             block?;
             ctx.emit(Instruction::TryEnd(cleanup));
@@ -6024,43 +6145,26 @@ impl Compiler {
     }
 }
 
-// ── Hot-definition neutral element ───────────────────────────────────────────
-
-/// Return the HotInit instruction for a hot variable based on the RHS expression.
-/// - CollectionAppend(var, ...) → HotNeutral::Array  (neutral = [])
-/// - ConcatBuild(var, ...)      → HotNeutral::String (neutral = "")
-/// - Binary(Mul|Div, var, _)   → HotNeutral::IntOne  (neutral = 1, multiplicative identity)
-/// - Everything else            → HotNeutral::Int     (neutral = 0)
-///
-/// HotInit is a conditional init: only sets the register if it currently holds Unit,
-/// so it is safe to emit inside a loop body (no-op after the first iteration).
-fn hot_neutral_instr(value: &Expr, var_name: &str, dst: Reg) -> Instruction {
-    use zymbol_bytecode::HotNeutral;
-    if let Expr::CollectionAppend(ca) = value {
-        if let Expr::Identifier(id) = ca.collection.unwrap_group() {
-            if id.name == var_name {
-                return Instruction::HotInit(dst, HotNeutral::Array);
-            }
-        }
-    }
-    if let Expr::Binary(bin) = value {
-        if bin.op == BinaryOp::Concat {
-            return Instruction::HotInit(dst, HotNeutral::String);
-        }
-        if let Expr::Identifier(id) = bin.left.unwrap_group() {
-            if id.name == var_name && matches!(bin.op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::IntDiv) {
-                return Instruction::HotInit(dst, HotNeutral::IntOne);
-            }
-        }
-    }
-    if let Expr::ConcatBuild(cb) = value {
-        if let Expr::Identifier(id) = cb.base.unwrap_group() {
-            if id.name == var_name {
-                return Instruction::HotInit(dst, HotNeutral::String);
-            }
-        }
-    }
-    Instruction::HotInit(dst, HotNeutral::Int)
+/// Whether evaluating `value` begins by reading the variable `name`: the edit
+/// of a receiver, `x$+ v`, `x[1]$~ v`, `x + 1`.
+fn starts_from(value: &Expr, name: &str) -> bool {
+    let first = match value.unwrap_group() {
+        Expr::Identifier(id) => return id.name == name,
+        Expr::Binary(e) => &e.left,
+        Expr::ConcatBuild(e) => &e.base,
+        Expr::CollectionAppend(e) => &e.collection,
+        Expr::CollectionInsert(e) => &e.collection,
+        Expr::CollectionRemoveValue(e) => &e.collection,
+        Expr::CollectionRemoveAll(e) => &e.collection,
+        Expr::CollectionRemoveAt(e) => &e.collection,
+        Expr::CollectionRemoveRange(e) => &e.collection,
+        Expr::CollectionUpdate(e) => &e.target,
+        Expr::Index(e) => &e.array,
+        Expr::DeepIndex(e) => &e.array,
+        Expr::MemberAccess(e) if !e.is_module_access => &e.object,
+        _ => return false,
+    };
+    starts_from(first, name)
 }
 
 // ── 4E: Free-variable collection for closure capture ─────────────────────────
@@ -6973,7 +7077,8 @@ fn max_reg_used(instructions: &[Instruction]) -> Option<u16> {
             | Instruction::SetNumeralMode(_)
             | Instruction::ClearScreen | Instruction::EnterTui | Instruction::ExitTui => {}
             Instruction::LoadCliArgs(dst) => upd(*dst),
-            Instruction::HotInit(dst, _) => upd(*dst),
+            Instruction::HotInit(dst, born, _) => { upd(*dst); upd(*born); }
+            Instruction::HotCheck(born, _) => upd(*born),
             Instruction::CallBuiltin(dst, _, args) => { upd(*dst); for &r in args { upd(r); } }
         }
     }

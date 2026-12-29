@@ -14,29 +14,7 @@ use crate::{ControlFlow, Interpreter, Result, RuntimeError, Value};
 /// Anything else is refused rather than coerced — the same message and the same
 /// type names all four engines use, so the form fails identically everywhere.
 fn loop_specifier_error(value: &Value, span: zymbol_span::Span) -> RuntimeError {
-    RuntimeError::Generic {
-        message: format!("loop expects a count or a condition, got {}", value.type_word()),
-        span,
-    }
-}
-
-/// Returns true if an assignment's RHS contains a hot self-reference to the same variable.
-/// Covers `arr = arr°$+ i` (CollectionAppend) and `s = s° + ch` (Binary Add).
-fn rhs_has_hot_self_ref(expr: &zymbol_ast::Expr, name: &str) -> bool {
-    use zymbol_ast::Expr;
-    match expr {
-        Expr::CollectionAppend(op) => {
-            if let Expr::Identifier(id) = op.collection.unwrap_group() {
-                (id.hot || id.pre_hot) && id.name == name
-            } else { false }
-        }
-        Expr::Binary(bin) => {
-            if let Expr::Identifier(id) = bin.left.unwrap_group() {
-                (id.hot || id.pre_hot) && id.name == name
-            } else { false }
-        }
-        _ => false,
-    }
+    RuntimeError::kinded("Type", format!("loop expects a count or a condition, got {}", value.type_word()), span)
 }
 
 /// QW16: Returns true if the block introduces any variable NOT already in scope.
@@ -47,8 +25,7 @@ fn body_needs_own_scope<W: std::io::Write>(block: &zymbol_ast::Block, interp: &I
     use zymbol_ast::Statement;
     block.statements.iter().any(|s| match s {
         Statement::Assignment(a) => {
-            let is_hot = a.hot || a.pre_hot || rhs_has_hot_self_ref(&a.value, &a.name);
-            !is_hot && interp.get_variable(&a.name).is_none()
+            a.anchor.is_none() && interp.get_variable(&a.name).is_none()
         }
         Statement::ConstDecl(_) => true,
         Statement::DestructureAssign(_) => true,

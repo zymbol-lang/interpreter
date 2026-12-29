@@ -221,8 +221,6 @@ pub enum TokenKind {
     AtContinue,
     /// @~ (sleep — legal anywhere; unlike @! and @> it needs no enclosing loop)
     AtTilde,
-    /// @label (labeled loop declaration, legacy — fused without colon)
-    AtLabel(String),
     /// @:label (labeled loop declaration: @:outer i:1..5 { })
     AtColonLabel(String),
     /// @:label! (labeled break: @:outer!)
@@ -421,7 +419,6 @@ impl TokenKind {
             Ident(name) => name.clone(),
             HotIdent(name) => format!("{}°", name),
             PreHotIdent(name) => format!("°{}", name),
-            AtLabel(l) => format!("@{}", l),
             AtColonLabel(l) => format!("@:{}", l),
             AtColonLabelBreak(l) => format!("@:{}!", l),
             AtColonLabelContinue(l) => format!("@:{}>", l),
@@ -1098,7 +1095,9 @@ impl Lexer {
             let token = self.lex_identifier(ident_start);
             let name = match token.kind {
                 TokenKind::Ident(n) => n,
-                TokenKind::HotIdent(n) => {
+                // `°_°`: with its mark, `_` is still a token of its own.
+                kind @ (TokenKind::HotIdent(_) | TokenKind::Underscore) => {
+                    let n = if let TokenKind::HotIdent(n) = kind { n } else { "_".to_string() };
                     let span = self.span(start);
                     self.diagnostics.push(
                         Diagnostic::error(format!(
@@ -1129,7 +1128,7 @@ impl Lexer {
                     .with_span(span)
                     .with_help(format!(
                         "write '{}°' for a private value that lives through every iteration of the loop",
-                        name
+                        if name == "_" { "_total" } else { name.as_str() }
                     )),
                 );
             }
@@ -1176,6 +1175,10 @@ impl Lexer {
         // Strip ° suffix → emit HotIdent (auto-initialize on first use)
         if ident.ends_with('°') {
             let stripped = &ident[..ident.len() - '°'.len_utf8()];
+            // `_` discards: it is no name, with a mark or without one.
+            if stripped == "_" {
+                return Token::new(TokenKind::Underscore, self.span(start));
+            }
             if !stripped.is_empty() {
                 let name = name_form(stripped).into_owned();
                 return Token::new(TokenKind::HotIdent(name), self.span(start));

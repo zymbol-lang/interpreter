@@ -12,7 +12,9 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 **What can break a program from v0.0.12**: `/` between two Ints gives a Float, and `/!` is the
 integer division; `#.N` and `#!N` read the digits as written; an error in `:>` no longer replaces
 the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `##Range`; an output argument is
-marked `<~` also when the function comes through a layer that re-exports it.
+marked `<~` also when the function comes through a layer that re-exports it; and four forms nobody
+should miss are refused: a `_name` read in a block inside its own, also when an earlier block used the name; `[, b] = t`, `:! ## Index` written apart, and a name that does not exist inside
+`s $/ name` or an argument of `|>`, which failed only when the line ran.
 `IMPL_V0013.md` has the table with the form that replaces each one.
 
 ### Added
@@ -67,6 +69,29 @@ marked `<~` also when the function comes through a layer that re-exports it.
 - On Windows, `--timeout` wrote the "SUCCESS: …" of `taskkill` among the program's output when a
   `<\ \>` was running (GLB-175).
 - `t$+ x` on a text copied the whole text every time in the register VM (ZYVM-035).
+- **The same program answered in different ways in the four engines**, or was taken by one and refused by
+  another. Five suites that make their own programs (`zyquality/grammar/`) found these, most of them in
+  v0.0.12 too:
+  - **In the tree-walker, a function or a lambda given to a module called the module's function of the same
+    name**, with no error, and a lambda that left its module did not find the module's functions (ZYTW-024).
+  - **The register VM computed with the type a variable had before**: after `m = 1.5  m = f(9007199254740993)`,
+    `m * 1` lost the last digit, and after `m = "ab"  m = f([1, 2, 3])`, `m$[1..2]` was refused (GLB-194).
+  - A constant that is computed, `K := 5 + 5`, was undefined inside a function in the VM (GLB-195).
+  - After a `!?` inside a `:!`, `_err` was `##_` in the VM (GLB-196); a `<~` in a `:>` did not end it (GLB-197).
+  - `x$!!` inside an expression did not leave the function until the expression was finished, in the
+    tree-walker: `x$!! + 1` failed adding (ZYTW-023).
+  - A function read as a value took names from where it was read, and in the VM one that names a constant was
+    not equal to itself (GLB-200). One of a module worked on a copy of the module's state in both
+    tree-walkers (GLB-201).
+  - `[, b] = [1, 2]` was read as `[b] = [1, 2]` (GLB-193), `v$+[1] 5$+[1] 6` put the 6 into the 5 (GLB-202), and
+    `t$- v` was refused on a tuple in the VM (ZYVM-042).
+  - The checker refused right programs, having forgotten what a block had assigned (GLB-190) or taking a
+    variable of the function for the file's function (GLB-192), and looked at nothing inside some operations (GLB-191).
+  - Every operation works out all its parts, from left to right, before it says that one does not fit (GLB-203).
+  - A `_name` could be reached from an inner block if an earlier block of the file had used the name (GLB-204).
+  - In the browser: an unknown character was dropped, so `>> 3 $ 4` wrote `34` (ZYJS-098); one `}` too many ended
+    the program in silence (ZYJS-091); `0x||65| |` ran (GLB-205); `(m[1])$~ 9` did not (GLB-206); `@n { }` had no end (ZYJS-093); and `v |> f(_)#?` was taken (GLB-188).
+- In the browser's tree-walker, removing the keys of a dictionary, oldest first, is linear (ZYJS-087).
 - **Editing copied the whole collection, or the whole text, on every turn of a loop** in eight ordinary
   forms: a list inside a dictionary or another list (`d.a$+ v`, `m[1]$+ v`, `d.t$++ "a"`; ZYVM-036,
   ZYJS-083), `s$++ x`, `s = "{s}x"` and `s$-[-1]` on a text (ZYVM-037, ZYTW-020, GLB-181), several

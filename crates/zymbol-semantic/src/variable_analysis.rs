@@ -18,7 +18,6 @@ type ScopeId = usize;
 /// Scope node in the scope tree
 #[derive(Debug, Clone)]
 struct ScopeNode {
-    id: ScopeId,
     parent: Option<ScopeId>,
     /// Underscore variables declared in THIS scope (name -> declaration span)
     underscore_vars: HashMap<String, Span>,
@@ -26,9 +25,8 @@ struct ScopeNode {
 }
 
 impl ScopeNode {
-    fn new(id: ScopeId, parent: Option<ScopeId>) -> Self {
+    fn new(parent: Option<ScopeId>) -> Self {
         Self {
-            id,
             parent,
             underscore_vars: HashMap::new(),
             children: Vec::new(),
@@ -45,7 +43,7 @@ struct ScopeTree {
 
 impl ScopeTree {
     fn new() -> Self {
-        let root = ScopeNode::new(0, None);
+        let root = ScopeNode::new(None);
         Self {
             scopes: vec![root],
             current: 0,
@@ -57,7 +55,7 @@ impl ScopeTree {
         let new_id = self.scopes.len();
         let parent_id = self.current;
 
-        let new_scope = ScopeNode::new(new_id, Some(parent_id));
+        let new_scope = ScopeNode::new(Some(parent_id));
         self.scopes.push(new_scope);
 
         // Add as child to parent
@@ -88,80 +86,61 @@ impl ScopeTree {
             return Ok(()); // Valid - accessing in declaration scope
         }
 
-        // Search for where this _variable is declared
-        let declared_scope = self.find_underscore_var_scope(name);
-
-        if let Some(decl_scope_id) = declared_scope {
-            let decl_scope = &self.scopes[decl_scope_id];
-            let decl_span = &decl_scope.underscore_vars[name];
-
-            // Check if it's in a parent scope (accessing from inner scope)
-            if self.is_ancestor(decl_scope_id, self.current) {
-                return Err(Diagnostic::error(format!(
-                    "cannot access underscore variable '{}' from inner scope",
-                    name
-                ))
-                .with_span(*usage_span)
-                .with_note(format!(
-                    "'{}' was declared at {}:{}",
-                    name, decl_span.start.line, decl_span.start.column
-                ))
-                // One line: a `\n` here printed its second half flush left,
-                // after the `= help:` block, where it read as a stray line.
-                .with_help(format!(
-                    "underscore variables are strictly local to their declaration block: \
-                     '{}' was declared in an outer scope and cannot be accessed from nested blocks",
-                    name
-                )));
-            }
-
-            // Reading from OUTSIDE a name declared in an inner block used to say
-            // "cannot access underscore variable '_t' from outer scope", and then
-            // the ordinary check said "undefined variable '_t'" as well — one
-            // sentence that the name exists and is hidden, one that it does not
-            // exist. The second is the true one: a name declared inside a block
-            // is never visible outside it, underscore or not, and the same
-            // program without the `_` fails the same way. So the underscore
-            // was not the cause, and a reader who removed it was still stuck.
-            //
-            // The one shape that made the name really exist outside — `°_t`,
-            // anchored above the loop — is refused by the lexer now, which left
-            // this message no case of its own (GLB-039, decided 2026-09-24).
-
-            // If neither ancestor relationship exists, it's in a sibling/unrelated scope
-            // This is OK - sibling scopes can have independent _variables with same names
-            // Only return error if there's a parent-child relationship
+        // The nearest block around this one that declares it. The FIRST one in the
+        // file was asked instead, so a `_x` in an earlier block that had nothing
+        // to do with this one turned the rule off for the name (GLB-204).
+        if let Some(decl_span) = self.declared_around(name) {
+            return Err(Diagnostic::error(format!(
+                "cannot access underscore variable '{}' from inner scope",
+                name
+            ))
+            .with_span(*usage_span)
+            .with_note(format!(
+                "'{}' was declared at {}:{}",
+                name, decl_span.start.line, decl_span.start.column
+            ))
+            // One line: a `\n` here printed its second half flush left,
+            // after the `= help:` block, where it read as a stray line.
+            .with_help(format!(
+                "underscore variables are strictly local to their declaration block: \
+                 '{}' was declared in an outer scope and cannot be accessed from nested blocks",
+                name
+            )));
         }
 
-        // Variable not found anywhere OR it's in unrelated scope - OK
-        // (undefined variable will be caught by normal checks if needed)
+        // Reading from OUTSIDE a name declared in an inner block used to say
+        // "cannot access underscore variable '_t' from outer scope", and then
+        // the ordinary check said "undefined variable '_t'" as well — one
+        // sentence that the name exists and is hidden, one that it does not
+        // exist. The second is the true one: a name declared inside a block
+        // is never visible outside it, underscore or not, and the same
+        // program without the `_` fails the same way. So the underscore
+        // was not the cause, and a reader who removed it was still stuck.
+        //
+        // The one shape that made the name really exist outside — `°_t`,
+        // anchored above the loop — is refused by the lexer now, which left
+        // this message no case of its own (GLB-039, decided 2026-09-24).
+
+        // Declared nowhere around: a sibling block has its own, and an undefined
+        // name is the ordinary check's.
         Ok(())
     }
 
-    /// Find which scope (if any) declares this _variable
-    fn find_underscore_var_scope(&self, name: &str) -> Option<ScopeId> {
-        for scope in &self.scopes {
-            if scope.underscore_vars.contains_key(name) {
-                return Some(scope.id);
+    /// Whether this block, or one around it, declares this _variable.
+    fn in_view(&self, name: &str) -> bool {
+        self.scopes[self.current].underscore_vars.contains_key(name) || self.declared_around(name).is_some()
+    }
+
+    /// Where the nearest block around the current one declares this _variable.
+    fn declared_around(&self, name: &str) -> Option<&Span> {
+        let mut scope = &self.scopes[self.current];
+        while let Some(parent) = scope.parent {
+            scope = &self.scopes[parent];
+            if let Some(span) = scope.underscore_vars.get(name) {
+                return Some(span);
             }
         }
         None
-    }
-
-    /// Check if ancestor_id is an ancestor of descendant_id
-    fn is_ancestor(&self, ancestor_id: ScopeId, descendant_id: ScopeId) -> bool {
-        if ancestor_id == descendant_id {
-            return false; // Same scope, not ancestor
-        }
-
-        let mut current = descendant_id;
-        while let Some(parent_id) = self.scopes[current].parent {
-            if parent_id == ancestor_id {
-                return true;
-            }
-            current = parent_id;
-        }
-        false
     }
 }
 
@@ -230,7 +209,7 @@ pub struct VariableDiagnostic {
 struct Outside {
     variables: HashMap<String, VariableInfo>,
     scope_vars: Vec<HashSet<String>>,
-    persisting: HashSet<String>,
+    homes: Vec<usize>,
 }
 
 /// Variable liveness analyzer
@@ -252,10 +231,23 @@ pub struct VariableAnalyzer {
     retired: Vec<VariableInfo>,
     /// Set of variable names currently in scope (for shadowing detection)
     current_scope_vars: Vec<HashSet<String>>,
-    /// Names written hot from above a loop (`°s = …`, `s = °s …`). Such a
-    /// variable lives in the scope that holds the loop, not in the loop's body,
-    /// so a later write outside the body still reaches it (GLB-105).
-    persisting: HashSet<String>,
+    /// The scopes a `°` can anchor a name to, innermost last, as indices of
+    /// `current_scope_vars`: the file's, function's or lambda's own, and one for
+    /// each loop open in it. A name born of `°` lives in one of these and not in
+    /// the block that marks it, so a later write there still reaches it
+    /// (GLB-105).
+    homes: Vec<usize>,
+    /// The hot names a loop declared before its body, and no statement read so
+    /// far has written.
+    unwritten: HashSet<String>,
+    /// The names read where no variable of the name is in sight. The type
+    /// checker reports each as undefined, and the same name is not reported as
+    /// unused beside it: `r = r + 1` is one mistake.
+    unknown: HashSet<String>,
+    /// The file's functions, which a call reads like a name.
+    functions: HashSet<String>,
+    /// Those the file assigns to as well, which is refused (MEM-7).
+    clashes: HashSet<String>,
     /// The names outside the function being analyzed, or `None` in the file's
     /// own code. A function is an environment of its own (MEM-2): its parameters
     /// and variables are other variables than the file's of the same name
@@ -279,7 +271,11 @@ impl VariableAnalyzer {
             variables: HashMap::new(),
             retired: Vec::new(),
             current_scope_vars: vec![HashSet::new()],
-            persisting: HashSet::new(),
+            homes: vec![0],
+            unwritten: HashSet::new(),
+            unknown: HashSet::new(),
+            functions: HashSet::new(),
+            clashes: HashSet::new(),
             outside: None,
             is_module: false,
             diagnostics: Vec::new(),
@@ -300,11 +296,20 @@ impl VariableAnalyzer {
         self.retired.clear();
         self.scope_depth = 0;
         self.current_scope_vars = vec![HashSet::new()];
-        self.persisting.clear();
+        self.homes = vec![0];
         self.outside = None;
         self.is_module = program.module_decl.is_some();
         self.scope_tree = ScopeTree::new();
         self.semantic_errors.clear();
+        self.unknown.clear();
+        self.functions = program.statements.iter().filter_map(|s| match s {
+            Statement::FunctionDecl(f) => Some(f.name.clone()),
+            _ => None,
+        }).collect();
+        self.clashes = program.statements.iter().filter_map(|s| match s {
+            Statement::Assignment(a) if self.functions.contains(&a.name) => Some(a.name.clone()),
+            _ => None,
+        }).collect();
 
         // Analyze all statements in the program
         for statement in &program.statements {
@@ -387,6 +392,13 @@ impl VariableAnalyzer {
             }
         }
 
+        if !self.functions.contains(name)
+            && !self.current_scope_vars.iter().any(|scope| scope.contains(name))
+            && !self.outside.as_ref().is_some_and(|o| o.variables.contains_key(name))
+        {
+            self.unknown.insert(name.to_string());
+        }
+
         // A script's function that reads the file's variable is refused by the
         // type checker; the read still counts, so the error comes alone.
         if let Some(info) = self.find_mut(name) {
@@ -412,8 +424,7 @@ impl VariableAnalyzer {
     /// The variable `name` means here: the function's own, or the file's. One
     /// the function had in a block that has ended is not it, if the file has one.
     fn find_mut(&mut self, name: &str) -> Option<&mut VariableInfo> {
-        let gone = !self.persisting.contains(name)
-            && !self.current_scope_vars.iter().any(|scope| scope.contains(name));
+        let gone = !self.current_scope_vars.iter().any(|scope| scope.contains(name));
         if let Some(outside) = &mut self.outside {
             if gone && outside.variables.contains_key(name) {
                 return outside.variables.get_mut(name);
@@ -442,8 +453,7 @@ impl VariableAnalyzer {
         };
         name.starts_with('_')
             || ((self.is_module || info.is_const)
-                && (outside.persisting.contains(name)
-                    || outside.scope_vars.iter().any(|scope| scope.contains(name))))
+                && outside.scope_vars.iter().any(|scope| scope.contains(name)))
     }
 
     /// Set the file's names aside: what follows is a function's.
@@ -451,7 +461,7 @@ impl VariableAnalyzer {
         self.outside = Some(Outside {
             variables: std::mem::take(&mut self.variables),
             scope_vars: std::mem::replace(&mut self.current_scope_vars, vec![HashSet::new()]),
-            persisting: std::mem::take(&mut self.persisting),
+            homes: std::mem::replace(&mut self.homes, vec![0]),
         });
         self.enter_scope();
     }
@@ -463,7 +473,7 @@ impl VariableAnalyzer {
             let own = std::mem::replace(&mut self.variables, outside.variables);
             self.retired.extend(own.into_values());
             self.current_scope_vars = outside.scope_vars;
-            self.persisting = outside.persisting;
+            self.homes = outside.homes;
         }
     }
 
@@ -476,15 +486,34 @@ impl VariableAnalyzer {
     /// its own scope, `>> x` after either is undefined — came out as one
     /// variable written twice, `assigned but never read` at the first site and
     /// nothing at the second (GLB-105, decided 2026-10-07; the iterator's
-    /// version of it was GLB-003, `bind_iterator` below). A `_name` keeps the
-    /// old rule: its scope is the scope tree's business.
+    /// version of it was GLB-003, `bind_iterator` below). The scopes of a `_name`
+    /// are in the scope tree, and it kept the old rule until GLB-204.
     fn reaches_existing(&self, name: &str) -> bool {
         if !self.variables.contains_key(name) {
             return self.reaches_outside(name);
         }
-        name.starts_with('_')
-            || self.persisting.contains(name)
+        self.scope_tree.in_view(name)
             || self.current_scope_vars.iter().any(|scope| scope.contains(name))
+    }
+
+    /// Declare a hot name before the loop body that marks it. Not a `_name`: its
+    /// scope is the block that writes it, which the scope tree keeps.
+    fn announce(&mut self, name: String, at: Span, home: usize) {
+        if !name.starts_with('_') && !self.reaches_existing(&name) {
+            self.unwritten.insert(name.clone());
+            self.declare_hot(name, at, home);
+        }
+    }
+
+    /// Declare a name in the scope its `°` anchors it to.
+    fn declare_hot(&mut self, name: String, at: Span, home: usize) {
+        self.declare_variable(name.clone(), at, false);
+        if home + 1 < self.current_scope_vars.len() {
+            if let Some(here) = self.current_scope_vars.last_mut() {
+                here.remove(&name);
+            }
+            self.current_scope_vars[home].insert(name);
+        }
     }
 
     /// A loop iterator binds the way `m = …` binds a visible name: a name in
@@ -509,23 +538,43 @@ impl VariableAnalyzer {
     fn analyze_statement(&mut self, stmt: &Statement) {
         match stmt {
             Statement::Assignment(assignment) => {
+                // The statement a loop announced this name for: what it reads
+                // of the name itself — `total = °total + n` — is its first use
+                // and not a read of the result.
+                let announced = assignment.anchor.is_some() && self.unwritten.remove(&assignment.name);
+                // Nor is it a read of another variable of the name, in a block
+                // that has ended: `? c { x = 9 }` and then `°x += 1`.
+                let first_use = announced
+                    || (assignment.anchor.is_some() && !self.reaches_existing(&assignment.name));
+                let read_before = self.variables.get(&assignment.name).map(|v| v.usage_spans.len());
                 // First analyze the value expression (to track variable usage)
+                let unknown = first_use && self.unknown.contains(&assignment.name);
                 self.analyze_expr(&assignment.value);
-                if assignment.pre_hot {
-                    self.persisting.insert(assignment.name.clone());
+                if first_use {
+                    if !unknown {
+                        self.unknown.remove(&assignment.name);
+                    }
+                    if let (Some(info), Some(n)) = (self.variables.get_mut(&assignment.name), read_before) {
+                        info.usage_spans.truncate(n);
+                    }
                 }
 
                 // Then record the assignment
-                if !self.reaches_existing(&assignment.name) {
+                if announced {
+                    // Declared where the loop starts.
+                } else if self.reaches_existing(&assignment.name) {
+                    // Reassignment
+                    self.assign_variable(&assignment.name, assignment.span);
+                } else if assignment.anchor.is_some() && !assignment.name.starts_with('_') {
+                    let home = *self.homes.last().expect("the file is a home");
+                    self.declare_hot(assignment.name.clone(), assignment.span, home);
+                } else {
                     // First assignment - declaration
                     self.declare_variable(
                         assignment.name.clone(),
                         assignment.span,
                         false,
                     );
-                } else {
-                    // Reassignment
-                    self.assign_variable(&assignment.name, assignment.span);
                 }
             }
 
@@ -606,6 +655,18 @@ impl VariableAnalyzer {
                     self.analyze_expr(iterable);
                 }
 
+                // A name the body marks with `°` is there from the second
+                // pass on, so a read written before the mark is a read of it.
+                let hot = zymbol_ast::HotNames::of_loop(&loop_stmt.body);
+                let mut turned: Vec<String> = loop_stmt.iterator_var.iter().cloned().collect();
+                if let Some(pattern) = &loop_stmt.iterator_pattern {
+                    turned.extend(pattern.bound_names());
+                }
+                let above = *self.homes.last().expect("the file is a home");
+                for (name, at) in hot.above.into_iter().filter(|(n, _)| !turned.contains(n)) {
+                    self.announce(name, at, above);
+                }
+
                 // Enter loop body scope first
                 self.enter_scope();
 
@@ -634,12 +695,19 @@ impl VariableAnalyzer {
                     }
                 }
 
+                let own = self.current_scope_vars.len() - 1;
+                self.homes.push(own);
+                for (name, at) in hot.here {
+                    self.announce(name, at, own);
+                }
+
                 // Analyze loop body statements (don't use analyze_block to avoid double scope entry)
                 for statement in &loop_stmt.body.statements {
                     self.analyze_statement(statement);
                 }
 
                 // Exit loop body scope
+                self.homes.pop();
                 self.exit_scope();
             }
 
@@ -852,10 +920,6 @@ impl VariableAnalyzer {
             Expr::Identifier(ident) => {
                 // This is a variable usage
                 self.use_variable(&ident.name, ident.span);
-                // `s = °s …` anchors `s` above the loop (see `persisting`).
-                if ident.pre_hot {
-                    self.persisting.insert(ident.name.clone());
-                }
             }
 
             Expr::Binary(binary) => {
@@ -876,6 +940,7 @@ impl VariableAnalyzer {
 
             Expr::Lambda(lambda) => {
                 self.enter_scope();
+                let homes = std::mem::replace(&mut self.homes, vec![self.current_scope_vars.len() - 1]);
 
                 // A parameter shadows an outer name for the body only. Declarations
                 // are indexed by name, so lift the outer entry out and put it back
@@ -911,6 +976,7 @@ impl VariableAnalyzer {
                     }
                 }
 
+                self.homes = homes;
                 self.exit_scope();
             }
 
@@ -1245,6 +1311,13 @@ impl VariableAnalyzer {
                 .cmp(&(b.declaration_span.start.line, b.declaration_span.start.column, &b.name))
         });
         for var_info in vars {
+            // The name of a function too: the type checker refuses it, and that
+            // is the one mistake there is.
+            if self.clashes.contains(&var_info.name)
+                && self.variables.get(&var_info.name).is_some_and(|v| std::ptr::eq(v, var_info)) {
+                continue;
+            }
+
             // Skip underscore-prefixed variables (intentionally unused)
             if var_info.name.starts_with('_') {
                 continue;
@@ -1260,6 +1333,8 @@ impl VariableAnalyzer {
                     span: var_info.declaration_span,
                     help: Some("consider removing this constant".to_string()),
                 });
+            } else if self.unknown.contains(&var_info.name) {
+                // Undefined where it is read, which is said already.
             } else if var_info.is_unused() {
                 self.diagnostics.push(VariableDiagnostic {
                     severity: Severity::Warning,

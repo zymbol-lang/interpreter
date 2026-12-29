@@ -207,7 +207,7 @@ impl<W: Write> Interpreter<W> {
                 // a function in plain view while `h = f` … `h =>` matched.
                 let named_function = match self.get_variable(name) {
                     Some(_) => None,
-                    None => self.functions.get(name)
+                    None => self.functions.borrow().get(name)
                         .map(|def| Value::function(self.func_def_to_value(def))),
                 };
                 if let Some(function) = named_function {

@@ -157,47 +157,6 @@ impl<W: Write> Interpreter<W> {
                 }
             }
         }
-        // Hot/pre_hot RHS: c = c°/°c + a — eval right first to infer neutral type, then init left
-        //
-        // `Concat` is here for the same reason `Add` is: `s = °s "x"` is the
-        // string accumulator GUIDE.md documents, and without this branch the
-        // `°s` was evaluated as a variable that does not exist yet — so the
-        // tree-walker refused the program while the VM answered `0xxx` and the
-        // browser engine answered `0`. Three engines, three answers, on a form
-        // the guide gives as an example (GLB-002).
-        //
-        // The neutral follows the OPERATOR, not the operand: juxtaposition
-        // joins text, so its neutral is the empty string whatever is on the
-        // right. `+` keeps inferring from the right-hand value, because there
-        // it is the operand that decides between Int and Float.
-        if matches!(binary.op, BinaryOp::Add | BinaryOp::Concat) {
-            if let Expr::Identifier(ident) = binary.left.unwrap_group() {
-                if (ident.hot || ident.pre_hot) && self.get_variable(&ident.name).is_none() {
-                    let right_val = self.eval_expr(&binary.right)?;
-                    let neutral = if binary.op == BinaryOp::Concat {
-                        Value::String(String::new().into())
-                    } else {
-                        match &right_val {
-                            Value::String(_) => Value::String(String::new().into()),
-                            Value::Float(_)  => Value::Float(0.0),
-                            _                => Value::Int(0),
-                        }
-                    };
-                    if ident.pre_hot {
-                        self.set_above_nearest_loop(&ident.name, neutral);
-                    } else {
-                        self.set_variable(&ident.name, neutral);
-                    }
-                    let left_val = self.eval_expr(&binary.left)?;
-                    return if binary.op == BinaryOp::Concat {
-                        self.eval_concat(&left_val, &right_val, &binary.span)
-                    } else {
-                        self.eval_add(&left_val, &right_val, &binary.span)
-                    };
-                }
-            }
-        }
-
         // Slow path: full eval
         let left = self.eval_expr(&binary.left)?;
         let right = self.eval_expr(&binary.right)?;

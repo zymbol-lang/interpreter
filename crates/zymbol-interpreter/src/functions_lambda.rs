@@ -44,6 +44,7 @@ impl<W: Write> Interpreter<W> {
             // an import written after one. So by the time any lambda is
             // evaluated, every alias the file will ever have is already in.
             module_aliases: self.import_aliases.clone(),
+            functions: Rc::clone(&self.functions),
         }))
     }
 
@@ -116,6 +117,11 @@ impl<W: Write> Interpreter<W> {
             });
         }
 
+        // A named function runs as a direct call to it does.
+        if let crate::FnIdentity::Named(def) = &func.identity {
+            return self.run_function(Rc::clone(def), &[], arg_values, Vec::new(), None, None, Some(&func));
+        }
+
         // HOF fast path: expression lambda with no captures.
         // Expression bodies cannot contain assignment statements, so they cannot
         // write to any outer scope. A simple push_scope/pop_scope is sufficient —
@@ -139,6 +145,7 @@ impl<W: Write> Interpreter<W> {
                 };
                 // Pop the scope on the error path too, or the lambda's params
                 // leak into the caller's scope view (L16 family).
+                let caller_functions = self.enter_file_of(&func);
                 let call_line = self.cur_stmt_line;
                 let mut result = self.eval_expr(expr);
                 // A `$!!` in the body raised an early return. This path skips
@@ -157,6 +164,9 @@ impl<W: Write> Interpreter<W> {
                 }
                 if let Some(saved) = saved_aliases {
                     self.import_aliases = saved;
+                }
+                if let Some(table) = caller_functions {
+                    self.functions = table;
                 }
                 self.pop_scope();
                 // Returned: the line is the caller's again (GLB-106).
@@ -202,6 +212,7 @@ impl<W: Write> Interpreter<W> {
         // scope_stack was swapped out by take_call_state, so every exit path
         // (including errors) must run restore_call_state or the caller's
         // variables vanish after a caught error.
+        let caller_functions = self.enter_file_of(&func);
         let call_line = self.cur_stmt_line;
         let result: Result<Value> = match &func.body {
             // A `<~` in a `??` arm of the body unwinds out of it, and the
@@ -235,11 +246,22 @@ impl<W: Write> Interpreter<W> {
         };
 
         self.restore_call_state(saved);
+        if let Some(table) = caller_functions {
+            self.functions = table;
+        }
         // Returned: the line is the caller's again (GLB-106).
         if result.is_ok() {
             self.cur_stmt_line = call_line;
         }
         result
+    }
+
+    /// Puts in view the functions of the file `func` was written in, and gives
+    /// back the caller's when they were others.
+    #[inline]
+    fn enter_file_of(&mut self, func: &FunctionValue) -> Option<crate::FunctionTable> {
+        (!Rc::ptr_eq(&self.functions, &func.functions))
+            .then(|| std::mem::replace(&mut self.functions, Rc::clone(&func.functions)))
     }
 
     /// Evaluate a function call
@@ -257,33 +279,37 @@ impl<W: Write> Interpreter<W> {
                     return self.eval_lambda_call(func, arg_values, &call.span);
                 }
 
+                // A name of the running function hides the file's function
+                // (MEM-2), whatever it holds (GLB-192).
+                if self.get_variable(&ident.name).is_some() {
+                    return Err(RuntimeError::kinded(
+                        "Type",
+                        format!("'{}' is not a function", ident.name),
+                        call.span,
+                    ));
+                }
+
                 // A lambda variable ended with `\` is not a missing function:
                 // say what happened, as the VM and zyjs do (ZYTW-007, step P4.7).
-                if !self.functions.contains_key(&ident.name) {
+                if !self.functions.borrow().contains_key(&ident.name) {
                     self.check_variable_alive(&ident.name, &call.span)?;
                 }
 
                 // Not a lambda variable - look up as traditional function
-                let func_def = self.functions.get(&ident.name).cloned().ok_or_else(|| {
-                    // A name that EXISTS and holds something else is not a
-                    // missing function, and saying so sent the reader looking
-                    // for one that was never absent (GLB-034, decided
-                    // 2026-09-22). A name that is genuinely undefined never
-                    // reaches here — the analyzer refuses it statically — but
-                    // the distinction is made anyway, because a diagnostic that
-                    // depends on another pass running first is one bug away
-                    // from lying.
-                    if self.get_variable(&ident.name).is_some() {
-                        RuntimeError::kinded(
+                let func_def = self.functions.borrow().get(&ident.name).cloned().ok_or_else(|| {
+                    // The analyzer refuses a name nothing defines, so inside a
+                    // function this one is a variable of the file that holds
+                    // something else — `file_vars` keeps only what can be called.
+                    if self.call_depth > 0 {
+                        return RuntimeError::kinded(
                             "Type",
                             format!("'{}' is not a function", ident.name),
                             call.span,
-                        )
-                    } else {
-                        RuntimeError::Generic {
-                            message: format!("undefined function: '{}'", ident.name),
-                            span: call.span,
-                        }
+                        );
+                    }
+                    RuntimeError::Generic {
+                        message: format!("undefined function: '{}'", ident.name),
+                        span: call.span,
                     }
                 })?;
 
@@ -368,30 +394,26 @@ impl<W: Write> Interpreter<W> {
     }
 
     /// Convert a named FunctionDef into a first-class FunctionValue.
-    /// Selectively captures only the variables referenced in the function body
-    /// from the current scope, so the result behaves like a closure.
+    ///
+    /// It captures nothing: a function sees its parameters, its own names and the
+    /// constants (MEM-2), called by its name or through a value. It captured what
+    /// its body names from wherever it was read, so with `h(g) { <~ f }` the `g`
+    /// that `f` calls was the parameter of `h` (GLB-200), and a function handed
+    /// out by a module worked on a copy of the module's state (GLB-201). The call
+    /// goes through `run_function`, as a direct one, which has the body.
     pub(crate) fn func_def_to_value(&self, func_def: &Rc<FunctionDef>) -> FunctionValue {
-        let FunctionDef::Zymbol { parameters, body, .. } = func_def.as_ref() else {
+        let FunctionDef::Zymbol { parameters, .. } = func_def.as_ref() else {
             // Native functions cannot be used as first-class values in v0.0.6.
             return FunctionValue {
                 identity: crate::FnIdentity::Native,
                 params: vec![],
-                body: zymbol_ast::LambdaBody::Block(
-                    zymbol_ast::Block::new(vec![], zymbol_span::Span::new(
-                        zymbol_span::Position::start(),
-                        zymbol_span::Position::start(),
-                        zymbol_span::FileId(0),
-                    ))
-                ),
+                body: no_body(),
                 captures: Rc::new(std::collections::HashMap::new()),
                 is_named_fn: false,
                 module_aliases: crate::ModuleAliases::default(),
+                functions: Default::default(),
             };
         };
-        let mut refs = HashSet::new();
-        let mut locals: HashSet<String> = parameters.iter().map(|p| p.name.clone()).collect();
-        collect_refs_in_stmts(&body.statements, &mut locals, &mut refs);
-        let captures = self.capture_only(&refs);
         FunctionValue {
             // The DEFINITION, not this conversion: a named function becomes a
             // value afresh on every lookup, so `a = uno` and `b = uno` build two
@@ -399,10 +421,11 @@ impl<W: Write> Interpreter<W> {
             // `Rc<FunctionDef>` (BUG-ZYB-012).
             identity: crate::FnIdentity::Named(Rc::clone(func_def)),
             params: parameters.iter().map(|p| p.name.clone()).collect(),
-            body: zymbol_ast::LambdaBody::Block(body.clone()),
-            captures: Rc::new(captures),
+            body: no_body(),
+            captures: Rc::new(std::collections::HashMap::new()),
             is_named_fn: true,
             module_aliases: self.import_aliases.clone(),
+            functions: Rc::clone(&self.functions),
         }
     }
 
@@ -501,7 +524,7 @@ impl<W: Write> Interpreter<W> {
         }
 
         // Zymbol function: destructure the enum — unreachable arm is dead code after the guard above.
-        let FunctionDef::Zymbol { parameters, body, origin_module_path, auto_free } = func_def.as_ref() else {
+        let FunctionDef::Zymbol { parameters, .. } = func_def.as_ref() else {
             unreachable!()
         };
 
@@ -556,6 +579,30 @@ impl<W: Write> Interpreter<W> {
             }
         }
 
+        self.run_function(Rc::clone(&func_def), arguments, arg_values, lent, module_info, func_name, None)
+    }
+
+    /// Run a function of the program over arguments that have a value already.
+    ///
+    /// `arguments` is where an output parameter is written back, and `lent` which
+    /// of them were moved out of the caller. Both are empty for a call through a
+    /// value (`f = g  f(1)`, `arr$> g`), which gives `through`: the value knows the
+    /// file it was written in, and the caller may be another.
+    #[allow(clippy::too_many_arguments)]
+    fn run_function(
+        &mut self,
+        func_def: Rc<FunctionDef>,
+        arguments: &[zymbol_ast::Expr],
+        mut arg_values: Vec<Value>,
+        lent: Vec<usize>,
+        module_info: Option<(String, std::path::PathBuf)>,
+        func_name: Option<&str>,
+        through: Option<&FunctionValue>,
+    ) -> Result<Value> {
+        let FunctionDef::Zymbol { parameters, body, origin_module_path, auto_free } = func_def.as_ref() else {
+            unreachable!()
+        };
+
         // Determine the module whose state this frame executes against (MM-2):
         // - alias:: calls carry module_info (re-export adapters redirect via
         //   origin_module_path — BUG-001);
@@ -583,8 +630,6 @@ impl<W: Write> Interpreter<W> {
         // than from the caller's scope, because capturing from the CALLER would
         // be dynamic scoping: `f` called inside `g` would see `g`'s locals.
         //
-        // The body's free names are collected the same way `func_def_to_value`
-        // collects them, so the two paths agree about what a function sees.
         // A function that names nothing from outside collects nothing and pays
         // nothing, which is almost all of them.
         let captured: Vec<(String, Value)> = if self.file_vars.is_empty() {
@@ -618,7 +663,7 @@ impl<W: Write> Interpreter<W> {
                     std::mem::take(&mut module.dead_variables),
                     module.const_names.clone(),
                     module.import_aliases.clone(),
-                    want_functions.then(|| module.all_functions.clone()),
+                    want_functions.then(|| Rc::clone(&module.all_functions)),
                 )
             });
             if let Some((vars, dead, const_names, import_aliases, all_functions)) = prepared {
@@ -659,18 +704,24 @@ impl<W: Write> Interpreter<W> {
                 scope.reserve(parameters.len() + captured.len());
             }
             // Captures go in BEFORE the parameters, so a parameter of the same
-            // name shadows one — the order `func_def_to_value`'s path already uses.
+            // name shadows one.
             for (name, value) in captured {
                 self.set_variable_new(&name, value);
             }
             // Inherit caller's import aliases so module calls (alias::fn()) resolve correctly.
-            self.import_aliases = saved.import_aliases.clone();
+            self.import_aliases = match through {
+                Some(func) => func.module_aliases.clone(),
+                None => saved.import_aliases.clone(),
+            };
             // Forward constants (:=) visible in the caller's frame into the fresh
             // isolated scope, and re-mark them (MM-9) so the next frame in the
             // chain forwards them again. Root-scope constants additionally resolve
             // through global_consts at any depth; this loop covers block-local
             // constants declared before the call site.
-            for (scope, const_set) in saved.scope_stack.iter().zip(saved.const_vars_stack.iter()) {
+            // Not through a value: the caller may be another file, and its
+            // constants are none of this function's.
+            let forwarded = if through.is_some() { 0 } else { saved.scope_stack.len() };
+            for (scope, const_set) in saved.scope_stack.iter().zip(saved.const_vars_stack.iter()).take(forwarded) {
                 for const_name in const_set {
                     if let Some(value) = scope.get(const_name) {
                         self.set_variable(const_name, value.clone());
@@ -680,6 +731,7 @@ impl<W: Write> Interpreter<W> {
             }
             None
         };
+        let saved_functions = saved_functions.or_else(|| through.and_then(|func| self.enter_file_of(func)));
 
         // QW8: move values out of arg_values instead of cloning
         // set_variable_new: skip scope-stack scan for Normal params (fresh isolated scope)
@@ -804,7 +856,7 @@ impl<W: Write> Interpreter<W> {
             let mut updates = Vec::new();
             for (i, param) in parameters.iter().enumerate() {
                 if matches!(param.kind, ParameterKind::Output) {
-                    if let Expr::Identifier(ident) = arguments[i].unwrap_group() {
+                    if let Some(Expr::Identifier(ident)) = arguments.get(i).map(|a| a.unwrap_group()) {
                         // Moved, not cloned: this frame is over.
                         let value = self.take_variable(&param.name).unwrap_or(Value::Unit);
                         updates.push((ident.name.clone(), value));
@@ -829,6 +881,15 @@ impl<W: Write> Interpreter<W> {
         self.cur_stmt_line = call_line;
         Ok(return_value)
     }
+}
+
+/// The body of a function value whose definition has it.
+fn no_body() -> zymbol_ast::LambdaBody {
+    zymbol_ast::LambdaBody::Block(zymbol_ast::Block::new(vec![], zymbol_span::Span::new(
+        zymbol_span::Position::start(),
+        zymbol_span::Position::start(),
+        zymbol_span::FileId(0),
+    )))
 }
 
 // ── Free-variable collection for efficient closure capture ────────────────────

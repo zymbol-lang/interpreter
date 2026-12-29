@@ -343,9 +343,11 @@ tui_block_stmt = ">>|" , block ;
   slots, both written; a variable must eval to a tuple of two Ints.
 *)
 output_pos_stmt =
-    ">>~" , ( sparse_pos_tuple | identifier ) , ">" , { output_item }
-  | ">>~" , ( "(" , expression , "," , expression , ")" | identifier )
+    ">>~" , ( sparse_pos_tuple | place ) , ">" , { output_item }
+  | ">>~" , ( "(" , expression , "," , expression , ")" | place )
   ;
+
+place = identifier , { postfix_op } ;    (* at, d.at, ps[1] *)
 
 sparse_pos_tuple =
     "(" , pos_slot , "," , pos_slot , [ "," , pos_slot , [ "," , pos_slot , [ "," , pos_slot ] ] ] , ")"
@@ -520,8 +522,8 @@ try_stmt =
   With a pattern: @ (k, v) : pairs { body }   (v0.0.9)
   Labeled: @:label { body }   (the label token is @:identifier)
 
-  Legacy fused labels (@label, merged with @ at lex time) are still accepted
-  for backward compatibility but @:name is the canonical form.
+  The colon is what makes a label. @n { body } is @ n { body }: n executions.
+  The fused label (@label) was replaced by @:label in v0.0.4.
 *)
 loop_stmt =
     loop_head , block
@@ -991,12 +993,12 @@ hof_callable = lambda_expr | identifier ;
   All four boundary variants are supported; start/end may be negative.
 *)
 collection_remove_positional =
-    "$-[" , expr , "]"                         (* single index:    arr$-[i] *)
-  | "$-[" , expr , ".." , expr , "]"           (* explicit range:  arr$-[start..end] *)
-  | "$-[" , ".." , expr , "]"                  (* open start:      arr$-[..end] *)
-  | "$-[" , expr , ".." , "]"                  (* open end:        arr$-[start..] *)
-  | "$-[" , ".." , "]"                         (* remove all:      arr$-[..] *)
-  | "$-[" , expr , ":" , expr , "]"            (* count-based:     arr$-[start:count] *)
+    "$-[" , addition_expr , "]"               (* single index:    arr$-[i] *)
+  | "$-[" , addition_expr , ".." , addition_expr , "]" (* explicit range:  arr$-[start..end] *)
+  | "$-[" , ".." , addition_expr , "]"        (* open start:      arr$-[..end] *)
+  | "$-[" , addition_expr , ".." , "]"        (* open end:        arr$-[start..] *)
+  | "$-[" , ".." , "]"                        (* remove all:      arr$-[..] *)
+  | "$-[" , addition_expr , ":" , addition_expr , "]" (* count-based:     arr$-[start:count] *)
   ;
 
 (*
@@ -1018,10 +1020,10 @@ nav_index_expr = postfix_expr , nav_index ;
   start/end may be negative (counts from end).
 *)
 collection_slice =
-    "$[" , expr , ".." , expr , "]"            (* explicit range:  arr$[start..end] *)
-  | "$[" , ".." , expr , "]"                   (* open start:      arr$[..end] *)
-  | "$[" , expr , ".." , "]"                   (* open end:        arr$[start..] *)
-  | "$[" , expr , ":" , expr , "]"             (* count-based:     arr$[start:count] *)
+    "$[" , addition_expr , ".." , addition_expr , "]" (* explicit range:  arr$[start..end] *)
+  | "$[" , ".." , addition_expr , "]"         (* open start:      arr$[..end] *)
+  | "$[" , addition_expr , ".." , "]"         (* open end:        arr$[start..] *)
+  | "$[" , addition_expr , ":" , addition_expr , "]" (* count-based:     arr$[start:count] *)
   ;
 
 

@@ -371,7 +371,7 @@ Both forms are preserved by the formatter. There are no doc-comments.
 
 Whitespace (spaces, tabs, newlines) is **not significant** as a token separator — operators and identifiers may appear adjacent to each other without spaces. Newlines do not terminate statements; all statements must be explicitly terminated.
 
-Exception: `@label` — the `@` loop operator and a following identifier are lexed as a single `AtLabel` token with no intervening space. Adding a space changes the meaning: `@ label` starts a new loop iteration with `label` as the first expression.
+`@n { … }` is `@ n { … }`: a loop that goes round `n` times. A loop label is written with a colon, `@:label` ([§8](#8-loops)), and `@:`, the name and a closing `!` or `>` are one token, with no space inside.
 
 ### String Literals
 

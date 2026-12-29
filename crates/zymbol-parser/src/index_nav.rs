@@ -168,9 +168,16 @@ impl Parser {
         }))
     }
 
-    /// Parse a group: `[nav_path (, nav_path)*]`  (the opening `[` is peeked, not consumed).
+    /// Parse a group: `[nav_path (, nav_path)*]`  (the opening `[` not consumed yet).
     fn parse_extract_group(&mut self) -> Result<ExtractGroup, Diagnostic> {
-        // Consume inner `[`
+        // The `[` of a group after `;`: any token used to be taken for it, so
+        // `m[[1>1] ; (2>3]]` was read as a second group (GLB-193).
+        let open = self.peek().clone();
+        if !matches!(open.kind, TokenKind::LBracket) {
+            return Err(Diagnostic::error("expected '[' to open extraction group")
+                .with_span(open.span)
+                .with_help("each group must be wrapped: [path] or [path1, path2]"));
+        }
         self.advance();
 
         let mut paths = Vec::new();

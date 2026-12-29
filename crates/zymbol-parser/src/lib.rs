@@ -41,6 +41,10 @@ pub struct Parser {
     /// one, a `|` closes it; outside, a `|` opens the bare bars `|expr|` (D-25)
     /// and can follow a value on the same line: `s = "a" |n|`.
     bar_depth: u32,
+    /// The names written with `°` so far, in the environment being read: what
+    /// `Assignment::anchor` is decided from. A lambda's body and a block have
+    /// their own, which end with them.
+    marked: Vec<(String, zymbol_ast::HotAnchor)>,
 }
 
 impl Parser {
@@ -50,6 +54,7 @@ impl Parser {
             current: 0,
             diagnostics: Vec::new(),
             bar_depth: 0,
+            marked: Vec::new(),
         }
     }
 
@@ -284,6 +289,14 @@ impl Parser {
         }
     }
 
+    /// True when the token after this one is `open` and stands on its line: on
+    /// the next one it opens a statement — `a` and then `(b, c) = t` — and not
+    /// the arguments or the index of what came before (GLB-193).
+    fn next_opens(&self, open: TokenKind) -> bool {
+        self.peek_ahead(1)
+            .is_some_and(|t| t.kind == open && t.span.start.line == self.peek().span.end.line)
+    }
+
     /// True when `name[…]` at statement position is an indexed *assignment*
     /// (`arr[i] = v`, `arr[i] += v`) rather than an edit statement
     /// (`arr[i]$~ v`) or anything else that merely starts with a bracket.
@@ -351,6 +364,7 @@ impl Parser {
                 // scoping would find.
                 hot: root.hot,
                 pre_hot: root.pre_hot,
+                anchor: zymbol_ast::HotAnchor::of(root.hot, root.pre_hot),
                 sugar: AssignSugar::InPlaceEdit,
                 written,
             }))
@@ -514,7 +528,7 @@ impl Parser {
             TokenKind::CliArgsCapture => self.parse_cli_args_capture(),
             TokenKind::Question => self.parse_if(),
             TokenKind::DoubleQuestion => self.parse_match_statement(),
-            TokenKind::At | TokenKind::AtLabel(_) | TokenKind::AtColonLabel(_) => self.parse_loop(),
+            TokenKind::At | TokenKind::AtColonLabel(_) => self.parse_loop(),
             TokenKind::AtBreak | TokenKind::AtColonLabelBreak(_) => self.parse_break(),
             TokenKind::AtContinue | TokenKind::AtColonLabelContinue(_) => self.parse_continue(),
             TokenKind::AtTilde => self.parse_sleep(),
@@ -539,7 +553,7 @@ impl Parser {
                     return self.parse_function_call_statement();
                 }
 
-                if self.peek_ahead(1).map(|t| matches!(t.kind, TokenKind::LParen)).unwrap_or(false) {
+                if self.peek_ahead(1).is_some_and(|t| matches!(t.kind, TokenKind::LParen)) {
                     // It's either a function declaration or a function call statement
                     // We need to scan for the closing ) and check if there's a { after it
 
@@ -570,9 +584,12 @@ impl Parser {
 
                     if has_block {
                         self.parse_function_decl()
-                    } else {
+                    } else if self.next_opens(TokenKind::LParen) {
                         // Function call as statement (discard return value)
                         self.parse_function_call_statement()
+                    } else {
+                        // The `(` is on the next line, and opens a statement
+                        self.parse_expr_or_edit_statement()
                     }
                 } else {
                     // If next token is an assignment operator, route to parse_assignment.
@@ -600,9 +617,7 @@ impl Parser {
                         // actual indexed *assignment* belongs in
                         // `parse_assignment`; `arr[2]$~ 99` is an edit statement
                         // and is parsed as the expression it is (decision 12).
-                        || (matches!(self.peek_ahead(1).map(|t| t.kind.clone()),
-                                     Some(TokenKind::LBracket))
-                            && self.is_indexed_assignment());
+                        || (self.next_opens(TokenKind::LBracket) && self.is_indexed_assignment());
                     if is_assignment_op {
                         self.parse_assignment()
                     } else {
@@ -636,9 +651,7 @@ impl Parser {
                     // they were refused WITH was the last caller of the
                     // withdrawn indexed assignment's message, whose help taught
                     // `arr[i] = val` (GLB-027).
-                    || (matches!(self.peek_ahead(1).map(|t| t.kind.clone()),
-                                 Some(TokenKind::LBracket))
-                        && self.is_indexed_assignment());
+                    || (self.next_opens(TokenKind::LBracket) && self.is_indexed_assignment());
                 if is_assignment_op {
                     self.parse_assignment()
                 } else {
@@ -669,9 +682,7 @@ impl Parser {
                         | TokenKind::MinusMinus
                     ))
                     .unwrap_or(false)
-                    || (matches!(self.peek_ahead(1).map(|t| t.kind.clone()),
-                                 Some(TokenKind::LBracket))
-                        && self.is_indexed_assignment());
+                    || (self.next_opens(TokenKind::LBracket) && self.is_indexed_assignment());
                 if is_assignment_op {
                     self.parse_assignment()
                 } else {
@@ -797,10 +808,12 @@ impl Parser {
                 .with_help("blocks must be enclosed in braces"));
         }
         self.advance(); // consume {
+        let marked = self.marked.len();
 
         let mut statements = Vec::new();
 
         while !matches!(self.peek().kind, TokenKind::RBrace) && !self.is_at_end() {
+            self.marked.truncate(marked);
             let stmt_start = self.current;
             match self.parse_statement() {
                 Ok(stmt) => {
@@ -844,6 +857,7 @@ impl Parser {
             }
         }
 
+        self.marked.truncate(marked);
         let end_token = self.peek().clone();
         if !matches!(end_token.kind, TokenKind::RBrace) {
             // A string that never closed swallows whatever follows it, braces
@@ -971,7 +985,8 @@ impl Parser {
                         name.clone()
                     } else {
                         return Err(Diagnostic::error("expected field name after '.'")
-                            .with_span(field_token.span));
+                            .with_span(field_token.span)
+                            .with_help("member access requires a field name: object.field"));
                     };
                     self.advance();
                     let span = expr.span().to(&field_token.span);
@@ -987,7 +1002,7 @@ impl Parser {
                     let mut out_args: Vec<usize> = Vec::new();
                     if !matches!(self.peek().kind, TokenKind::RParen) {
                         loop {
-                            arguments.push(self.parse_expr()?);
+                            arguments.push(self.parse_expr_juxt()?);
                             // `x<~` — the call-site output mark (REFERENCE.md L36)
                             if matches!(self.peek().kind, TokenKind::Return) {
                                 self.advance();
@@ -1388,6 +1403,21 @@ impl Parser {
                 TokenKind::DollarLt => {
                     expr = self.parse_collection_reduce(expr)?;
                 }
+                TokenKind::DollarPlusLBracket => {
+                    expr = self.parse_collection_insert(expr)?;
+                }
+                TokenKind::DollarMinusLBracket => {
+                    expr = self.parse_collection_remove_positional(expr)?;
+                }
+                TokenKind::DollarCaretPlus => {
+                    expr = self.parse_collection_sort(expr, true)?;
+                }
+                TokenKind::DollarCaretMinus => {
+                    expr = self.parse_collection_sort(expr, false)?;
+                }
+                TokenKind::DollarCaret => {
+                    expr = self.parse_collection_sort_custom(expr)?;
+                }
                 TokenKind::HashQuestion => {
                     let start_span = expr.span();
                     self.advance(); // consume #?
@@ -1616,12 +1646,14 @@ impl Parser {
                 // Hot identifier in expression context: x° — marks hot for auto-init in nearest @ scope
                 let name = name.clone();
                 self.advance();
+                self.marked.push((name.clone(), zymbol_ast::HotAnchor::Loop));
                 Ok(Expr::Identifier(IdentifierExpr::new_hot(name, token.span)))
             }
             TokenKind::PreHotIdent(name) => {
                 // Pre-hot identifier in expression context: °x — auto-init in scope above nearest @
                 let name = name.clone();
                 self.advance();
+                self.marked.push((name.clone(), zymbol_ast::HotAnchor::Above));
                 Ok(Expr::Identifier(IdentifierExpr::new_pre_hot(name, token.span)))
             }
             TokenKind::LParen => {

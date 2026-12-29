@@ -159,6 +159,23 @@ the parts: the operations, where in a value a collection lives, and where in a p
 - **What this does not promise**: an operation nobody wrote in `ATOMS` is not asked. The browser's engines are asked by the
   clock and by hand (`--clock`), each operation alone.
 
+### The four engines take the same programs and answer the same (2026-12-29)
+
+`corpus/` compares programs that are right, and `reject/` the wrong ones somebody thought of. `zyquality/grammar/` makes
+its own: corpus programs with one token changed, every run of one and two punctuation marks, every operation over every type
+of value, and a thousand small programs with a golden of every diagnostic. Five suites of the gate, three minutes. They
+found GLB-188 to GLB-206, ZYJS-091 to ZYJS-103, ZYTW-023, ZYTW-024 and ZYVM-042; where the engines differed, the written
+grammar or a premise said which one was right.
+
+- **A function value carries the functions of its file** (`FunctionTable`, shared by reference) and captures nothing. A call
+  through a value goes through `run_function`, as one by name; the VM no longer compiles a function twice.
+- **The type a register held is not used to choose an instruction** (GLB-194), only what a temporary is sure to hold.
+- **Every operation works out its parts before it refuses any** (GLB-203).
+- **In the browser there is one `typeOf`** in the checker, where there were six partial ones (ZYJS-092).
+- **`exec` pays for what its cold arms need.** Three checks more in slices and removals made `fib_rec` 10 % slower with the
+  same steps; those arms are functions now (`slice_of`, `run_to_remove`), and it is as fast as before them.
+- **What this does not promise**: what the four get wrong together. `ZyDDT` is for that.
+
 ## What is measured
 
 **The cost of the 64-bit integer in the browser** (2026-12-25; CPU time, the previous engine and the new one in turn, the

@@ -762,19 +762,26 @@ fn vm_precision_from(v: &Value) -> Result<u32, VmError> {
     }
 }
 
-/// The number a format opcode operates on. Mirrors the immediate path, which
-/// also accepts a string that parses — the tree-walker rejects a non-number and
-/// returning 0.0 silently made the two engines disagree.
-fn vm_number_from(v: &Value) -> Result<f64, VmError> {
+/// The number `#.N` and `#!N` work on: a text that reads as one is one — digits
+/// in any script, so a number rendered under a numeral mode rounds like its
+/// ASCII twin — and a text that does not is refused, never 0.0. One reader for
+/// the count that is written and the one that is computed (`#.n`), which used to
+/// refuse in words of its own.
+#[inline(never)]
+fn number_to_cut(v: &Value, round: bool) -> Result<f64, VmError> {
     match v {
         Value::Int(n) => Ok(*n as f64),
         Value::Float(f) => Ok(*f),
-        other => ascii_digits(other.to_string().trim())
-            .parse::<f64>()
-            .map_err(|_| VmError::TypeError {
-                expected: "number",
-                got: other.type_name().to_string(),
-            }),
+        Value::String(s) => ascii_digits(s.as_ref().trim()).parse::<f64>().map_err(|_| VmError::ParseMsg(if round {
+            format!("cannot convert string '{}' to number for rounding", s.as_ref())
+        } else {
+            format!("cannot convert string '{}' to number for truncation", s.as_ref())
+        })),
+        other => Err(VmError::TypeMsg(if round {
+            format!("round expressions only work with numbers or numeric strings, got {}", other.type_label())
+        } else {
+            format!("truncate expressions only work with numbers or numeric strings, got {}", other.type_label())
+        })),
     }
 }
 
@@ -2540,7 +2547,7 @@ impl<W: Write> VM<W> {
                         &Value::Bool(b) => wreg!(dst, Value::Bool(b)),
                         other => {
                             let got = other.type_word();
-                            raise!(VmError::Generic(format!(
+                            raise!(VmError::TypeMsg(format!(
                                 "loop expects a count or a condition, got {got}"
                             )))
                         }
@@ -3018,7 +3025,6 @@ impl<W: Write> VM<W> {
                         }
                         continue;
                     }
-                    let idx = match self.as_int_for(idx_reg, "remove index") { Ok(v) => v, Err(e) => raise!(e) };
                     // Validated against the value where it is, and touched only
                     // once nothing can fail: a refused removal leaves the
                     // register as it was. It used to take the value out first and
@@ -3034,6 +3040,7 @@ impl<W: Write> VM<W> {
                         }
                         other => raise!(VmError::TypeMsg(format!("cannot remove from {} - only arrays, tuples, and strings support $-[i]", other.type_label()))),
                     };
+                    let idx = match self.as_int_for(idx_reg, "remove index") { Ok(v) => v, Err(e) => raise!(e) };
                     if idx == 0 { raise!(VmError::IndexZero); }
                     let i = if idx < 0 { len as i64 + idx } else { idx - 1 };
                     if i < 0 || i as usize >= len {
@@ -3055,85 +3062,12 @@ impl<W: Write> VM<W> {
 
                 &Instruction::ArrayRemoveValue(arr_reg, val_reg) => {
                     let val = rreg!(val_reg).clone();
-                    match self.value_stack[base + arr_reg as usize].clone() {
-                        Value::Array(rc_arr) => {
-                            let mut arr = rc_arr.as_ref().clone();
-                            if let Some(pos) = arr.iter().position(|v| v.equals(&val)) {
-                                arr.remove(pos);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(arr));
-                        }
-                        Value::String(rc_s) => {
-                            let result = match &val {
-                                Value::Char(c) => {
-                                    let chars: Vec<char> = rc_s.chars().collect();
-                                    if let Some(pos) = chars.iter().position(|ch| ch == c) {
-                                        let mut out = chars; out.remove(pos); out.iter().collect()
-                                    } else { rc_s.to_string() }
-                                }
-                                Value::String(p) => {
-                                    let s = rc_s.as_str();
-                                    let pc: Vec<char> = p.chars().collect();
-                                    let sc: Vec<char> = s.chars().collect();
-                                    // A pattern longer than the text is not in it (BUG-VMJS-002).
-                                    if pc.is_empty() || pc.len() > sc.len() { s.to_string() } else {
-                                        let mut found = false;
-                                        let mut out = sc.clone();
-                                        for i in 0..=sc.len() - pc.len() {
-                                            if sc[i..i+pc.len()] == pc[..] {
-                                                out.drain(i..i+pc.len()); found = true; break;
-                                            }
-                                        }
-                                        let _ = found; out.iter().collect()
-                                    }
-                                }
-                                _ => raise!(VmError::TypeMsg(format!("$- on string requires char or string value, got {}", val.type_label()))),
-                            };
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(result));
-                        }
-                        // A dictionary, by value: the first entry that holds
-                        // it, as in an array (COLLECTIONS.md; ZYVM-017).
-                        Value::NamedTuple(mut rc_fields) => {
-                            if let Some(pos) = rc_fields.slot_where(|v| v.equals(&val)) {
-                                zymbol_common::count::make_mut_dict(&mut rc_fields).remove_at(pos);
-                            }
-                            self.value_stack[base + arr_reg as usize] = Value::NamedTuple(rc_fields);
-                        }
-                        other => raise!(VmError::TypeMsg(format!("$- requires an array, tuple, or string, got {}", other.type_label()))),
-                    }
+                    if let Err(e) = remove_value_in(&mut self.value_stack[base + arr_reg as usize], &val) { raise!(e); }
                 }
 
                 &Instruction::ArrayRemoveAll(arr_reg, val_reg) => {
                     let val = rreg!(val_reg).clone();
-                    match self.value_stack[base + arr_reg as usize].clone() {
-                        Value::Array(rc_arr) => {
-                            let arr: Vec<Value> = rc_arr.as_ref().iter().filter(|v| !v.equals(&val)).cloned().collect();
-                            self.value_stack[base + arr_reg as usize] = Value::Array(Rc::new(Items::from(arr)));
-                        }
-                        Value::Tuple(rc_tup) => {
-                            let tup: Vec<Value> = rc_tup.as_ref().iter().filter(|v| !v.equals(&val)).cloned().collect();
-                            self.value_stack[base + arr_reg as usize] = Value::Tuple(Rc::new(Items::from(tup)));
-                        }
-                        Value::String(rc_s) => {
-                            let result = match &val {
-                                Value::Char(c) => rc_s.chars().filter(|ch| ch != c).collect(),
-                                Value::String(p) => {
-                                    if p.is_empty() { rc_s.to_string() }
-                                    else { rc_s.replace(p.as_str(), "") }
-                                }
-                                _ => raise!(VmError::TypeMsg(format!("$-- on string requires char or string value, got {}", val.type_label()))),
-                            };
-                            self.value_stack[base + arr_reg as usize] = Value::String(ZyStr::new(result));
-                        }
-                        Value::NamedTuple(rc_fields) => {
-                            let fields: zymbol_common::Dict<Value> = rc_fields.iter()
-                                .filter(|(_, v)| !v.equals(&val))
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect();
-                            self.value_stack[base + arr_reg as usize] = Value::NamedTuple(Rc::new(fields));
-                        }
-                        other => raise!(VmError::TypeMsg(format!("$-- requires an array, tuple, or string, got {}", other.type_label()))),
-                    }
+                    if let Err(e) = remove_all_in(&mut self.value_stack[base + arr_reg as usize], &val) { raise!(e); }
                 }
 
                 &Instruction::ArrayInsert(arr_reg, idx_reg, val_reg) => {
@@ -3189,83 +3123,16 @@ impl<W: Write> VM<W> {
                 }
 
                 &Instruction::ArrayRemoveRange(arr_reg, lo_reg) => {
-                    // hi_reg = lo_reg + 1 by compiler convention
-                    let lo_raw = match self.as_int_for(lo_reg, "$-[..] start") { Ok(v) => v, Err(e) => raise!(e) };
-                    let hi_raw = match self.as_int_for(lo_reg + 1, "$-[..] end") { Ok(v) => v, Err(e) => raise!(e) };
-                    // Strict (D2 revoked, 2026-09-20): the bounds are checked
-                    // against the collection instead of being clamped and then
-                    // silently skipped. `[1, 2]$-[1..9]` left the array
-                    // untouched and said nothing, and `$-[0..2]` emptied it,
-                    // because a 0 came through `.max(0)` as a valid start.
-                    // Refused here in the tree-walker's words.
-                    if lo_raw <= 0 && lo_raw != 0 {
-                        raise!(VmError::IndexMsg(format!(
-                            "$-[start..] start must be positive (1-based), got {}", lo_raw)));
-                    }
-                    if lo_raw == 0 {
-                        raise!(VmError::IndexMsg(
-                            "$-[start..] start must be positive (1-based), got 0".to_string()));
-                    }
-                    if hi_raw <= 0 {
-                        raise!(VmError::IndexMsg(format!(
-                            "$-[..end] end must be positive (1-based), got {}", hi_raw)));
-                    }
-                    let len_of = match &self.value_stack[base + arr_reg as usize] {
-                        Value::Array(a) => Some(a.len()),
-                        Value::Tuple(t) => Some(t.len()),
-                        Value::String(st) => Some(st.char_len()),
-                        _ => None,
-                    };
-                    let (lo, hi) = match len_of {
-                        Some(n) => match range_bounds(lo_raw, hi_raw, n, RangeUse::Remove) {
-                            Ok(v) => v,
-                            Err(e) => raise!(e),
-                        },
-                        None => (0usize, 0usize),
-                    };
                     // In place, as `$+[i]` (BUG-ZYE-014): it cloned the whole
                     // array to close the gap.
-                    if let Err(e) = remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi) {
-                        raise!(e);
-                    }
+                    let done = self.run_to_remove(arr_reg, lo_reg)
+                        .and_then(|(lo, hi)| remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi));
+                    if let Err(e) = done { raise!(e); }
                 }
                 &Instruction::ArrayRemoveCount(arr_reg, lo_reg) => {
-                    // count_reg = lo_reg + 1 by compiler convention. The count
-                    // arrives as a count: folding it into an end lost it, so
-                    // `$-[1:-1]` was reported as an end of -1 and `$-[1:0]` was
-                    // refused where it asks to remove nothing. The tree-walker's
-                    // words, on the tree-walker's boundaries.
-                    let lo_raw = match self.as_int_for(lo_reg, "$-[..] start") { Ok(v) => v, Err(e) => raise!(e) };
-                    let n = match self.as_int_for(lo_reg + 1, "$-[..] count") { Ok(v) => v, Err(e) => raise!(e) };
-                    if lo_raw <= 0 {
-                        raise!(VmError::IndexMsg(format!(
-                            "$-[start..] start must be positive (1-based), got {}", lo_raw)));
-                    }
-                    if n < 0 {
-                        raise!(VmError::IndexMsg(format!(
-                            "$-[..] count must be non-negative, got {}", n)));
-                    }
-                    let len_of = match &self.value_stack[base + arr_reg as usize] {
-                        Value::Array(a) => Some(a.len()),
-                        Value::Tuple(t) => Some(t.len()),
-                        Value::String(st) => Some(st.char_len()),
-                        _ => None,
-                    };
-                    let (lo, hi) = match len_of {
-                        Some(len) => {
-                            let start = lo_raw - 1;
-                            let end = start.saturating_add(n);
-                            if start > len as i64 || end > len as i64 {
-                                raise!(VmError::IndexMsg(format!(
-                                    "$-[{}:{}] out of bounds for collection of length {}", lo_raw, n, len)));
-                            }
-                            (start as usize, end as usize)
-                        }
-                        None => (0usize, 0usize),
-                    };
-                    if let Err(e) = remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi) {
-                        raise!(e);
-                    }
+                    let done = self.count_to_remove(arr_reg, lo_reg)
+                        .and_then(|(lo, hi)| remove_run_in(&mut self.value_stack[base + arr_reg as usize], lo, hi));
+                    if let Err(e) = done { raise!(e); }
                 }
 
                 // ── Pattern match ────────────────────────────────────────────
@@ -3504,56 +3371,11 @@ impl<W: Write> VM<W> {
                     };
                     wreg!(dst, Value::Bool(result));
                 }
-                &Instruction::StrSlice(dst, str_reg, lo_reg) => {
-                    let lo_val = match self.as_int_for(lo_reg, "slice start") { Ok(v) => v, Err(e) => raise!(e) };
-                    let hi_val = match self.as_int_for(lo_reg + 1, "slice end") { Ok(v) => v, Err(e) => raise!(e) };
-                    // Strict, and direction-aware (steps 4.3 and 4.4): this used
-                    // to clamp with `.max(0).min(len).max(lo)` and had a byte
-                    // fast path that could not reverse.
-                    let result = match &self.value_stack[base + str_reg as usize] {
-                        Value::String(s) => match str_slice(s, lo_val, hi_val) {
-                            Ok(r) => r,
-                            Err(e) => raise!(e),
-                        },
-                        other => raise!(VmError::TypeMsg(format!("cannot slice {} - only arrays, tuples, named tuples, and strings support slice", other.type_label()))),
-                    };
-                    wreg!(dst, Value::String(ZyStr::new(result)));
+                &Instruction::StrSlice(dst, src, lo_reg) | &Instruction::ArraySlice(dst, src, lo_reg) => {
+                    match self.slice_of(src, lo_reg) { Ok(v) => wreg!(dst, v), Err(e) => raise!(e) }
                 }
-                &Instruction::ArraySliceCount(dst, arr_reg, lo_reg) => {
-                    let lo = match self.as_int_for(lo_reg, "slice start") { Ok(v) => v, Err(e) => raise!(e) };
-                    let n  = match self.as_int_for(lo_reg + 1, "slice count") { Ok(v) => v, Err(e) => raise!(e) };
-                    let result = match rreg!(arr_reg) {
-                        Value::Array(a) => {
-                            let a = a.as_ref();
-                            match count_span(lo, n, a.len()) { Ok((x, y)) => Value::Array(Rc::new(Items::from(a[x..y].to_vec()))), Err(e) => raise!(e) }
-                        }
-                        Value::Tuple(t) => {
-                            let t = t.as_ref();
-                            match count_span(lo, n, t.len()) { Ok((x, y)) => Value::Tuple(Rc::new(Items::from(t[x..y].to_vec()))), Err(e) => raise!(e) }
-                        }
-                        Value::NamedTuple(f) => {
-                            let first = f.first().map(|(k, _)| k.clone());
-                            raise!(VmError::TypeMsg(dict_not_positional("d$[a..b]", first.as_deref())));
-                        }
-                        Value::String(st) => match str_slice_count(st, lo, n) {
-                            Ok(r) => Value::String(ZyStr::new(r)),
-                            Err(e) => raise!(e),
-                        },
-                        other => raise!(VmError::TypeMsg(format!("cannot slice {} - only arrays, tuples, named tuples, and strings support slice", other.type_label()))),
-                    };
-                    wreg!(dst, result);
-                }
-                &Instruction::StrSliceCount(dst, str_reg, lo_reg) => {
-                    let lo = match self.as_int_for(lo_reg, "slice start") { Ok(v) => v, Err(e) => raise!(e) };
-                    let n  = match self.as_int_for(lo_reg + 1, "slice count") { Ok(v) => v, Err(e) => raise!(e) };
-                    let result = match &self.value_stack[base + str_reg as usize] {
-                        Value::String(s) => match str_slice_count(s, lo, n) {
-                            Ok(r) => r,
-                            Err(e) => raise!(e),
-                        },
-                        other => raise!(VmError::TypeMsg(format!("cannot slice {} - only arrays, tuples, named tuples, and strings support slice", other.type_label()))),
-                    };
-                    wreg!(dst, Value::String(ZyStr::new(result)));
+                &Instruction::StrSliceCount(dst, src, lo_reg) | &Instruction::ArraySliceCount(dst, src, lo_reg) => {
+                    match self.slice_count_of(src, lo_reg) { Ok(v) => wreg!(dst, v), Err(e) => raise!(e) }
                 }
                 &Instruction::IterOver(dst, src) => {
                     // One reference more: what the loop walks is what this was
@@ -3964,10 +3786,14 @@ impl<W: Write> VM<W> {
                     let elem = rreg!(elem_reg).clone();
                     let result = match rreg!(arr_reg) {
                         Value::Array(arr) => arr.as_ref().iter().any(|v| v.equals(&elem)),
+                        // `Contains` on a string whose type the compiler did
+                        // not know asks what `StrContains` asks.
                         Value::String(s) => match &elem {
                             Value::Char(c) => s.as_ref().contains(*c),
                             Value::String(sub) => s.as_ref().contains(sub.as_str()),
-                            _ => false,
+                            other => raise!(VmError::TypeMsg(format!(
+                                "string contains only supports char or string search, got {}",
+                                other.type_label()))),
                         },
                         // On a DICTIONARY the question is about the KEY, which
                         // is what `in` asks in Python and in JS. Decision 10
@@ -3985,60 +3811,6 @@ impl<W: Write> VM<W> {
                         other => raise!(VmError::TypeMsg(format!("cannot search {} - only arrays, tuples, and strings support contains", other.type_label()))),
                     };
                     wreg!(dst, Value::Bool(result));
-                }
-                &Instruction::ArraySlice(dst, arr_reg, lo_reg) => {
-                    // hi_reg = lo_reg + 1 by compiler convention
-                    let lo = match self.as_int_for(lo_reg, "slice start") { Ok(v) => v, Err(e) => raise!(e) };
-                    let hi = match self.as_int_for(lo_reg + 1, "slice end") { Ok(v) => v, Err(e) => raise!(e) };
-                    let result = match rreg!(arr_reg) {
-                        Value::Array(arr) => {
-                            let arr = arr.as_ref();
-                            match slice_span(lo, hi, arr.len()) {
-                                Ok(SliceSpan::Up(a, b)) => Value::Array(Rc::new(Items::from(arr[a..b].to_vec()))),
-                                Ok(SliceSpan::Down(a, b)) => Value::Array(Rc::new(
-                                    Items::from((b..=a).rev().map(|p| arr[(p - 1) as usize].clone()).collect::<Vec<_>>()))),
-                                Err(e) => raise!(e),
-                            }
-                        }
-                        Value::Tuple(tup) => {
-                            let tup = tup.as_ref();
-                            match slice_span(lo, hi, tup.len()) {
-                                Ok(SliceSpan::Up(a, b)) => Value::Tuple(Rc::new(Items::from(tup[a..b].to_vec()))),
-                                Ok(SliceSpan::Down(a, b)) => Value::Tuple(Rc::new(
-                                    Items::from((b..=a).rev().map(|p| tup[(p - 1) as usize].clone()).collect::<Vec<_>>()))),
-                                Err(e) => raise!(e),
-                            }
-                        }
-                        Value::NamedTuple(fields) => {
-                            let fields = fields.as_ref();
-                            let len = fields.len() as i64;
-                            let lo_norm = (if lo == 0 { 0i64 } else if lo < 0 { len + lo } else { lo - 1 }).max(0).min(len) as usize;
-                            let hi_norm = (if hi < 0 { len + hi + 1 } else { hi }).max(0).min(len) as usize;
-                            let _ = (lo_norm, hi_norm);
-                            // No key-based replacement, and it does not get one:
-                            // "the first two keys" is not a question a dictionary
-                            // should answer — Python's `dict` has no slicing.
-                            let first = fields.first().map(|(k, _)| k.clone());
-                            raise!(VmError::TypeMsg(dict_not_positional("d$[a..b]", first.as_deref())));
-                        }
-                        // Strings slice too. The tree-walker has always allowed
-                        // `s$[3..]`; the VM only reached this instruction when
-                        // the subject was a runtime value rather than a literal
-                        // the compiler could fold, which is why the gap showed
-                        // up inside module functions and nowhere else.
-                        //
-                        // By the same rule as `StrSlice`. This branch kept the
-                        // clamp from before D3, so a text whose type was not
-                        // known at compile time — a parameter — sliced
-                        // backwards to nothing and past its end in silence
-                        // (ZYVM-026).
-                        Value::String(rc_s) => match str_slice(rc_s, lo, hi) {
-                            Ok(r) => Value::String(ZyStr::new(r)),
-                            Err(e) => raise!(e),
-                        },
-                        other => raise!(VmError::TypeMsg(format!("cannot slice {} - only arrays, tuples, named tuples, and strings support slice", other.type_label()))),
-                    };
-                    wreg!(dst, result);
                 }
                 // ── `$>`, `$|`, `$<` as a loop (2026-10-17) ────────────────────
                 &Instruction::HofItems(dst, coll_reg, func_reg, kind) => {
@@ -4423,8 +4195,9 @@ impl<W: Write> VM<W> {
                         _ => 0,
                     };
                     let lo = (from as usize - 1).min(len);
-                    let v = if trailing > 0 && len > lo + trailing as usize {
-                        let i = len - k as usize;
+                    // `k` 0 counts from the front.
+                    let v = if k == 0 || (trailing > 0 && len > lo + trailing as usize) {
+                        let i = if k == 0 { from as usize - 1 } else { len - k as usize };
                         match rreg!(src) {
                             Value::Array(a) => a.as_ref().get(i).cloned().unwrap_or(Value::Unit),
                             Value::Tuple(t) => t.as_ref().get(i).cloned().unwrap_or(Value::Unit),
@@ -4802,7 +4575,7 @@ impl<W: Write> VM<W> {
                         Ok(n) => n,
                         Err(e) => raise!(e),
                     };
-                    let f = match vm_number_from(rreg!(src)) {
+                    let f = match number_to_cut(rreg!(src), true) {
                         Ok(f) => f,
                         Err(e) => raise!(e),
                     };
@@ -4813,7 +4586,7 @@ impl<W: Write> VM<W> {
                         Ok(n) => n,
                         Err(e) => raise!(e),
                     };
-                    let f = match vm_number_from(rreg!(src)) {
+                    let f = match number_to_cut(rreg!(src), false) {
                         Ok(f) => f,
                         Err(e) => raise!(e),
                     };
@@ -4842,35 +4615,11 @@ impl<W: Write> VM<W> {
 
                 // ── Precision ops ─────────────────────────────────────────────
                 &Instruction::RoundFloat(dst, src, precision) => {
-                    let f = match rreg!(src) {
-                        Value::Int(n) => *n as f64,
-                        Value::Float(f) => *f,
-                        // Digits in any script (a number rendered under a numeral
-                        // mode rounds like its ASCII twin); a string that is not a
-                        // number at all is an error, as it is in the tree-walker —
-                        // it used to become 0.0 without a word.
-                        Value::String(s) => match ascii_digits(s.as_ref().trim()).parse::<f64>() {
-                            Ok(f) => f,
-                            Err(_) => raise!(VmError::ParseMsg(format!(
-                                "cannot convert string '{}' to number for rounding", s.as_ref()
-                            ))),
-                        },
-                        other => raise!(VmError::TypeMsg(format!("round expressions only work with numbers or numeric strings, got {}", other.type_label()))),
-                    };
+                    let f = match number_to_cut(rreg!(src), true) { Ok(f) => f, Err(e) => raise!(e) };
                     wreg!(dst, Value::Float(num::round_written(f, precision as u32)));
                 }
                 &Instruction::TruncFloat(dst, src, precision) => {
-                    let f = match rreg!(src) {
-                        Value::Int(n) => *n as f64,
-                        Value::Float(f) => *f,
-                        Value::String(s) => match ascii_digits(s.as_ref().trim()).parse::<f64>() {
-                            Ok(f) => f,
-                            Err(_) => raise!(VmError::ParseMsg(format!(
-                                "cannot convert string '{}' to number for truncation", s.as_ref()
-                            ))),
-                        },
-                        other => raise!(VmError::TypeMsg(format!("truncate expressions only work with numbers or numeric strings, got {}", other.type_label()))),
-                    };
+                    let f = match number_to_cut(rreg!(src), false) { Ok(f) => f, Err(e) => raise!(e) };
                     wreg!(dst, Value::Float(num::trunc_written(f, precision as u32)));
                 }
 
@@ -5178,8 +4927,17 @@ impl<W: Write> VM<W> {
                     }
                 }
 
-                &Instruction::HotInit(dst, neutral) => {
-                    if matches!(rreg!(dst), Value::Unit) {
+                &Instruction::HotCheck(born, name_idx) => {
+                    if matches!(rreg!(born), Value::Unit) {
+                        let name = &program.string_pool[name_idx as usize];
+                        raise!(VmError::Generic(format!(
+                            "'{name}' is undefined — did you mean '{name}°' (hot definition)?")));
+                    }
+                }
+
+                &Instruction::HotInit(dst, born, neutral) => {
+                    if matches!(rreg!(born), Value::Unit) {
+                        wreg!(born, Value::Bool(true));
                         let val = match neutral {
                             zymbol_bytecode::HotNeutral::Int => Value::Int(0),
                             zymbol_bytecode::HotNeutral::IntOne => Value::Int(1),
@@ -5220,6 +4978,94 @@ impl<W: Write> VM<W> {
             other => Err(VmError::TypeMsg(format!(
                 "{} must be an integer, got {}", what, other.type_label()))),
         }
+    }
+
+    // ── Slices and removals, out of the loop ────────────────────────────────
+    //
+    // `exec` is one function and the compiler shares its registers among all its
+    // arms: what an arm that is seldom run needs is paid by the additions. Three
+    // checks more in the arms these were cost `fib_rec` a 10 % (2026-12-29).
+
+    /// `v$[lo..hi]`: the bounds are `lo_reg` and the one after it.
+    #[inline(never)]
+    fn slice_of(&self, src: Reg, lo_reg: Reg) -> Result<Value, VmError> {
+        let v = self.reg_get(src);
+        sliceable(v)?;
+        let lo = self.as_int_for(lo_reg, "slice start")?;
+        let hi = self.as_int_for(lo_reg + 1, "slice end")?;
+        let run = |all: &[Value]| -> Result<Rc<Items<Value>>, VmError> {
+            Ok(Rc::new(Items::from(match slice_span(lo, hi, all.len())? {
+                SliceSpan::Up(a, b) => all[a..b].to_vec(),
+                SliceSpan::Down(a, b) => (b..=a).rev().map(|p| all[(p - 1) as usize].clone()).collect::<Vec<_>>(),
+            })))
+        };
+        match v {
+            Value::Array(a) => Ok(Value::Array(run(a.as_ref())?)),
+            Value::Tuple(t) => Ok(Value::Tuple(run(t.as_ref())?)),
+            Value::String(s) => Ok(Value::String(ZyStr::new(str_slice(s, lo, hi)?))),
+            _ => unreachable!("refused above"),
+        }
+    }
+
+    /// `v$[lo:n]`: the start is `lo_reg` and the count the one after it.
+    #[inline(never)]
+    fn slice_count_of(&self, src: Reg, lo_reg: Reg) -> Result<Value, VmError> {
+        let v = self.reg_get(src);
+        sliceable(v)?;
+        let lo = self.as_int_for(lo_reg, "slice start")?;
+        let n = self.as_int_for(lo_reg + 1, "slice count")?;
+        let run = |all: &[Value]| -> Result<Rc<Items<Value>>, VmError> {
+            let (a, b) = count_span(lo, n, all.len())?;
+            Ok(Rc::new(Items::from(all[a..b].to_vec())))
+        };
+        match v {
+            Value::Array(a) => Ok(Value::Array(run(a.as_ref())?)),
+            Value::Tuple(t) => Ok(Value::Tuple(run(t.as_ref())?)),
+            Value::String(s) => Ok(Value::String(ZyStr::new(str_slice_count(s, lo, n)?))),
+            _ => unreachable!("refused above"),
+        }
+    }
+
+    /// What `$-[lo..hi]` takes out, as a half-open run.
+    ///
+    /// Strict (D2 revoked, 2026-09-20): the bounds are checked against the
+    /// collection instead of being clamped and then silently skipped.
+    /// `[1, 2]$-[1..9]` left the array untouched and said nothing, and `$-[0..2]`
+    /// emptied it. In the tree-walker's words.
+    #[inline(never)]
+    fn run_to_remove(&self, src: Reg, lo_reg: Reg) -> Result<(usize, usize), VmError> {
+        let len = removable_len(self.reg_get(src))?;
+        let lo = self.as_int_for(lo_reg, "$-[..] start")?;
+        if lo <= 0 {
+            return Err(VmError::IndexMsg(format!("$-[start..] start must be positive (1-based), got {}", lo)));
+        }
+        let hi = self.as_int_for(lo_reg + 1, "$-[..] end")?;
+        if hi <= 0 && hi != num::OPEN_END {
+            return Err(VmError::IndexMsg(format!("$-[..end] end must be positive (1-based), got {}", hi)));
+        }
+        range_bounds(lo, hi, len, RangeUse::Remove)
+    }
+
+    /// What `$-[lo:n]` takes out. The count arrives as a count: folding it into
+    /// an end lost it, so `$-[1:-1]` was reported as an end of -1 and `$-[1:0]`
+    /// was refused where it asks to remove nothing.
+    #[inline(never)]
+    fn count_to_remove(&self, src: Reg, lo_reg: Reg) -> Result<(usize, usize), VmError> {
+        let len = removable_len(self.reg_get(src))? as i64;
+        let lo = self.as_int_for(lo_reg, "$-[..] start")?;
+        if lo <= 0 {
+            return Err(VmError::IndexMsg(format!("$-[start..] start must be positive (1-based), got {}", lo)));
+        }
+        let n = self.as_int_for(lo_reg + 1, "$-[..] count")?;
+        if n < 0 {
+            return Err(VmError::IndexMsg(format!("$-[..] count must be non-negative, got {}", n)));
+        }
+        let start = lo - 1;
+        let end = start.saturating_add(n);
+        if start > len || end > len {
+            return Err(VmError::IndexMsg(format!("$-[{}:{}] out of bounds for collection of length {}", lo, n, len)));
+        }
+        Ok((start as usize, end as usize))
     }
 
     fn as_int(&self, reg: Reg) -> Result<i64, VmError> {
@@ -5630,6 +5476,91 @@ fn str_slice(s: &ZyStr, lo: i64, hi: i64) -> Result<String, VmError> {
     })
 }
 
+/// Whether `$[…]` can be asked of this value. Asked before the bounds are looked
+/// at, as the tree-walker asks it.
+fn sliceable(v: &Value) -> Result<(), VmError> {
+    match v {
+        Value::Array(_) | Value::Tuple(_) | Value::String(_) => Ok(()),
+        Value::NamedTuple(f) => Err(VmError::TypeMsg(dict_not_positional(
+            "d$[a..b]", f.first().map(|(k, _)| k.as_str())))),
+        other => Err(VmError::TypeMsg(format!(
+            "cannot slice {} - only arrays, tuples, named tuples, and strings support slice", other.type_label()))),
+    }
+}
+
+/// The same for `$-[a..b]` and `$-[a:n]`, with how much there is.
+fn removable_len(v: &Value) -> Result<usize, VmError> {
+    match v {
+        Value::Array(v) | Value::Tuple(v) => Ok(v.len()),
+        Value::String(s) => Ok(s.char_len()),
+        Value::NamedTuple(f) => Err(VmError::TypeMsg(dict_not_positional(
+            "d$-[a..b]", f.first().map(|(k, _)| k.as_str())))),
+        other => Err(VmError::TypeMsg(format!(
+            "$-[..] requires an array, tuple, or string, got {}", other.type_label()))),
+    }
+}
+
+/// `v$- x`: the first that is equal goes.
+#[inline(never)]
+fn remove_value_in(slot: &mut Value, val: &Value) -> Result<(), VmError> {
+    match slot {
+        Value::Array(rc) | Value::Tuple(rc) => {
+            if let Some(pos) = rc.iter().position(|v| v.equals(val)) {
+                zymbol_common::count::make_mut(rc).remove(pos);
+            }
+        }
+        Value::String(st) => {
+            let from = match val {
+                Value::Char(c) => st.as_str().find(*c),
+                Value::String(p) if p.is_empty() => None,
+                Value::String(p) => st.as_str().find(p.as_str()),
+                _ => return Err(VmError::TypeMsg(format!("$- on string requires char or string value, got {}", val.type_label()))),
+            };
+            if let Some(from) = from {
+                let text = st.as_str();
+                let size = match val {
+                    Value::Char(c) => c.len_utf8(),
+                    Value::String(p) => p.as_str().len(),
+                    _ => 0,
+                };
+                let left = [&text[..from], &text[from + size..]].concat();
+                *slot = Value::String(ZyStr::new(left));
+            }
+        }
+        // A dictionary, by value: the first entry that holds it, as in an array
+        // (COLLECTIONS.md; ZYVM-017).
+        Value::NamedTuple(rc) => {
+            if let Some(pos) = rc.slot_where(|v| v.equals(val)) {
+                zymbol_common::count::make_mut_dict(rc).remove_at(pos);
+            }
+        }
+        other => return Err(VmError::TypeMsg(format!("$- requires an array, tuple, or string, got {}", other.type_label()))),
+    }
+    Ok(())
+}
+
+/// `v$-- x`: every one that is equal goes.
+#[inline(never)]
+fn remove_all_in(slot: &mut Value, val: &Value) -> Result<(), VmError> {
+    let kept = |all: &Items<Value>| Rc::new(Items::from(all.iter().filter(|v| !v.equals(val)).cloned().collect::<Vec<_>>()));
+    *slot = match &*slot {
+        Value::Array(rc) => Value::Array(kept(rc)),
+        Value::Tuple(rc) => Value::Tuple(kept(rc)),
+        Value::String(s) => Value::String(ZyStr::new(match val {
+            Value::Char(c) => s.chars().filter(|ch| ch != c).collect(),
+            Value::String(p) if p.is_empty() => s.to_string(),
+            Value::String(p) => s.replace(p.as_str(), ""),
+            _ => return Err(VmError::TypeMsg(format!("$-- on string requires char or string value, got {}", val.type_label()))),
+        })),
+        Value::NamedTuple(rc) => Value::NamedTuple(Rc::new(rc.iter()
+            .filter(|(_, v)| !v.equals(val))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<zymbol_common::Dict<Value>>())),
+        other => return Err(VmError::TypeMsg(format!("$-- requires an array, tuple, or string, got {}", other.type_label()))),
+    };
+    Ok(())
+}
+
 /// `s$[lo:n]` on a text, by the same rule as a collection's (`count_span`).
 fn str_slice_count(s: &ZyStr, lo: i64, n: i64) -> Result<String, VmError> {
     let (x, y) = count_span(lo, n, s.char_len())?;
@@ -5649,6 +5580,7 @@ fn zy_char_range(s: &ZyStr, a: usize, b: usize) -> &str {
 
 fn slice_span(lo: i64, hi: i64, len: usize) -> Result<SliceSpan, VmError> {
     let l = len as i64;
+    let hi = if hi == num::OPEN_END { l } else { hi };
     let lo_pos = if lo == 0 { 1 } else if lo < 0 { l + lo + 1 } else { lo };
     let hi_pos = if hi < 0 { l + hi + 1 } else { hi };
     if lo_pos > hi_pos && hi_pos >= 1 && lo_pos <= l {
@@ -5677,8 +5609,8 @@ fn remove_run_in(slot: &mut Value, lo: usize, hi: usize) -> Result<(), VmError> 
             Ok(())
         }
         Value::NamedTuple(rc_nt) => {
-            let first = rc_nt.first().map(|(k, _)| k.clone());
-            Err(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())))
+            let first = rc_nt.first().map(|(k, _)| k.as_str());
+            Err(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first)))
         }
         Value::String(st) => {
             if lo < hi && hi <= st.char_len() {
@@ -5692,6 +5624,7 @@ fn remove_run_in(slot: &mut Value, lo: usize, hi: usize) -> Result<(), VmError> 
 
 fn range_bounds(lo: i64, hi: i64, len: usize, use_: RangeUse) -> Result<(usize, usize), VmError> {
     let l = len as i64;
+    let hi = if hi == num::OPEN_END { l } else { hi };
     let lo_n = if lo == 0 { 0 } else if lo < 0 { l + lo } else { lo - 1 };
     let hi_n = if hi < 0 { l + hi + 1 } else { hi };
     if lo_n < 0 || hi_n < 0 || lo_n > l || hi_n > l {

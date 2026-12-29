@@ -153,8 +153,8 @@ impl Parser {
         }
         self.advance(); // consume ]
 
-        // Parse element to insert
-        let element = self.parse_postfix()?;
+        // The element, as in `$+`: the next operator applies to the result
+        let element = self.parse_postfix_structural()?;
         let span = start_span.to(&element.span());
 
         Ok(Expr::CollectionInsert(CollectionInsertExpr::new(

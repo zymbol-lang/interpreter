@@ -446,6 +446,14 @@ fn mirror_file_var(file_vars: &mut HashMap<String, Value>, name: &str, value: &V
 /// creating a lambda inside a loop would deep-copy the map on each iteration.
 pub type ModuleAliases = std::rc::Rc<std::collections::HashMap<String, std::path::PathBuf>>;
 
+/// The functions of one file, by name.
+///
+/// A function value carries the table of the file it was written in, because a
+/// name in its body means what it means there. It is one table and not a copy: a
+/// lambda of the REPL sees the functions declared after it, and creating a value
+/// or calling into a module costs a counter.
+pub(crate) type FunctionTable = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<FunctionDef>>>>;
+
 /// What makes two function values **the same function** (BUG-ZYB-012).
 ///
 /// `a = uno` and `b = uno` name one function and must compare equal; two
@@ -512,6 +520,11 @@ pub struct FunctionValue {
     /// the same thing only while the lambda is called from where it was
     /// defined — crossing into another module lost them (BUG-ZYB-001).
     pub module_aliases: ModuleAliases,
+    /// The functions of the file it was written in, for the duration of the call
+    /// too. A lambda that left its module did not find the module's functions,
+    /// and `f(x) { <~ g(x) }` handed to a module that has a `g` of its own
+    /// called THAT one, in silence (ZYTW-024).
+    pub(crate) functions: FunctionTable,
 }
 
 impl PartialEq for FunctionValue {
@@ -797,7 +810,9 @@ pub struct Interpreter<W: Write> {
     /// Indices into scope_stack where @ loop scopes start.
     /// Used by x° (set_at_nearest_loop) and °x (set_above_nearest_loop).
     loop_scope_depths: Vec<usize>,
-    functions: HashMap<String, Rc<FunctionDef>>,
+    /// The functions of the file whose code is running. Shared, not copied, by
+    /// every function value written in that file: see `FunctionValue::functions`.
+    functions: FunctionTable,
     control_flow: ControlFlow,
     /// Track which variables are mutable (for parameter validation)
     /// Scoped stack parallel to scope_stack
@@ -1483,7 +1498,7 @@ impl Interpreter<std::io::Stdout> {
             file_vars: HashMap::new(),
             free_names_cache: HashMap::new(),
             loop_scope_depths: Vec::new(),
-            functions: HashMap::new(),
+            functions: FunctionTable::default(),
             control_flow: ControlFlow::None,
             mutable_vars_stack: vec![HashSet::new()],
             const_vars_stack: vec![HashSet::new()],
@@ -1545,7 +1560,7 @@ impl<W: Write> Interpreter<W> {
             file_vars: HashMap::new(),
             free_names_cache: HashMap::new(),
             loop_scope_depths: Vec::new(),
-            functions: HashMap::new(),
+            functions: FunctionTable::default(),
             control_flow: ControlFlow::None,
             mutable_vars_stack: vec![HashSet::new()],
             const_vars_stack: vec![HashSet::new()],
@@ -1755,7 +1770,7 @@ impl<W: Write> Interpreter<W> {
         self.mutable_vars_stack.push(HashSet::new());
         self.const_vars_stack.clear();
         self.const_vars_stack.push(HashSet::new());
-        self.functions.clear();
+        self.functions = FunctionTable::default();
         self.dead_variables.clear();
         self.import_aliases = ModuleAliases::default();
         self.module_scope = false;
@@ -1925,7 +1940,7 @@ impl<W: Write> Interpreter<W> {
             origin_module_path: self.current_file.clone(),
             auto_free,
         };
-        self.functions.insert(func_decl.name.clone(), Rc::new(func_def));
+        self.functions.borrow_mut().insert(func_decl.name.clone(), Rc::new(func_def));
     }
 
     /// Execute a program
@@ -2413,7 +2428,11 @@ impl<W: Write> Interpreter<W> {
                 // expr$!! - propagate error to caller if expression is an error
                 let value = self.eval_expr(&prop.expr)?;
                 if value.is_error() {
-                    self.set_control_flow(ControlFlow::Return(Some(value.clone())));
+                    // It leaves the expression around it too, as a `<~` in an arm
+                    // does: `x$!! + 1` went on to add, and `>> x$!!` printed the
+                    // error it was handing back (ZYTW-023).
+                    self.set_control_flow(ControlFlow::Return(Some(value)));
+                    return Err(RuntimeError::Unwind);
                 }
                 Ok(value)
             }

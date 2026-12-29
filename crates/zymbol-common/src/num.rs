@@ -51,6 +51,10 @@ pub const ZY_INT_MAX: i64 = i64::MAX;
 /// can never raise `##Range`.
 pub const ZY_INT_MIN: i64 = -ZY_INT_MAX;
 
+/// The end a program did not write, `$[2..]`: the one `i64` that is not an Int,
+/// so no program can write it either.
+pub const OPEN_END: i64 = i64::MIN;
+
 /// The range as it is spelled to users. Kept next to the constants so a
 /// message can never drift from the bound it is quoting.
 pub const ZY_INT_RANGE_HELP: &str = "integers range from -9223372036854775807 to 9223372036854775807 (±(2⁶³−1))";

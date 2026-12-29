@@ -155,12 +155,27 @@ impl<W: Write> Interpreter<W> {
             return Ok(());
         }
 
-        if let (Value::NamedTuple(fields), Value::Int(_)) = (&*collection, &index_value) {
-            return Err(RuntimeError::kinded(
-                "Type",
-                dict_not_positional("d$-[n]", fields.first().map(|(k, _)| k.as_str())),
-                span,
-            ));
+        // What is asked comes before what it is asked about: a dictionary is
+        // addressed by key, and what holds nothing has nothing to remove.
+        match &*collection {
+            Value::Array(_) | Value::Tuple(_) | Value::String(_) => {}
+            Value::NamedTuple(fields) => {
+                return Err(RuntimeError::kinded(
+                    "Type",
+                    dict_not_positional("d$-[n]", fields.first().map(|(k, _)| k.as_str())),
+                    span,
+                ))
+            }
+            other => {
+                return Err(RuntimeError::kinded(
+                    "Type",
+                    format!(
+                        "cannot remove from {} - only arrays, tuples, and strings support $-[i]",
+                        other.type_label()
+                    ),
+                    span,
+                ))
+            }
         }
 
         // Extract index as integer
@@ -239,14 +254,7 @@ impl<W: Write> Interpreter<W> {
                 s.remove_chars(i as usize, i as usize + 1);
                 Ok(())
             }
-            other => Err(RuntimeError::kinded(
-                "Type",
-                format!(
-                    "cannot remove from {} - only arrays, tuples, and strings support $-[i]",
-                    other.type_label()
-                ),
-                span,
-            )),
+            _ => unreachable!(), // Already checked above
         }
     }
 
@@ -322,21 +330,12 @@ impl<W: Write> Interpreter<W> {
 
     /// The steps of `m[i>j>…]`, left to right. A step is an ordinary
     /// expression, and its VALUE says how to address: Int → position, String →
-    /// dictionary key. Same rule as `d[clave]`, one level down.
-    pub(crate) fn eval_nav_steps(&mut self, di: &DeepIndexExpr, span: zymbol_span::Span) -> Result<Vec<Value>> {
+    /// dictionary key. Same rule as `d[clave]`, one level down — and what it
+    /// addresses is asked first, as reading asks it: `nav_step_refusal`.
+    pub(crate) fn eval_nav_steps(&mut self, di: &DeepIndexExpr) -> Result<Vec<Value>> {
         let mut indices: Vec<Value> = Vec::with_capacity(di.path.steps.len());
         for step in &di.path.steps {
-            match self.eval_expr(&step.index)? {
-                v @ (Value::Int(_) | Value::String(_)) => indices.push(v),
-                other => return Err(RuntimeError::kinded(
-                    "Type",
-                    format!(
-                        "a navigation step is a position (Int) or a dictionary key (String), got {}",
-                        other.type_label()
-                    ),
-                    span,
-                )),
-            }
+            indices.push(self.eval_expr(&step.index)?);
         }
         Ok(indices)
     }
@@ -424,7 +423,7 @@ impl<W: Write> Interpreter<W> {
             // so a step that wrote it had its write edited instead of
             // overwritten (GLB-115).
             let root = self.eval_expr(&di.array)?;
-            let indices = self.eval_nav_steps(di, op.span)?;
+            let indices = self.eval_nav_steps(di)?;
             let new_val = self.eval_expr(&op.value)?;
             return deep_update_value(root, &indices, new_val, op.span);
         }
@@ -558,6 +557,8 @@ impl<W: Write> Interpreter<W> {
                         span,
                     )),
                 };
+                // The place first, then what goes in it, as the VM asks.
+                let i = resolve_int(index, st.char_len(), span, "string")?;
                 let piece = match &new_value {
                     Value::Char(c) => c.to_string(),
                     Value::String(s2) => s2.to_string(),
@@ -567,7 +568,6 @@ impl<W: Write> Interpreter<W> {
                         span,
                     )),
                 };
-                let i = resolve_int(index, st.char_len(), span, "string")?;
                 // One character for one of the same width is written where the
                 // text is, when nothing else holds it (B-2): a byte loop over a
                 // buffer was quadratic, copying the whole text for each byte.
@@ -649,11 +649,29 @@ impl<W: Write> Interpreter<W> {
     pub(crate) fn eval_collection_slice(&mut self, op: &CollectionSliceExpr) -> Result<Value> {
         let collection = self.eval_expr(&op.collection)?;
 
+        // The bounds are evaluated, then the collection is asked, then the
+        // bounds are: what cannot be sliced says so whatever was asked of it.
+        let written = |interp: &mut Self, bound: &Option<Box<Expr>>| match bound {
+            Some(e) => interp.eval_expr(e).map(Some),
+            None => Ok(None),
+        };
+        let start_value = written(self, &op.start)?;
+        let end_value = written(self, &op.end)?;
+
         // Determine collection length for bounds checking
         let length = match &collection {
             Value::Array(arr) => arr.len(),
             Value::Tuple(tup) => tup.len(),
-            Value::NamedTuple(fields) => fields.len(),
+            // No key-based replacement, and it does not get one: "the first
+            // two keys" is not a question a dictionary should answer, which is
+            // why Python's `dict` has no slicing either.
+            Value::NamedTuple(fields) => {
+                return Err(RuntimeError::kinded(
+                    "Type",
+                    dict_not_positional("d$[a..b]", fields.first().map(|(k, _)| k.as_str())),
+                    op.span,
+                ))
+            }
             Value::String(s) => s.char_len(),
             _ => {
                 return Err(RuntimeError::kinded(
@@ -667,44 +685,33 @@ impl<W: Write> Interpreter<W> {
             }
         };
 
-        // Evaluate start index (default to 0 if None)
-        let start = if let Some(ref start_expr) = op.start {
-            let start_value = self.eval_expr(start_expr)?;
-            match start_value {
-                Value::Int(n) => n,
-                _ => {
-                    return Err(RuntimeError::kinded(
-                        "Type",
-                        format!("slice start must be an integer, got {}", start_value.type_label()),
-                        op.span,
-                    ))
-                }
+        let start = match start_value {
+            None => 0,
+            Some(Value::Int(n)) => n,
+            Some(other) => {
+                return Err(RuntimeError::kinded(
+                    "Type",
+                    format!("slice start must be an integer, got {}", other.type_label()),
+                    op.span,
+                ))
             }
-        } else {
-            0
         };
-
-        // Evaluate end index (default to length if None)
-        let raw_end = if let Some(ref end_expr) = op.end {
-            let end_value = self.eval_expr(end_expr)?;
-            match end_value {
-                Value::Int(n) => n,
-                _ => {
-                    return Err(RuntimeError::kinded(
-                        "Type",
-                        // The count form names its count: `$[2:2.0]` has no
-                        // end in it (GLB-129, the rule GLB-047 gave `$-[i:n]`).
-                        if op.count_based {
-                            format!("slice count must be an integer, got {}", end_value.type_label())
-                        } else {
-                            format!("slice end must be an integer, got {}", end_value.type_label())
-                        },
-                        op.span,
-                    ))
-                }
+        let raw_end = match end_value {
+            None => length as i64,
+            Some(Value::Int(n)) => n,
+            Some(other) => {
+                return Err(RuntimeError::kinded(
+                    "Type",
+                    // The count form names its count: `$[2:2.0]` has no
+                    // end in it (GLB-129, the rule GLB-047 gave `$-[i:n]`).
+                    if op.count_based {
+                        format!("slice count must be an integer, got {}", other.type_label())
+                    } else {
+                        format!("slice end must be an integer, got {}", other.type_label())
+                    },
+                    op.span,
+                ))
             }
-        } else {
-            length as i64
         };
 
         // What the reader WROTE, kept for the diagnostics below: `start` becomes a
@@ -712,7 +719,8 @@ impl<W: Write> Interpreter<W> {
         // message built from them told whoever wrote `$[3..1]` that "start (2)
         // cannot be greater than end (1)" — two numbers that are not in their
         // program, and a relation about the wrong values (GLB-047).
-        let (written_start, written_end) = (start, raw_end);
+        // What was left out reads as the first position.
+        let (written_start, written_end) = (if op.start.is_none() { 1 } else { start }, raw_end);
 
         // A count never reverses, and a negative one is refused as what it is
         // — before the bounds, as the VM's `count_span` does. It used to fall
@@ -750,10 +758,11 @@ impl<W: Write> Interpreter<W> {
 
         // Validate indices
         if start < 0 || end < 0 || start > length as i64 || end > length as i64 {
-            return Err(RuntimeError::Generic {
+            return Err(RuntimeError::kinded(
+                "Index",
                 // Spelled as the reader spelled it: a count is `[i:n]`
                 // (GLB-129, GLB-047's rule on the form it had not reached).
-                message: if op.count_based {
+                if op.count_based {
                     format!(
                         "slice indices out of bounds: [{}:{}] for collection of length {}",
                         written_start, written_end, length
@@ -764,8 +773,8 @@ impl<W: Write> Interpreter<W> {
                         written_start, written_end, length
                     )
                 },
-                span: op.span,
-            });
+                op.span,
+            ));
         }
 
         // D3: a slice written from a higher position to a lower one BUILDS, by
@@ -798,32 +807,21 @@ impl<W: Write> Interpreter<W> {
                         .rev()
                         .collect::<String>().into(),
                 )),
-                Value::NamedTuple(fields) => Err(RuntimeError::kinded(
-                    "Type",
-                    dict_not_positional("d$[a..b]", fields.first().map(|(k, _)| k.as_str())),
-                    op.span,
-                )),
-                other => Err(RuntimeError::kinded(
-                    "Type",
-                    format!(
-                        "cannot slice {} - only arrays, tuples, named tuples, and strings support slice",
-                        other.type_label()
-                    ),
-                    op.span,
-                )),
+                _ => unreachable!(), // Already checked above
             };
         }
 
         // A count never reverses: `$[i:n]` with a negative count is refused
         // where it is read, and 0 is the empty slice.
         if start > end {
-            return Err(RuntimeError::Generic {
-                message: format!(
+            return Err(RuntimeError::kinded(
+                "Index",
+                format!(
                     "slice start ({}) cannot be greater than end ({})",
                     written_start, written_end
                 ),
-                span: op.span,
-            });
+                op.span,
+            ));
         }
 
         // Create the slice (immutable)
@@ -836,14 +834,6 @@ impl<W: Write> Interpreter<W> {
                 let slice = tup[(start as usize)..(end as usize)].to_vec();
                 Ok(Value::tuple(slice))
             }
-            // No key-based replacement, and it does not get one: "the first
-            // two keys" is not a question a dictionary should answer, which is
-            // why Python's `dict` has no slicing either.
-            Value::NamedTuple(fields) => Err(RuntimeError::kinded(
-                "Type",
-                dict_not_positional("d$[a..b]", fields.first().map(|(k, _)| k.as_str())),
-                op.span,
-            )),
             // The piece, borrowed and then copied — not the whole text into a
             // `Vec<char>` first, which made a slice cost what the text was
             // long (GLB-130), and found from the nearest crumb (GLB-139).
@@ -1366,19 +1356,24 @@ impl<W: Write> Interpreter<W> {
     /// Evaluate collection remove range operator: collection$-[start..end]
     pub(crate) fn eval_collection_remove_range(&mut self, op: &CollectionRemoveRangeExpr) -> Result<Value> {
         let mut collection = self.eval_expr(&op.collection)?;
-        let length = Self::remove_range_length(&collection, op.span)?;
+        let length = Self::remove_range_length(&collection, op.span);
         let (start, end) = self.remove_range_bounds(op, length)?;
-        Self::remove_range_in(&mut collection, start, end, op.span)?;
+        Self::remove_range_in(&mut collection, start, end)?;
         Ok(collection)
     }
 
     /// The length `$-[a..b]` measures its bounds against, or the refusal of a
-    /// receiver that has none. It comes before either bound is evaluated.
+    /// receiver that has none.
     pub(crate) fn remove_range_length(collection: &Value, span: zymbol_span::Span) -> Result<usize> {
         match collection {
             Value::Array(a) => Ok(a.len()),
             Value::Tuple(t) => Ok(t.len()),
-            Value::NamedTuple(f) => Ok(f.len()),
+            // Removing a RUN of keys by position: same family, same refusal.
+            Value::NamedTuple(fields) => Err(RuntimeError::kinded(
+                "Type",
+                dict_not_positional("d$-[a..b]", fields.first().map(|(k, _)| k.as_str())),
+                span,
+            )),
             Value::String(s) => Ok(s.char_len()),
             _ => Err(RuntimeError::kinded(
                 "Type",
@@ -1388,21 +1383,24 @@ impl<W: Write> Interpreter<W> {
         }
     }
 
-    /// The bounds of `$-[a..b]` and `$-[a:n]`, 0-based and end-exclusive, each
-    /// evaluated and checked in turn: a bad start is refused before the end is
-    /// evaluated.
+    /// The bounds of `$-[a..b]` and `$-[a:n]`, 0-based and end-exclusive. Both
+    /// are evaluated, then the receiver is asked — `length` may be its refusal —
+    /// and then they are checked in turn.
     pub(crate) fn remove_range_bounds(
         &mut self,
         op: &CollectionRemoveRangeExpr,
-        length: usize,
+        length: Result<usize>,
     ) -> Result<(usize, usize)> {
+        let start_value = match &op.start { Some(e) => Some(self.eval_expr(e)?), None => None };
+        let end_value = match &op.end { Some(e) => Some(self.eval_expr(e)?), None => None };
+        let length = length?;
 
         // What the reader WROTE, for the diagnostics below — see the slice above.
         let mut written_start: i64 = 1;
         let written_end: i64;
 
-        let start = if let Some(ref s_expr) = op.start {
-            match self.eval_expr(s_expr)? {
+        let start = if let Some(value) = start_value {
+            match value {
                 Value::Int(n) => {
                     if n <= 0 { return Err(RuntimeError::kinded(
                         "Index",
@@ -1420,8 +1418,8 @@ impl<W: Write> Interpreter<W> {
             }
         } else { 0 };
 
-        let raw_end = if let Some(ref e_expr) = op.end {
-            match self.eval_expr(e_expr)? {
+        let raw_end = if let Some(value) = end_value {
+            match value {
                 Value::Int(n) => {
                     if !op.count_based && n <= 0 {
                         // For range-based $-[start..end], end must be positive (1-based)
@@ -1443,22 +1441,17 @@ impl<W: Write> Interpreter<W> {
                 }
                 other => return Err(RuntimeError::kinded(
                     "Type",
-                    format!("$-[..] end must be an integer, got {}", other.type_label()),
+                    // The count form names its count (GLB-047).
+                    format!("{} must be an integer, got {}",
+                        if op.count_based { "$-[..] count" } else { "$-[..] end" }, other.type_label()),
                     op.span,
                 )),
             }
         } else { written_end = length as i64; length };
 
         // count_based: end field holds count → actual_end = start + count
-        let end = if op.count_based { start + raw_end } else { raw_end };
+        let end = if op.count_based { start.saturating_add(raw_end) } else { raw_end };
 
-        if start > end {
-            return Err(RuntimeError::kinded(
-                "Index",
-                format!("$-[start..end]: start ({}) cannot be greater than end ({})", written_start, written_end),
-                op.span,
-            ));
-        }
         if start > length || end > length {
             // The message is spelled the way the reader spelled it: a count is
             // `$-[2:3]`, a range is `$-[2..3]`, and they are different requests
@@ -1482,6 +1475,13 @@ impl<W: Write> Interpreter<W> {
                 op.span,
             ));
         }
+        if start > end {
+            return Err(RuntimeError::kinded(
+                "Index",
+                format!("$-[start..end]: start ({}) cannot be greater than end ({})", written_start, written_end),
+                op.span,
+            ));
+        }
         Ok((start, end))
     }
 
@@ -1492,7 +1492,6 @@ impl<W: Write> Interpreter<W> {
         collection: &mut Value,
         start: usize,
         end: usize,
-        span: zymbol_span::Span,
     ) -> Result<()> {
         // i == j → no-op
         if start == end {
@@ -1502,12 +1501,6 @@ impl<W: Write> Interpreter<W> {
         match collection {
             Value::Array(arr) => { zymbol_common::count::make_mut(arr).drain(start..end); Ok(()) }
             Value::Tuple(tup) => { zymbol_common::count::make_mut(tup).drain(start..end); Ok(()) }
-            // Removing a RUN of keys by position: same family, same refusal.
-            Value::NamedTuple(fields) => Err(RuntimeError::kinded(
-                "Type",
-                dict_not_positional("d$-[a..b]", fields.first().map(|(k, _)| k.as_str())),
-                span,
-            )),
             Value::String(s) => {
                 s.remove_chars(start, end);
                 Ok(())
@@ -1744,6 +1737,17 @@ fn deep_update_value(
     set_at_step(col, idx, updated_sub, span)
 }
 
+/// Why a step that is neither a position nor a key leads nowhere: because of what
+/// it is, unless there was nothing there to lead into.
+fn nav_step_refusal(col: &Value, step: &Value, span: zymbol_span::Span) -> RuntimeError {
+    let message = match col {
+        Value::Array(_) | Value::Tuple(_) | Value::NamedTuple(_) | Value::String(_) => format!(
+            "a navigation step is a position (Int) or a dictionary key (String), got {}", step.type_label()),
+        other => format!("cannot index into {} — expected array, tuple, or string", other.type_label()),
+    };
+    RuntimeError::kinded("Type", message, span)
+}
+
 /// Read the element a navigation step addresses: a key on a dictionary, a
 /// 1-based position on anything else.
 fn get_at_step(col: &Value, step: &Value, span: zymbol_span::Span) -> Result<Value> {
@@ -1768,10 +1772,7 @@ fn get_at_step(col: &Value, step: &Value, span: zymbol_span::Span) -> Result<Val
     }
     match step {
         Value::Int(n) => get_at_idx(col, *n, span),
-        other => Err(RuntimeError::Generic {
-            message: format!("a navigation step is a position or a key, got {}", other.type_label()),
-            span,
-        }),
+        other => Err(nav_step_refusal(col, other, span)),
     }
 }
 
@@ -1798,10 +1799,7 @@ fn set_at_step(col: Value, step: &Value, new_val: Value, span: zymbol_span::Span
     }
     match step {
         Value::Int(n) => set_at_idx(col, *n, new_val, span),
-        other => Err(RuntimeError::Generic {
-            message: format!("a navigation step is a position or a key, got {}", other.type_label()),
-            span,
-        }),
+        other => Err(nav_step_refusal(&col, other, span)),
     }
 }
 
@@ -1852,6 +1850,7 @@ fn set_at_idx(col: Value, index: i64, new_val: Value, span: zymbol_span::Span) -
         // The write half of the same rule. Only a char or a string goes in,
         // as `$+ on string requires char or string element` already says.
         Value::String(mut st) => {
+            let i = resolve_idx(index, st.char_len(), span, "string")?;
             let piece = match &new_val {
                 Value::Char(c) => c.to_string(),
                 Value::String(s2) => s2.to_string(),
@@ -1861,7 +1860,6 @@ fn set_at_idx(col: Value, index: i64, new_val: Value, span: zymbol_span::Span) -
                     span,
                 )),
             };
-            let i = resolve_idx(index, st.char_len(), span, "string")?;
             let (from, to) = (st.char_byte(i), st.char_byte(i + 1));
             st.edit().replace_range(from..to, &piece);
             Ok(Value::String(st))

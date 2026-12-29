@@ -139,6 +139,14 @@ impl Parser {
         // Expect identifier (error type name)
         let name_token = self.peek().clone();
         let name = match &name_token.kind {
+            // Written together, as in a `??` and in `##Kind("…")` (GLB-199).
+            TokenKind::Ident(name)
+                if second_hash.span.start.byte_offset != start_token.span.end.byte_offset
+                    || name_token.span.start.byte_offset != second_hash.span.end.byte_offset =>
+            {
+                return Err(Diagnostic::error(format!("an error kind is written together: ##{name}"))
+                    .with_span(start_token.span.to(&name_token.span)));
+            }
             TokenKind::Ident(name) => name.clone(),
             TokenKind::Underscore => "_".to_string(), // ##_ for generic error
             _ => {

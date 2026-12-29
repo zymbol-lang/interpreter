@@ -23,7 +23,7 @@ mod match_stmt;
 pub use match_stmt::{MatchCase, MatchExpr, Pattern};
 
 mod variables;
-pub use variables::{Assignment, AssignSugar, ConstDecl, LifetimeEnd, DestructureAssign, DestructurePattern, DestructureItem};
+pub use variables::{Assignment, AssignSugar, HotAnchor, HotNames, HotNeutral, ConstDecl, LifetimeEnd, DestructureAssign, DestructurePattern, DestructureItem};
 
 mod functions;
 pub use functions::{FunctionDecl, LambdaBody, LambdaExpr, Parameter, ParameterKind, ReturnStmt};

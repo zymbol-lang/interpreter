@@ -29,7 +29,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
             let mut module = LoadedModule {
                 name: "std/math".to_string(),
                 functions: math::register(),
-                all_functions: HashMap::new(),
+                all_functions: crate::FunctionTable::default(),
                 constants: HashMap::new(),
                 all_variables: HashMap::new(),
                 import_aliases: crate::ModuleAliases::default(),
@@ -44,7 +44,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/random" => Some(LoadedModule {
             name: "std/random".to_string(),
             functions: random::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -55,7 +55,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/term" => Some(LoadedModule {
             name: "std/term".to_string(),
             functions: term::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -66,7 +66,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/mem" => Some(LoadedModule {
             name: "std/mem".to_string(),
             functions: mem::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -77,7 +77,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/proc" => Some(LoadedModule {
             name: "std/proc".to_string(),
             functions: native::proc::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -88,7 +88,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/web" => Some(LoadedModule {
             name: "std/web".to_string(),
             functions: native::web::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -99,7 +99,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/bits" => Some(LoadedModule {
             name: "std/bits".to_string(),
             functions: bits::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -110,7 +110,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/text" => Some(LoadedModule {
             name: "std/text".to_string(),
             functions: text::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -121,7 +121,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/time" => Some(LoadedModule {
             name: "std/time".to_string(),
             functions: time::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -132,7 +132,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/json" => Some(LoadedModule {
             name: "std/json".to_string(),
             functions: json::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -143,7 +143,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/io" => Some(LoadedModule {
             name: "std/io".to_string(),
             functions: io::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -156,7 +156,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/net" => Some(LoadedModule {
             name: "std/net".to_string(),
             functions: native::net::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),
@@ -170,7 +170,7 @@ pub(crate) fn build_module(name: &str) -> Option<LoadedModule> {
         "std/db" => Some(LoadedModule {
             name: "std/db".to_string(),
             functions: db::register(),
-            all_functions: HashMap::new(),
+            all_functions: crate::FunctionTable::default(),
             constants: HashMap::new(),
             all_variables: HashMap::new(),
             import_aliases: crate::ModuleAliases::default(),

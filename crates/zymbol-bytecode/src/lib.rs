@@ -294,7 +294,8 @@ pub enum Instruction {
 
     /// `(dst, src, k, from, trailing)` — bind the item `k` places from the end
     /// of a pattern that has a `*rest`, under the same rule: the value only if
-    /// the elements reach that far, `Unit` otherwise.
+    /// the elements reach that far, `Unit` otherwise. With `k` 0, the `from`-th
+    /// item from the front: a name before the rest, or before the last.
     DestructureTail(Reg, Reg, u32, u32, u32),
 
     // ── Tuples ───────────────────────────────────────────────────────────
@@ -458,10 +459,14 @@ pub enum Instruction {
     ExitTui,
 
     // ── Hot variable initialization ───────────────────────────────────────
-    /// If dst currently holds Unit (uninitialized), set it to the neutral element.
-    /// Used for hot-def (x°) variables: runs on every potential first-use site
-    /// but is a no-op after the first real initialization.
-    HotInit(Reg, HotNeutral),
+    /// `HotInit(dst, born, neutral)`: the first use of a name marked `°`. While
+    /// `born` holds `##_`, `dst` is given the neutral element and `born` becomes
+    /// `#1`; after that it does nothing. `born` is a register of its own because
+    /// `##_` is a value `dst` can hold.
+    HotInit(Reg, Reg, HotNeutral),
+    /// `HotCheck(born, name)`: a read of a hot name where its first use may not
+    /// have run. Raises "'name' is undefined" while `born` holds `##_`.
+    HotCheck(Reg, StrIdx),
 
     // ── CLI args ─────────────────────────────────────────────────────────
     /// dst = Array of CLI arguments passed after the script path (argv[1..])

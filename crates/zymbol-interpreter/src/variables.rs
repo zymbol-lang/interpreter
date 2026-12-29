@@ -5,7 +5,7 @@
 //! - Constant declaration: name := expr (immutable)
 //! - Constant validation: Prevents reassignment
 
-use zymbol_ast::{Assignment, ConstDecl, Expr};
+use zymbol_ast::{Assignment, ConstDecl, Expr, HotAnchor, HotNeutral};
 use zymbol_common::num;
 use zymbol_common::BinaryOp;
 use crate::{Interpreter, Result, RuntimeError, Value};
@@ -22,32 +22,6 @@ pub(crate) fn tuple_immutable_msg(name: &str) -> String {
         "cannot modify tuple '{}': tuples are immutable\nhelp: use 'new = {}[i]$~ value' for a functional update",
         name, name
     )
-}
-
-/// Infer the hot-definition neutral value from the assignment's RHS expression.
-fn hot_neutral_from_value(value: &Expr, name: &str) -> Value {
-    match value {
-        Expr::CollectionAppend(op) => {
-            if let Expr::Identifier(ident) = op.collection.unwrap_group() {
-                if ident.name == name {
-                    return Value::array(Vec::new());
-                }
-            }
-            Value::Int(0)
-        }
-        Expr::Binary(bin) if bin.op == BinaryOp::Concat => Value::String(String::new().into()),
-        Expr::Binary(bin)
-            if matches!(bin.op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::IntDiv) =>
-        {
-            if let Expr::Identifier(ident) = bin.left.unwrap_group() {
-                if ident.name == name {
-                    return Value::Int(1);
-                }
-            }
-            Value::Int(0)
-        }
-        _ => Value::Int(0),
-    }
 }
 
 /// Whether `e` is the bare name `name` — the receiver of a self-assignment.
@@ -147,16 +121,24 @@ impl<W: Write> Interpreter<W> {
             }
         }
 
-        // Hot LHS (x°): auto-initialize to neutral in nearest @ scope on first use
-        if assign.hot && self.get_variable(&assign.name).is_none() {
-            let neutral = hot_neutral_from_value(&assign.value, &assign.name);
-            self.set_at_nearest_loop(&assign.name, neutral);
-        }
-
-        // Pre-hot LHS (°x): auto-initialize to neutral in scope above nearest @ on first use
-        if assign.pre_hot && self.get_variable(&assign.name).is_none() {
-            let neutral = hot_neutral_from_value(&assign.value, &assign.name);
-            self.set_above_nearest_loop(&assign.name, neutral);
+        // `°` in this assignment, on either side: the name is given the neutral
+        // of its operation the first time, where the mark anchors it. A name
+        // `\` ended is not new — reading it is the error it always is.
+        if let Some(anchor) = assign.anchor {
+            if self.get_variable(&assign.name).is_none()
+                && self.check_variable_alive(&assign.name, &assign.span).is_ok()
+            {
+                let neutral = match assign.neutral() {
+                    HotNeutral::Zero => Value::Int(0),
+                    HotNeutral::One => Value::Int(1),
+                    HotNeutral::EmptyArray => Value::array(Vec::new()),
+                    HotNeutral::EmptyText => Value::String(String::new().into()),
+                };
+                match anchor {
+                    HotAnchor::Loop => self.set_at_nearest_loop(&assign.name, neutral),
+                    HotAnchor::Above => self.set_above_nearest_loop(&assign.name, neutral),
+                }
+            }
         }
 
         // ── `name = name <op> operands…`: the receiver, edited where it lives ──
@@ -248,20 +230,6 @@ impl<W: Write> Interpreter<W> {
             if ident.name == assign.name {
                 let read = self.receiver_read_first(name, &[&op.element]);
                 let element = self.eval_expr(&op.element)?;
-                // Hot/pre_hot RHS: auto-init on first use.
-                // Char element → init to "" (String); anything else → init to [] (Array)
-                if (ident.hot || ident.pre_hot) && self.get_variable(&assign.name).is_none() {
-                    let neutral = if matches!(element, Value::Char(_)) {
-                        Value::String(String::new().into())
-                    } else {
-                        Value::array(Vec::new())
-                    };
-                    if ident.pre_hot {
-                        self.set_above_nearest_loop(&assign.name, neutral);
-                    } else {
-                        self.set_variable(&assign.name, neutral);
-                    }
-                }
                 return self.edit_receiver_done(name, read, &op.collection, |c| {
                     Self::append_in(c, element, op.span)
                 });
@@ -396,9 +364,9 @@ impl<W: Write> Interpreter<W> {
             }
             Expr::CollectionRemoveRange(op) if inside(&op.collection) => {
                 let elem = self.eval_expr(&op.collection)?;
-                let length = Self::remove_range_length(&elem, op.span)?;
+                let length = Self::remove_range_length(&elem, op.span);
                 let (start, end) = self.remove_range_bounds(op, length)?;
-                (elem, Some(Box::new(move |c: &mut Value| Self::remove_range_in(c, start, end, op.span))))
+                (elem, Some(Box::new(move |c: &mut Value| Self::remove_range_in(c, start, end))))
             }
             Expr::ConcatBuild(op) if inside(&op.base) => {
                 let elem = self.eval_expr(&op.base)?;
@@ -416,11 +384,16 @@ impl<W: Write> Interpreter<W> {
                             Ok(())
                         })))
                     }
-                    other => return Err(RuntimeError::kinded(
-                        "Type",
-                        format!("$++ requires a string or array as base, got {}", other.type_label()),
-                        op.span,
-                    )),
+                    other => {
+                        for item in &op.items {
+                            self.eval_expr(item)?;
+                        }
+                        return Err(RuntimeError::kinded(
+                            "Type",
+                            format!("$++ requires a string or array as base, got {}", other.type_label()),
+                            op.span,
+                        ));
+                    }
                 }
             }
             Expr::Binary(bin) if bin.op == BinaryOp::Concat && inside(concat_chain(bin).0) => {
@@ -528,12 +501,12 @@ impl<W: Write> Interpreter<W> {
             return Ok(false);
         }
         let length = match self.get_variable(name) {
-            Some(collection) => Self::remove_range_length(collection, op.span)?,
+            Some(collection) => Self::remove_range_length(collection, op.span),
             None => return Ok(false),
         };
         let (start, end) = self.remove_range_bounds(op, length)?;
         match self.get_variable_mut(name) {
-            Some(slot) => Self::remove_range_in(slot, start, end, op.span)?,
+            Some(slot) => Self::remove_range_in(slot, start, end)?,
             None => unreachable!("the receiver was in view a moment ago"),
         }
         Ok(true)
@@ -583,7 +556,7 @@ impl<W: Write> Interpreter<W> {
                 let mut operands: Vec<&Expr> = di.path.steps.iter().map(|step| &*step.index).collect();
                 operands.push(&op.value);
                 let read = self.receiver_read_first(name, &operands);
-                let indices = self.eval_nav_steps(di, op.span)?;
+                let indices = self.eval_nav_steps(di)?;
                 let new_value = self.element_value(&op.value)?;
                 self.edit_receiver_done(name, read, &di.array, |c| {
                     Self::put_element(c, &indices, new_value, |c, v| Self::deep_update_in(c, &indices, v, op.span))
@@ -648,9 +621,7 @@ impl<W: Write> Interpreter<W> {
     ///
     /// Not `&&` and `||`: they decide whether the right side runs at all, and
     /// `eval_binary` is where that is decided — this path evaluated it first,
-    /// so `v = v && f()` called `f` with `v` false (DM-19 again). And not a hot
-    /// name on its first use: it is given its neutral by `eval_binary`, which
-    /// has to see the right-hand side to choose it.
+    /// so `v = v && f()` called `f` with `v` false (DM-19 again).
     #[inline(never)]
     fn assign_binary(&mut self, assign: &Assignment, bin: &zymbol_ast::BinaryExpr) -> Result<bool> {
         let name = assign.name.as_str();
@@ -661,9 +632,7 @@ impl<W: Write> Interpreter<W> {
             return self.assign_concat_chain(assign, bin);
         }
         if let Expr::Identifier(lhs_ident) = bin.left.unwrap_group() {
-            let first_use = (lhs_ident.hot || lhs_ident.pre_hot)
-                && self.get_variable(name).is_none();
-            if lhs_ident.name == assign.name && !first_use {
+            if lhs_ident.name == assign.name {
                 let rhs_val = if plain_operand(&bin.right) {
                     self.eval_expr(&bin.right)?
                 } else {

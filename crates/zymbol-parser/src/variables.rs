@@ -7,7 +7,7 @@
 //! - Increment/decrement: ++, --
 //! - Lifetime end: \variable (explicit destruction)
 
-use zymbol_ast::{Assignment, AssignSugar, BinaryExpr, ConstDecl, DestructureAssign, DestructureItem, DestructurePattern, ErrorPropagateExpr, Expr, ExprStatement, IdentifierExpr, LifetimeEnd, LiteralExpr, Statement};
+use zymbol_ast::{Assignment, AssignSugar, HotAnchor, BinaryExpr, ConstDecl, DestructureAssign, DestructureItem, DestructurePattern, ErrorPropagateExpr, Expr, ExprStatement, IdentifierExpr, LifetimeEnd, LiteralExpr, Statement};
 use zymbol_common::{BinaryOp, Literal};
 use zymbol_error::Diagnostic;
 use zymbol_lexer::TokenKind;
@@ -151,7 +151,7 @@ impl Parser {
             } else {
                 AssignSugar::Decrement
             };
-            return Ok(Statement::Assignment(Assignment { name, value: binary_expr, span, hot, pre_hot, sugar, written: None }));
+            return Ok(Statement::Assignment(Assignment { name, value: binary_expr, span, hot, pre_hot, anchor: HotAnchor::of(hot, pre_hot), sugar, written: None }));
         }
 
         // Check for compound assignment (+=, -=, *=, /=, %=, ^=)
@@ -172,6 +172,7 @@ impl Parser {
         };
 
         self.advance(); // consume assignment operator
+        let marked = self.marked.len();
 
         if let Some(op) = op {
             // Compound assignment: expand a += b to a = a + b
@@ -192,6 +193,7 @@ impl Parser {
                 span,
                 hot,
                 pre_hot,
+                anchor: HotAnchor::of(hot, pre_hot),
                 sugar: AssignSugar::Compound(op),
                 written: None,
             }))
@@ -202,7 +204,11 @@ impl Parser {
             let first = self.parse_expr()?;
             let value = self.parse_juxtapose_chain(first)?;
             let span = ident_token.span.to(&value.span());
-            Ok(Statement::Assignment(Assignment { name, value, span, hot, pre_hot, sugar: AssignSugar::None, written: None }))
+            let anchor = HotAnchor::of(hot, pre_hot).or_else(|| {
+                self.marked[marked..].iter().find(|(n, _)| *n == name).map(|&(_, a)| a)
+            });
+            self.marked.truncate(marked);
+            Ok(Statement::Assignment(Assignment { name, value, span, hot, pre_hot, anchor, sugar: AssignSugar::None, written: None }))
         }
     }
 
@@ -390,10 +396,14 @@ impl Parser {
         // (see `reject_second_rest` at the bottom of this file)
         self.advance(); // consume [
         let mut items = Vec::new();
+        // A comma follows an item: `[, b]` and `[a,, b]` are not patterns, and
+        // to skip a position is written `_`. They were read as `[b]` and
+        // `[a, b]` (GLB-193).
+        let mut commas = 0;
         loop {
             match self.peek().kind.clone() {
                 TokenKind::RBracket => { self.advance(); break; }
-                TokenKind::Comma => { self.advance(); }
+                TokenKind::Comma if commas < items.len() => { self.advance(); commas = items.len(); }
                 TokenKind::Star => {
                     let star_span = self.peek().span;
                     self.advance(); // consume *
@@ -463,10 +473,13 @@ impl Parser {
         let mut named_pairs: Vec<(String, String)> = Vec::new();
         let mut positional_items: Vec<DestructureItem> = Vec::new();
 
+        // As in an array pattern: a comma follows an item (GLB-193).
+        let mut commas = 0;
         loop {
+            let read = named_pairs.len() + positional_items.len();
             match self.peek().kind.clone() {
                 TokenKind::RParen => { self.advance(); break; }
-                TokenKind::Comma => { self.advance(); }
+                TokenKind::Comma if commas < read => { self.advance(); commas = read; }
                 TokenKind::Star if !is_named => {
                     let star_span = self.peek().span;
                     self.advance();

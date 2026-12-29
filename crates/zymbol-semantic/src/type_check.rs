@@ -7,7 +7,10 @@
 //! 3. Third pass: type check statements and expressions
 
 use std::collections::{HashMap, HashSet};
-use zymbol_ast::{CastKind, DestructureItem, DestructurePattern, Expr, Statement, Program, FunctionDecl, Block};
+use zymbol_ast::{
+    Block, CastKind, DestructureItem, DestructurePattern, Expr, FunctionDecl, HotAnchor, HotNames, Precision,
+    PrecisionOp, Program, Statement,
+};
 use zymbol_common::{BinaryOp, Literal, UnaryOp};
 use zymbol_error::Diagnostic;
 use zymbol_span::Span;
@@ -559,6 +562,8 @@ pub struct TypeChecker {
     /// what is around it but its writes stay inside it (MEM-6), so an
     /// assignment never gives a type to a name born below this floor (GLB-092).
     lambda_floor: Vec<usize>,
+    /// What the `<~` of each open block-bodied lambda give, innermost last.
+    lambda_returns: Vec<Vec<ZymbolType>>,
     /// The line of the import that bound each module alias, for MEM-7's
     /// refusal of a file variable that takes an alias's name (GLB-070).
     alias_lines: HashMap<String, usize>,
@@ -583,6 +588,11 @@ pub struct TypeChecker {
     /// Used to suppress "redundant °" warnings inside loops, where every iteration
     /// re-executes the same statement (°x is needed on every iteration, not just the first).
     loop_depth: u32,
+    /// Where `°` can anchor: one entry per frame — the file, a function, a
+    /// lambda — holding the depth of its own scope and then of each `@` open in it.
+    hot_frames: Vec<Vec<usize>>,
+    /// The hot names a loop announced and no statement has written yet.
+    hot_unwritten: HashSet<String>,
     /// Range bounds an enclosing `?` has already compared against something, so
     /// the "direction decided at runtime" warning stays quiet on the loops that
     /// are guarded correctly. Keys come from [`Self::expr_key`].
@@ -735,12 +745,15 @@ impl TypeChecker {
             module_arities: crate::call_arity::AliasArities::new(),
             strong_boundary: Vec::new(),
             lambda_floor: Vec::new(),
+            lambda_returns: Vec::new(),
             alias_lines: HashMap::new(),
             alias_refused: HashSet::new(),
             is_module: false,
             module_out_slots: crate::call_arity::AliasOutSlots::new(),
             module_exports: crate::call_arity::AliasExports::new(),
             loop_depth: 0,
+            hot_frames: vec![vec![0]],
+            hot_unwritten: HashSet::new(),
             guarded_bounds: Vec::new(),
             index_receiver_kinds: HashMap::new(),
             output_slots: HashMap::new(),
@@ -873,100 +886,29 @@ impl TypeChecker {
             self.check_statement(stmt);
         }
 
-        // GAP-ZYB-006: a `<~` at the top level ends the program, and its value
-        // is the exit status the operating system receives — a number, and
-        // nothing else. Caught here rather than at run time because it is
-        // decidable without running, and because the branch that exits is
-        // typically the branch that runs least.
-        for stmt in &program.statements {
-            self.check_top_level_exit(stmt);
-        }
-
         // Return all diagnostics combined
         let mut all = std::mem::take(&mut self.errors);
         all.extend(std::mem::take(&mut self.warnings));
         all
     }
 
-    /// Walk the statements a top-level `<~` can be reached from — everything
-    /// except a function body, which returns to its caller and not to the
-    /// operating system — and require its value to be a whole number.
-    fn check_top_level_exit(&mut self, stmt: &Statement) {
-        match stmt {
-            // A function's `<~` returns to whoever called the function.
-            Statement::FunctionDecl(_) => {}
-            Statement::Return(ret) => {
-                let Some(value) = &ret.value else { return };
-                let t = self.infer_expr(value);
-                // Reached from the top-level walk and from a `??` inside an
-                // expression, which can be read more than once: one error per
-                // `<~`, and nothing else is reported at the span of the `<~`.
-                let already = self.errors.iter().any(|d| d.span == Some(ret.span));
-                if !already && !matches!(t, ZymbolType::Int | ZymbolType::Any) {
-                    self.errors.push(
-                        Diagnostic::error(format!(
-                            "a top-level `<~` ends the program, so its value is the exit status and must be a whole number — this one is {}",
-                            t.name()
-                        ))
-                        .with_span(ret.span)
-                        .with_help(
-                            "`<~ 0` for success and `<~ 1` (or another number) for failure; \
-                             to print something before leaving, use `>>` on the line above",
-                        ),
-                    );
-                }
-            }
-            Statement::If(if_stmt) => {
-                for st in &if_stmt.then_block.statements {
-                    self.check_top_level_exit(st);
-                }
-                for branch in &if_stmt.else_if_branches {
-                    for st in &branch.block.statements {
-                        self.check_top_level_exit(st);
-                    }
-                }
-                if let Some(block) = &if_stmt.else_block {
-                    for st in &block.statements {
-                        self.check_top_level_exit(st);
-                    }
-                }
-            }
-            Statement::Loop(loop_stmt) => {
-                for st in &loop_stmt.body.statements {
-                    self.check_top_level_exit(st);
-                }
-            }
-            Statement::Try(try_stmt) => {
-                for st in &try_stmt.try_block.statements {
-                    self.check_top_level_exit(st);
-                }
-                for clause in &try_stmt.catch_clauses {
-                    for st in &clause.block.statements {
-                        self.check_top_level_exit(st);
-                    }
-                }
-                if let Some(fin) = &try_stmt.finally_clause {
-                    for st in &fin.block.statements {
-                        self.check_top_level_exit(st);
-                    }
-                }
-            }
-            Statement::Match(m) => {
-                for case in &m.cases {
-                    if let Some(block) = &case.block {
-                        for st in &block.statements {
-                            self.check_top_level_exit(st);
-                        }
-                    }
-                }
-            }
-            Statement::TuiBlock(tb) => {
-                for st in &tb.body.statements {
-                    self.check_top_level_exit(st);
-                }
-            }
-            _ => {}
+    /// The `<~` of a file ends the program (GAP-ZYB-006), so its value is the
+    /// exit status the operating system receives: a whole number.
+    fn check_exit_status(&mut self, t: &ZymbolType, span: Span) {
+        if matches!(t, ZymbolType::Int | ZymbolType::Number | ZymbolType::Any | ZymbolType::Unknown) {
+            return;
         }
+        self.errors.push(
+            Diagnostic::error(format!(
+                "a top-level `<~` ends the program, so its value is the exit status and must be a whole number — this one is {}",
+                t.name()
+            ))
+            .with_span(span)
+            .with_help(
+                "`<~ 0` for success and `<~ 1` (or another number) for failure; \
+                 to print something before leaving, use `>>` on the line above",
+            ),
+        );
     }
 
     /// Does this value fit as an element of this collection? (L46)
@@ -1046,13 +988,6 @@ impl TypeChecker {
             self.check_statement(stmt);
         }
 
-        // GAP-ZYB-006 — see `check`. Both entry points run it: `zymbol check`
-        // calls this one, and a finding only the other reports is a finding
-        // the command line never shows.
-        for stmt in &program.statements {
-            self.check_top_level_exit(stmt);
-        }
-
         std::mem::take(&mut self.errors)
     }
 
@@ -1071,45 +1006,29 @@ impl TypeChecker {
         !self.errors.is_empty()
     }
 
-    /// Collect pre_hot variable names from a block, recursing into `?` branches but
-    /// stopping at nested `@` loops — each loop level pre-declares its own `°x` variables.
-    /// Covers both `°x` LHS assignments and `arr = °arr$+ i` (RHS pre_hot self-ref) patterns.
-    fn collect_pre_hot_vars(block: &zymbol_ast::Block, out: &mut Vec<String>) {
-        for stmt in &block.statements {
-            match stmt {
-                Statement::Assignment(a)
-                    if (a.pre_hot || Self::rhs_has_pre_hot_self_ref(&a.value, &a.name))
-                        && !out.contains(&a.name) => { out.push(a.name.clone()); }
-                Statement::If(if_stmt) => {
-                    Self::collect_pre_hot_vars(&if_stmt.then_block, out);
-                    for branch in &if_stmt.else_if_branches {
-                        Self::collect_pre_hot_vars(&branch.block, out);
-                    }
-                    if let Some(else_block) = &if_stmt.else_block {
-                        Self::collect_pre_hot_vars(else_block, out);
-                    }
-                }
-                // Do NOT recurse into nested @ loops: their °x variables anchor to
-                // the scope just outside that inner loop, not the current outer scope.
-                _ => {}
-            }
-        }
+    /// The scope a mark anchors to, in the frame being read (GUIDE § 4): the
+    /// nearest loop's, or the one above it; the frame's own outside any loop.
+    fn hot_depth(&self, anchor: HotAnchor) -> usize {
+        let frame = self.hot_frames.last().expect("the file is a frame");
+        let from_top = match anchor {
+            HotAnchor::Loop => 1,
+            HotAnchor::Above => 2,
+        };
+        frame[frame.len().saturating_sub(from_top)]
     }
 
-    /// Returns true if `expr` has a pre_hot self-reference to `name` on the RHS.
-    fn rhs_has_pre_hot_self_ref(expr: &Expr, name: &str) -> bool {
-        match expr {
-            Expr::CollectionAppend(op) => {
-                if let Expr::Identifier(id) = op.collection.unwrap_group() {
-                    id.pre_hot && id.name == name
-                } else { false }
-            }
-            Expr::Binary(bin) => {
-                if let Expr::Identifier(id) = bin.left.unwrap_group() {
-                    id.pre_hot && id.name == name
-                } else { false }
-            }
-            _ => false,
+    /// Whether a mark on `name` finds the variable already there. One of the
+    /// file is not there for a function: `°x += 1` in it makes the function's
+    /// own `x` (MEM-2).
+    fn hot_exists(&self, name: &str) -> bool {
+        self.env.lookup_var(name).is_some() && !self.crosses_strong_boundary(name)
+    }
+
+    /// A hot name nobody has written yet, in the scope at `depth`.
+    fn predeclare_hot(&mut self, depth: usize, name: &str) {
+        if !self.hot_exists(name) {
+            self.env.assign_var_at(Some(depth), name, ZymbolType::Any);
+            self.hot_unwritten.insert(name.to_string());
         }
     }
 
@@ -1285,6 +1204,29 @@ impl TypeChecker {
     ///
     /// `m = …` asks it, and so does `@ m:…` over a visible `m`, which writes
     /// the same variable (MEM-7, ERROR-GOL-017).
+    /// `name` now holds a value of type `ty`, whatever wrote it: `=`, a loop's
+    /// iterator, a pattern, `<<`, `<<|`, `><`.
+    ///
+    /// An assignment writes the name it reaches (MEM-7, one name, one thing): a
+    /// name visible here, on this side of the strong boundary and not below the
+    /// innermost lambda (whose writes stay in it, MEM-6), keeps living where it
+    /// was born and its type changes THERE. It used to be defined again in the
+    /// current scope, so after `? c { x = 3 }` the analyser had forgotten the 3
+    /// and still warned that `x` was Unit (GLB-092, decided 2026-10-05) — and,
+    /// for everything but `=`, `x = 1  @ x:["a"] { }  >> ["s", x]` was refused
+    /// over an Int the loop had overwritten (GLB-190). A name not visible here
+    /// is born here.
+    fn bind(&mut self, name: &str, ty: ZymbolType) {
+        let home = if self.crosses_strong_boundary(name) {
+            None
+        } else {
+            self.env.var_depth(name)
+                .filter(|&d| self.lambda_floor.last().is_none_or(|&floor| d >= floor))
+        };
+        self.env.note_real_type_at(home, name, &ty);
+        self.env.assign_var_at(home, name, ty);
+    }
+
     fn warn_type_change(&mut self, name: &str, value_type: &ZymbolType, span: Span) {
         let existing = if self.crosses_strong_boundary(name) {
             None
@@ -1434,13 +1376,36 @@ impl TypeChecker {
         match stmt {
             Statement::Assignment(assign) => {
                 self.check_alias_name(&assign.name, assign.span, "variable");
-                // Hot LHS (x°) or pre-hot LHS (°x): pre-declare before inferring RHS
-                if (assign.hot || assign.pre_hot) && self.env.lookup_var(&assign.name).is_none() {
-                    self.env.define_var(&assign.name, ZymbolType::Any);
-                    // Warn for operators that remain vacuous even with their correct neutral
-                    if let Expr::Binary(bin) = &assign.value {
-                        if let Expr::Identifier(lhs) = bin.left.unwrap_group() {
-                            if lhs.name == assign.name && bin.op == BinaryOp::Pow {
+                // A marked assignment brings its name into being, before its
+                // value is read: `total = °total + n` reads it there.
+                if let Some(anchor) = assign.anchor {
+                    if self.hot_exists(&assign.name)
+                        && !self.hot_unwritten.contains(&assign.name)
+                        && self.loop_depth == 0
+                    {
+                        // Variable already defined outside any loop — hot-def marker is redundant.
+                        // Inside loops we suppress this: the loop body executes N times and
+                        // `°` is the accumulation marker for every iteration, not just the first.
+                        let marker = match anchor {
+                            HotAnchor::Above => format!("°{}", assign.name),
+                            HotAnchor::Loop => format!("{}°", assign.name),
+                        };
+                        self.warnings.push(
+                            Diagnostic::warning(format!(
+                                "'{}' is already defined — `°` initializer is redundant; remove it",
+                                marker
+                            ))
+                            .with_span(assign.span)
+                            .with_help("use `°` only on the first assignment to auto-initialize")
+                        );
+                    }
+                    self.predeclare_hot(self.hot_depth(anchor), &assign.name);
+                    // `^` stays at its neutral, whatever is on its right.
+                    if self.hot_unwritten.remove(&assign.name) {
+                        if let Expr::Binary(bin) = assign.value.unwrap_group() {
+                            if bin.op == BinaryOp::Pow
+                                && matches!(bin.left.unwrap_group(), Expr::Identifier(lhs) if lhs.name == assign.name)
+                            {
                                 self.warnings.push(
                                     Diagnostic::warning(format!(
                                         "'{}°' hot-initialized to 0 — '^' will always produce 0",
@@ -1451,25 +1416,6 @@ impl TypeChecker {
                             }
                         }
                     }
-                } else if (assign.hot || assign.pre_hot) && self.env.lookup_var(&assign.name).is_some()
-                    && self.loop_depth == 0
-                {
-                    // Variable already defined outside any loop — hot-def marker is redundant.
-                    // Inside loops we suppress this: the loop body executes N times and
-                    // `°` is the accumulation marker for every iteration, not just the first.
-                    let marker = if assign.pre_hot {
-                        format!("°{}", assign.name)
-                    } else {
-                        format!("{}°", assign.name)
-                    };
-                    self.warnings.push(
-                        Diagnostic::warning(format!(
-                            "'{}' is already defined — `°` initializer is redundant; remove it",
-                            marker
-                        ))
-                        .with_span(assign.span)
-                        .with_help("use `°` only on the first assignment to auto-initialize")
-                    );
                 }
 
                 let value_type = self.infer_expr(&assign.value);
@@ -1486,22 +1432,7 @@ impl TypeChecker {
 
                 self.warn_type_change(&assign.name, &value_type, assign.span);
 
-                // An assignment writes the name it reaches (MEM-7, one name, one
-                // thing): a name visible here, on this side of the strong
-                // boundary and not below the innermost lambda (whose writes stay
-                // in it, MEM-6), keeps living where it was born and its type
-                // changes THERE. It used to be defined again in the current
-                // scope, so after `? c { x = 3 }` the analyser had forgotten the
-                // 3 and still warned that `x` was Unit (GLB-092, decided
-                // 2026-10-05). A name not visible here is born here, as before.
-                let home = if self.crosses_strong_boundary(&assign.name) {
-                    None
-                } else {
-                    self.env.var_depth(&assign.name)
-                        .filter(|&d| self.lambda_floor.last().is_none_or(|&floor| d >= floor))
-                };
-                self.env.note_real_type_at(home, &assign.name, &value_type);
-                self.env.assign_var_at(home, &assign.name, value_type);
+                self.bind(&assign.name, value_type);
             }
 
             Statement::ConstDecl(const_decl) => {
@@ -1638,13 +1569,13 @@ impl TypeChecker {
                     zymbol_ast::InputCast::Numeric => ZymbolType::Any,
                 };
                 self.check_alias_name(&input.variable, input.span, "variable");
-                self.env.define_var(&input.variable, read);
+                self.bind(&input.variable, read);
             }
 
             Statement::CliArgsCapture(capture) => {
                 // >< identifier — declares identifier as Array in the current scope
                 self.check_alias_name(&capture.variable_name, capture.span, "variable");
-                self.env.define_var(&capture.variable_name, ZymbolType::Array(Box::new(ZymbolType::String)));
+                self.bind(&capture.variable_name, ZymbolType::Array(Box::new(ZymbolType::String)));
             }
 
             Statement::If(if_stmt) => {
@@ -1710,7 +1641,7 @@ impl TypeChecker {
                 // Check condition if present
                 if let Some(condition) = &loop_stmt.condition {
                     let cond_type = self.infer_expr(condition);
-                    let is_times_loop = matches!(cond_type, ZymbolType::Int)
+                    let is_times_loop = matches!(cond_type, ZymbolType::Int | ZymbolType::Number)
                         || matches!(
                             condition.as_ref(),
                             Expr::Literal(lit) if matches!(lit.value, zymbol_common::Literal::Int(_))
@@ -1760,58 +1691,52 @@ impl TypeChecker {
                     }
                 }
 
-                // Pre-declare only PREFIX hot (°x, °arr$+i) in the OUTER scope so they survive
-                // after the loop. Postfix hot (x°) anchors to the loop scope itself and must NOT
-                // be visible outside — it is defined inside the loop body scope instead.
-                for stmt in &loop_stmt.body.statements {
-                    if let Statement::Assignment(a) = stmt {
-                        let is_prefix_hot = a.pre_hot
-                            || Self::rhs_has_pre_hot_self_ref(&a.value, &a.name);
-                        if is_prefix_hot && self.env.lookup_var(&a.name).is_none() {
-                            self.env.define_var(&a.name, ZymbolType::Any);
+                // The header is read before anything the body makes: a name
+                // that only the body marks — `@ i:1..x { °x += i }` — is not
+                // there when the loop starts.
+                let iter_type = match &loop_stmt.iterable {
+                    // A range is legal exactly here, so it is read without
+                    // `infer_expr`, which refuses one anywhere else (D4).
+                    Some(iterable) => if let Expr::Range(range) = iterable.unwrap_group() {
+                        for bound in [Some(&range.start), Some(&range.end), range.step.as_ref()].into_iter().flatten() {
+                            // Refused by every engine when the loop starts; said
+                            // here because `1..n / 2` was an Int until v0.0.13.
+                            if matches!(self.infer_expr(bound), ZymbolType::Float) {
+                                self.warnings.push(Self::int_division_help(&ZymbolType::Float,
+                                    Diagnostic::warning("a range counts in Int, got Float".to_string())
+                                        .with_span(bound.span())
+                                ));
+                            }
                         }
-                    }
+                        ZymbolType::Int
+                    } else {
+                        match self.infer_expr(iterable) {
+                            ZymbolType::Array(elem) => *elem,
+                            ZymbolType::String => ZymbolType::Char,
+                            _ => ZymbolType::Any,
+                        }
+                    },
+                    None => ZymbolType::Int,
+                };
+
+                // What the body marks with `°` is there from its second pass
+                // on, so it is declared before the body is read: `°x` above
+                // the loop, `x°` in the loop's own scope.
+                let hot = HotNames::of_loop(&loop_stmt.body);
+                let above = self.hot_depth(HotAnchor::Loop);
+                let mut turned = Vec::new();
+                turned.extend(loop_stmt.iterator_var.clone());
+                if let Some(pattern) = &loop_stmt.iterator_pattern {
+                    turned.extend(pattern.bound_names());
                 }
-                // Recursive scan: °x (pre_hot) may be nested in ? or inner @ blocks.
-                // Pre-declare all of them in the current outer scope.
-                let mut pre_hot_names = Vec::new();
-                Self::collect_pre_hot_vars(&loop_stmt.body, &mut pre_hot_names);
-                for name in pre_hot_names {
-                    if self.env.lookup_var(&name).is_none() {
-                        self.env.define_var(&name, ZymbolType::Any);
-                    }
+                for (name, _) in hot.above.iter().filter(|(n, _)| !turned.contains(n)) {
+                    self.predeclare_hot(above, name);
                 }
 
                 self.env.enter_scope();
 
                 // Define iterator variable
                 if let Some(iter_var) = &loop_stmt.iterator_var {
-                    // Infer type from iterable
-                    let iter_type = if let Some(iterable) = &loop_stmt.iterable {
-                        // A range is legal exactly here, so it is read without
-                        // `infer_expr`, which refuses one anywhere else (D4).
-                        if let Expr::Range(range) = iterable.unwrap_group() {
-                            for bound in [Some(&range.start), Some(&range.end), range.step.as_ref()].into_iter().flatten() {
-                                // Refused by every engine when the loop starts; said
-                                // here because `1..n / 2` was an Int until v0.0.13.
-                                if matches!(self.infer_expr(bound), ZymbolType::Float) {
-                                    self.warnings.push(Self::int_division_help(&ZymbolType::Float,
-                                        Diagnostic::warning("a range counts in Int, got Float".to_string())
-                                            .with_span(bound.span())
-                                    ));
-                                }
-                            }
-                            ZymbolType::Int
-                        } else {
-                            match self.infer_expr(iterable) {
-                                ZymbolType::Array(elem) => *elem,
-                                ZymbolType::String => ZymbolType::Char,
-                                _ => ZymbolType::Any,
-                            }
-                        }
-                    } else {
-                        ZymbolType::Int // Range loop
-                    };
                     // The iterator is written on every turn, so a constant
                     // refuses to be one (D5). The tree-walker and the VM left
                     // the loop's last value in it.
@@ -1828,8 +1753,7 @@ impl TypeChecker {
                         // change of type is the same change `m = …` warns about
                         // (ERROR-GOL-017).
                         self.warn_type_change(iter_var, &iter_type, loop_stmt.span);
-                        self.env.note_real_type(iter_var, &iter_type);
-                        self.env.define_var(iter_var, iter_type);
+                        self.bind(iter_var, iter_type);
                     }
                 }
                 // `@ (k, v):pares` defines every name its pattern binds. The
@@ -1858,14 +1782,17 @@ impl TypeChecker {
                                 ),
                             );
                         }
-                        if !matches!(iterable.unwrap_group(), Expr::Range(_)) {
-                            let _ = self.infer_expr(iterable);
-                        }
                     }
                     for name in pattern.bound_names() {
                         self.check_alias_name(&name, loop_stmt.span, "variable");
-                        self.env.define_var(&name, ZymbolType::Any);
+                        self.bind(&name, ZymbolType::Any);
                     }
+                }
+
+                let own = self.env.current_scope();
+                self.hot_frames.last_mut().expect("the file is a frame").push(own);
+                for (name, _) in &hot.here {
+                    self.predeclare_hot(own, name);
                 }
 
                 self.loop_depth += 1;
@@ -1873,6 +1800,7 @@ impl TypeChecker {
                     self.check_statement(stmt);
                 }
                 self.loop_depth -= 1;
+                self.hot_frames.last_mut().expect("the file is a frame").pop();
                 self.env.exit_scope();
             }
 
@@ -1881,6 +1809,8 @@ impl TypeChecker {
                 // MEM-2: a named function is a strong environment. Everything
                 // the file holds is now outside it.
                 self.strong_boundary.push(self.env.current_scope());
+                self.hot_frames.push(vec![self.env.current_scope()]);
+                let outer_returns = std::mem::take(&mut self.lambda_returns);
 
                 // Get inferred parameter types from function signature
                 let param_types = if let Some((params, _)) = self.env.lookup_function(&func.name).cloned() {
@@ -1900,13 +1830,25 @@ impl TypeChecker {
                     self.check_statement(stmt);
                 }
 
+                self.lambda_returns = outer_returns;
                 self.strong_boundary.pop();
+                self.hot_frames.pop();
                 self.env.exit_scope();
             }
 
+            // Typed here, where the names are what the program has them be. A
+            // second walk after the file asked again, when every block had
+            // closed: `? c { r = 1  <~ r }` was refused as an undefined `r`, and
+            // `<~ r` above `r = "a"` as a String (GLB-190).
             Statement::Return(ret) => {
-                if let Some(value) = &ret.value {
-                    self.infer_expr(value);
+                let t = match &ret.value {
+                    Some(value) => self.infer_expr(value),
+                    None => ZymbolType::Unit,
+                };
+                if let Some(given) = self.lambda_returns.last_mut() {
+                    given.push(t);
+                } else if self.strong_boundary.is_empty() && ret.value.is_some() {
+                    self.check_exit_status(&t, ret.span);
                 }
             }
 
@@ -2092,7 +2034,7 @@ impl TypeChecker {
                         continue;
                     }
                     self.check_alias_name(&name, d.span, "variable");
-                    self.env.define_var(&name, ZymbolType::Any);
+                    self.bind(&name, ZymbolType::Any);
                 }
             }
 
@@ -2100,10 +2042,10 @@ impl TypeChecker {
                 // <<| var and <<|? var always produce Char; the modifiers of
                 // <<| var, mods are an Int (D-14)
                 self.check_alias_name(&ki.variable, ki.span, "variable");
-                self.env.define_var(&ki.variable, ZymbolType::Char);
+                self.bind(&ki.variable, ZymbolType::Char);
                 if let Some(m) = &ki.modifiers {
                     self.check_alias_name(m, ki.span, "variable");
-                    self.env.define_var(m, ZymbolType::Int);
+                    self.bind(m, ZymbolType::Int);
                 }
             }
 
@@ -3006,10 +2948,12 @@ impl TypeChecker {
                 (ZymbolType::Int, ZymbolType::Float) | (ZymbolType::Float, ZymbolType::Int) => {
                     ZymbolType::Float
                 }
-                // Any absorbs other types
-                (ZymbolType::Any, _) | (_, ZymbolType::Any) => ZymbolType::Any,
-                // Unknown absorbs other types
-                (ZymbolType::Unknown, other) | (other, ZymbolType::Unknown) => other.clone(),
+                // Cannot-tell absorbs the rest. `Unknown` used to give way to the
+                // other type, so a function whose `<~ i` could not be typed and
+                // whose `<~ "a"` could was a function of String, and
+                // `[2, f(#1)]` — `[2, 1]` — was refused (GLB-190).
+                (ZymbolType::Any | ZymbolType::Unknown, _)
+                | (_, ZymbolType::Any | ZymbolType::Unknown) => ZymbolType::Any,
                 // Arrays unify element types
                 (ZymbolType::Array(a), ZymbolType::Array(b)) => {
                     ZymbolType::Array(Box::new(Self::unify_types_static(&[*a.clone(), *b.clone()])))
@@ -3040,6 +2984,31 @@ impl TypeChecker {
                     .with_span(span)
                     .with_help("variables must be defined before use; a literal brace is written \\{"),
             );
+        }
+    }
+
+    /// Read these operands for what `infer_expr` checks in them — a name that
+    /// does not exist, an arity, a missing `<~` — when their type decides
+    /// nothing. An operand no arm reads is one where every check is off:
+    /// `s $/ nada` passed `check` and failed when the line ran (GLB-191).
+    fn infer_operands<'a>(&mut self, operands: impl IntoIterator<Item = &'a Expr>) {
+        for e in operands {
+            self.infer_expr(e);
+        }
+    }
+
+    /// The steps of `m[i>j]`, each an expression.
+    fn infer_path(&mut self, path: &zymbol_ast::NavPath) {
+        for step in &path.steps {
+            self.infer_expr(&step.index);
+            self.infer_operands(step.range_end.as_deref());
+        }
+    }
+
+    /// The `n` of `#.n|…|`, when it is computed.
+    fn infer_precision(&mut self, p: &Precision) {
+        if let Precision::Dynamic(e) = p {
+            self.infer_expr(e);
         }
     }
 
@@ -3088,9 +3057,6 @@ impl TypeChecker {
                                 "a module is reached through its members: {0}::name(…) calls a \
                                  function, {0}.NAME reads a constant", ident.name)));
                     ZymbolType::Unknown
-                } else if ident.hot {
-                    // Hot identifier: auto-initializes at runtime — not an undefined variable error
-                    ZymbolType::Any
                 } else {
                     // Variable not defined - emit error
                     self.errors.push(
@@ -3450,6 +3416,12 @@ impl TypeChecker {
 
                 // Try to get function signature
                 if let Expr::Identifier(ident) = call.callable.unwrap_group() {
+                    // Inside a function or a lambda a name of its own hides the
+                    // function of the file (MEM-2): `g() { f = x -> x + 1  <~ f(2) }`
+                    // calls the lambda, and was checked against `f(a, b)`.
+                    if self.env.var_depth(&ident.name).is_some() && !self.crosses_strong_boundary(&ident.name) {
+                        return ZymbolType::Any;
+                    }
                     self.check_output_arguments(&ident.name, &call.arguments);
                     let slots = self.output_slots.get(&ident.name).cloned();
                     // A locally declared function always has a known signature:
@@ -3496,11 +3468,10 @@ impl TypeChecker {
 
                     // Callable is a bare identifier that is not a known function.
                     // It is only valid if it names a variable holding a lambda, a
-                    // module alias, or a hot identifier; otherwise the function
+                    // module alias; otherwise the function
                     // does not exist (e.g. calling `cos(x)` without `math::cos`).
                     if self.env.lookup_var(&ident.name).is_none()
                         && !self.module_aliases.contains(&ident.name)
-                        && !ident.hot
                     {
                         self.errors.push(
                             Diagnostic::error(format!("undefined function: '{}'", ident.name))
@@ -3603,6 +3574,7 @@ impl TypeChecker {
                     self.env.define_var(param, ZymbolType::Any);
                 }
                 self.lambda_floor.push(self.env.current_scope());
+                self.hot_frames.push(vec![self.env.current_scope()]);
 
                 // Infer return type from body
                 let return_type = match &lambda.body {
@@ -3622,22 +3594,17 @@ impl TypeChecker {
                         // Same shape as the `$` operand arms below, and found
                         // the same way: a place `infer_expr`/`check_statement`
                         // does not visit is a place where every check is off.
+                        self.lambda_returns.push(Vec::new());
                         for stmt in &block.statements {
                             self.check_statement(stmt);
                         }
-                        // The statements were just checked; reading their `<~`
-                        // again for the return type reported every error and
-                        // warning in them a second time (GLB-095).
-                        let errors_before = self.errors.len();
-                        let warnings_before = self.warnings.len();
-                        let ty = self.infer_return_type_from_block(block);
-                        self.errors.truncate(errors_before);
-                        self.warnings.truncate(warnings_before);
-                        ty
+                        let given = self.lambda_returns.pop().unwrap_or_default();
+                        self.unify_types(&given)
                     }
                 };
 
                 self.lambda_floor.pop();
+                self.hot_frames.pop();
                 self.env.exit_scope();
 
                 ZymbolType::Function(param_types, Box::new(return_type))
@@ -3696,13 +3663,30 @@ impl TypeChecker {
             Expr::CollectionInsert(op) => {
                 let collection_type = self.infer_expr(&op.collection);
                 let element_type = self.infer_expr(&op.element);
+                self.infer_expr(&op.index);
                 self.check_element_fits("insert", &collection_type, &element_type, op.element.span());
                 collection_type
             }
-            Expr::CollectionRemoveValue(op) => self.infer_expr(&op.collection),
-            Expr::CollectionRemoveAll(op) => self.infer_expr(&op.collection),
-            Expr::CollectionRemoveAt(op) => self.infer_expr(&op.collection),
-            Expr::CollectionRemoveRange(op) => self.infer_expr(&op.collection),
+            Expr::CollectionRemoveValue(op) => {
+                let collection_type = self.infer_expr(&op.collection);
+                self.infer_expr(&op.value);
+                collection_type
+            }
+            Expr::CollectionRemoveAll(op) => {
+                let collection_type = self.infer_expr(&op.collection);
+                self.infer_expr(&op.value);
+                collection_type
+            }
+            Expr::CollectionRemoveAt(op) => {
+                let collection_type = self.infer_expr(&op.collection);
+                self.infer_expr(&op.index);
+                collection_type
+            }
+            Expr::CollectionRemoveRange(op) => {
+                let collection_type = self.infer_expr(&op.collection);
+                self.infer_operands([&op.start, &op.end].into_iter().flatten().map(|e| &**e));
+                collection_type
+            }
             Expr::CollectionContains(op) => {
                 self.infer_expr(&op.collection);
                 self.infer_expr(&op.element);
@@ -3734,13 +3718,18 @@ impl TypeChecker {
                 // value has to fit. A multi-step navigation (`m[i>j]$~ v`) is a
                 // different node, and the outer type says nothing about what
                 // lands inside — so it is not decided here.
-                if matches!(op.target.unwrap_group(), Expr::Index(_)) {
-                    let value_type = self.infer_expr(&op.value);
+                let value_type = self.infer_expr(&op.value);
+                if let Expr::Index(at) = op.target.unwrap_group() {
+                    self.infer_expr(&at.index);
                     self.check_element_fits("write", &collection_type, &value_type, op.value.span());
                 }
                 collection_type
             }
-            Expr::CollectionSlice(op) => self.infer_expr(&op.collection),
+            Expr::CollectionSlice(op) => {
+                let collection_type = self.infer_expr(&op.collection);
+                self.infer_operands([&op.start, &op.end].into_iter().flatten().map(|e| &**e));
+                collection_type
+            }
             Expr::CollectionMap(op) => {
                 let collection_type = self.infer_expr(&op.collection);
                 let lambda_type = self.infer_expr(&op.lambda);
@@ -3759,7 +3748,7 @@ impl TypeChecker {
 
                     // Result type is array of lambda return type
                     ZymbolType::Array(ret.clone())
-                } else if !matches!(lambda_type, ZymbolType::Any) {
+                } else if !matches!(lambda_type, ZymbolType::Any | ZymbolType::Unknown) {
                     self.errors.push(
                         Diagnostic::error(format!(
                             "map operation requires a lambda, got {}",
@@ -3799,7 +3788,7 @@ impl TypeChecker {
                             .with_span(op.lambda.span())
                         );
                     }
-                } else if !matches!(lambda_type, ZymbolType::Any) {
+                } else if !matches!(lambda_type, ZymbolType::Any | ZymbolType::Unknown) {
                     self.errors.push(
                         Diagnostic::error(format!(
                             "filter operation requires a lambda, got {}",
@@ -3842,7 +3831,7 @@ impl TypeChecker {
                     }
 
                     *ret.clone()
-                } else if !matches!(lambda_type, ZymbolType::Any) {
+                } else if !matches!(lambda_type, ZymbolType::Any | ZymbolType::Unknown) {
                     self.errors.push(
                         Diagnostic::error(format!(
                             "reduce operation requires a lambda, got {}",
@@ -3869,9 +3858,20 @@ impl TypeChecker {
             }
 
             // String operations
-            Expr::StringRepeat(_) => ZymbolType::String,
-            Expr::StringReplace(_) => ZymbolType::String,
-            Expr::StringSplit(_) => ZymbolType::Array(Box::new(ZymbolType::String)),
+            Expr::StringRepeat(op) => {
+                self.infer_operands([&*op.string, &*op.count]);
+                // A Char repeated is a String too (D-27).
+                ZymbolType::String
+            }
+            Expr::StringReplace(op) => {
+                self.infer_operands([&*op.string, &*op.pattern, &*op.replacement]);
+                self.infer_operands(op.count.as_deref());
+                ZymbolType::String
+            }
+            Expr::StringSplit(op) => {
+                self.infer_operands([&*op.string, &*op.delimiter]);
+                ZymbolType::Array(Box::new(ZymbolType::String))
+            }
             Expr::ConcatBuild(op) => {
                 // Type depends on base: String base → String, Array base → Array
                 let base_type = self.infer_expr(&op.base);
@@ -3967,7 +3967,13 @@ impl TypeChecker {
                 let _ = self.infer_expr(&op.expr);
                 ZymbolType::Tuple(vec![ZymbolType::String, ZymbolType::Int, ZymbolType::Any])
             }
-            Expr::Format(_) => ZymbolType::String,
+            Expr::Format(op) => {
+                if let Some(PrecisionOp::Round(p) | PrecisionOp::Truncate(p)) = &op.precision {
+                    self.infer_precision(p);
+                }
+                self.infer_expr(&op.expr);
+                ZymbolType::String
+            }
             // Three doors (D-25): a base gives its text, the bare bars `|…|`
             // the character. The operand is inferred like any other, or a name
             // inside the bars was never checked.
@@ -3979,10 +3985,22 @@ impl TypeChecker {
                     ZymbolType::String
                 }
             }
-            Expr::Round(_) | Expr::Trunc(_) => ZymbolType::Float,
+            Expr::Round(op) => {
+                self.infer_precision(&op.precision);
+                self.infer_expr(&op.expr);
+                ZymbolType::Float
+            }
+            Expr::Trunc(op) => {
+                self.infer_precision(&op.precision);
+                self.infer_expr(&op.expr);
+                ZymbolType::Float
+            }
 
             // Error handling
-            Expr::ErrorCheck(_) => ZymbolType::Bool,
+            Expr::ErrorCheck(op) => {
+                self.infer_expr(&op.expr);
+                ZymbolType::Bool
+            }
             // `##Kind("message")`: the message is text. Refused here when its
             // type is known and is not a String; left to run time otherwise.
             Expr::ErrorConstruct(e) => {
@@ -4047,20 +4065,8 @@ impl TypeChecker {
                         for stmt in &block.statements {
                             self.check_statement(stmt);
                         }
-                        // Outside every function and lambda, a `<~` in the arm
-                        // ends the program, as it does written anywhere else at
-                        // the top level: its value is the exit status. The walk
-                        // of the top level reads statements and never reached
-                        // a `??` inside an expression (GLB-107).
-                        if self.strong_boundary.is_empty() && self.lambda_floor.is_empty() {
-                            for stmt in &block.statements {
-                                self.check_top_level_exit(stmt);
-                            }
-                        }
-                        let block_type = self.infer_return_type_from_block(block);
-                        if !matches!(block_type, ZymbolType::Unit) {
-                            case_types.push(block_type);
-                        }
+                        // A `<~` in the block leaves the function, so the arm
+                        // gives the match no value of its own.
                         self.env.exit_scope();
                     }
                     if bound.is_some() {
@@ -4081,6 +4087,15 @@ impl TypeChecker {
 
                 // Type check the callable
                 let callable_type = self.infer_expr(&pipe.callable);
+
+                // Every argument is read whatever the callable is: a name nobody
+                // defined was let through under `x |> f(_, nope)` (GLB-191).
+                let argument_types: Vec<Option<ZymbolType>> = pipe.arguments.iter()
+                    .map(|a| match a {
+                        zymbol_ast::PipeArg::Placeholder => None,
+                        zymbol_ast::PipeArg::Expr(e) => Some(self.infer_expr(e)),
+                    })
+                    .collect();
 
                 // Determine return type based on callable
                 match &callable_type {
@@ -4125,7 +4140,7 @@ impl TypeChecker {
                                     }
                                 }
                                 zymbol_ast::PipeArg::Expr(e) => {
-                                    let arg_type = self.infer_expr(e);
+                                    let arg_type = argument_types[arg_index].clone().unwrap_or(ZymbolType::Any);
                                     if let Some(param_type) = params.get(arg_index) {
                                         if !self.types_compatible(&arg_type, param_type) {
                                             self.errors.push(
@@ -4161,14 +4176,21 @@ impl TypeChecker {
             }
             Expr::DeepIndex(di) => {
                 self.infer_expr(&di.array);
+                self.infer_path(&di.path);
                 ZymbolType::Any
             }
             Expr::FlatExtract(fe) => {
                 self.infer_expr(&fe.array);
+                for path in &fe.paths {
+                    self.infer_path(path);
+                }
                 ZymbolType::Array(Box::new(ZymbolType::Any))
             }
             Expr::StructuredExtract(se) => {
                 self.infer_expr(&se.array);
+                for path in se.groups.iter().flat_map(|g| &g.paths) {
+                    self.infer_path(path);
+                }
                 ZymbolType::Array(Box::new(ZymbolType::Array(Box::new(ZymbolType::Any))))
             }
 

@@ -82,13 +82,13 @@ impl Parser {
 
     /// Parse loop statement: @ condition { } or @ var:iterable { }
     pub(crate) fn parse_loop(&mut self) -> Result<Statement, Diagnostic> {
-        // Consume the opening token: @, @label (legacy), or @:label
+        // Consume the opening token: @ or @:label
         let opening = self.advance();
         let start_span = opening.span;
 
-        // Extract label from @label (legacy) or @:label token
+        // The label of an @:label token
         let label = match &opening.kind {
-            TokenKind::AtLabel(name) | TokenKind::AtColonLabel(name) => Some(name.clone()),
+            TokenKind::AtColonLabel(name) => Some(name.clone()),
             _ => None,
         };
 

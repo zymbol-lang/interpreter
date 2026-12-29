@@ -47,6 +47,41 @@ pub enum AssignSugar {
     InPlaceEdit,
 }
 
+/// Where a hot definition lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotAnchor {
+    /// `x°` — at the nearest enclosing `@`: it ends with the loop.
+    Loop,
+    /// `°x` — above the nearest `@`: it outlives the loop.
+    Above,
+}
+
+impl HotAnchor {
+    /// The anchor of a name written with these marks.
+    pub fn of(hot: bool, pre_hot: bool) -> Option<Self> {
+        if pre_hot {
+            Some(HotAnchor::Above)
+        } else if hot {
+            Some(HotAnchor::Loop)
+        } else {
+            None
+        }
+    }
+}
+
+/// What a hot name holds before its first use: the neutral of the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotNeutral {
+    /// `0`, for a sum and for anything with no neutral of its own
+    Zero,
+    /// `1`, for `*`, `/` and `/!`
+    One,
+    /// `[]`, for `$+`
+    EmptyArray,
+    /// `""`, for juxtaposition and `$++`
+    EmptyText,
+}
+
 /// Assignment statement: name = expr
 #[derive(Debug, Clone)]
 pub struct Assignment {
@@ -57,6 +92,13 @@ pub struct Assignment {
     pub hot: bool,
     /// `°x op= n` — anchor to the scope above the nearest enclosing `@`
     pub pre_hot: bool,
+    /// Where this assignment brings its name into being on its first use, or
+    /// `None` for a plain one. The mark on the left decides; without one, the
+    /// mark on the name's own occurrence in the value: `total = °total + n` and
+    /// `°total += n` are one statement written twice (GUIDE § 4). `hot` and
+    /// `pre_hot` keep what was WRITTEN, for the formatter; an engine and the
+    /// checker ask this.
+    pub anchor: Option<HotAnchor>,
     /// Surface form this assignment was written in (`+=`, `++`, …)
     pub sugar: AssignSugar,
     /// The edit exactly as it was WRITTEN, when `value` is a rewritten form.
@@ -88,15 +130,40 @@ pub struct LifetimeEnd {
 
 impl Assignment {
     pub fn new(name: String, value: Expr, span: Span) -> Self {
-        Self { name, value, span, hot: false, pre_hot: false, sugar: AssignSugar::None, written: None }
+        Self { name, value, span, hot: false, pre_hot: false, anchor: None, sugar: AssignSugar::None, written: None }
     }
 
     pub fn new_hot(name: String, value: Expr, span: Span) -> Self {
-        Self { name, value, span, hot: true, pre_hot: false, sugar: AssignSugar::None, written: None }
+        Self { name, value, span, hot: true, pre_hot: false, anchor: Some(HotAnchor::Loop), sugar: AssignSugar::None, written: None }
     }
 
     pub fn new_pre_hot(name: String, value: Expr, span: Span) -> Self {
-        Self { name, value, span, hot: false, pre_hot: true, sugar: AssignSugar::None, written: None }
+        Self { name, value, span, hot: false, pre_hot: true, anchor: Some(HotAnchor::Above), sugar: AssignSugar::None, written: None }
+    }
+
+    /// The neutral of the operation this assignment makes on its own name.
+    ///
+    /// One function for the two engines: each had its own, and they disagreed
+    /// about `$++` and about a value in parentheses (GLB-189).
+    pub fn neutral(&self) -> HotNeutral {
+        let own = |e: &Expr| matches!(e.unwrap_group(), Expr::Identifier(id) if id.name == self.name);
+        match self.value.unwrap_group() {
+            Expr::CollectionAppend(op) => {
+                // `x$+ a$+ b` appends to `x` twice.
+                let mut receiver = op.collection.unwrap_group();
+                while let Expr::CollectionAppend(inner) = receiver {
+                    receiver = inner.collection.unwrap_group();
+                }
+                if own(receiver) { HotNeutral::EmptyArray } else { HotNeutral::Zero }
+            }
+            Expr::ConcatBuild(op) if own(&op.base) => HotNeutral::EmptyText,
+            Expr::Binary(bin) => match bin.op {
+                BinaryOp::Concat => HotNeutral::EmptyText,
+                BinaryOp::Mul | BinaryOp::Div | BinaryOp::IntDiv if own(&bin.left) => HotNeutral::One,
+                _ => HotNeutral::Zero,
+            },
+            _ => HotNeutral::Zero,
+        }
     }
 }
 
@@ -166,5 +233,80 @@ pub struct DestructureAssign {
 impl DestructureAssign {
     pub fn new(pattern: DestructurePattern, value: Expr, span: Span) -> Self {
         Self { pattern, value: Box::new(value), span }
+    }
+}
+
+/// The names a loop's body gives birth to with `°`, by where they live.
+///
+/// A loop body runs again: a name marked at its end is there when the next pass
+/// starts, so whoever keeps the names — the checker, the VM's compiler — has to
+/// know them before reading the first statement. Blocks inside the body belong
+/// to it (`?`, `!?`, `??`, `>>|`); a lambda and a function are frames of their
+/// own and are not looked into.
+#[derive(Debug, Default)]
+pub struct HotNames {
+    /// In this loop's own scope: its `x°`, and the `°x` of a loop written
+    /// directly inside it. They are new each time the loop starts.
+    pub here: Vec<(String, Span)>,
+    /// Above this loop: its `°x`. Each name with the first assignment that marks it.
+    pub above: Vec<(String, Span)>,
+}
+
+impl HotNames {
+    /// The hot names of a loop with this body.
+    pub fn of_loop(body: &crate::Block) -> Self {
+        let mut names = HotNames::default();
+        names.read(&body.statements);
+        names
+    }
+
+    fn read(&mut self, statements: &[crate::Statement]) {
+        use crate::Statement;
+        let add = |list: &mut Vec<(String, Span)>, name: &str, at: Span| {
+            if !list.iter().any(|(n, _)| n == name) {
+                list.push((name.to_string(), at));
+            }
+        };
+        for stmt in statements {
+            match stmt {
+                Statement::Assignment(a) => match a.anchor {
+                    Some(HotAnchor::Loop) => add(&mut self.here, &a.name, a.span),
+                    Some(HotAnchor::Above) => add(&mut self.above, &a.name, a.span),
+                    None => {}
+                },
+                Statement::Loop(inner) => {
+                    for (name, at) in HotNames::of_loop(&inner.body).above {
+                        add(&mut self.here, &name, at);
+                    }
+                }
+                Statement::If(i) => {
+                    self.read(&i.then_block.statements);
+                    for branch in &i.else_if_branches {
+                        self.read(&branch.block.statements);
+                    }
+                    if let Some(block) = &i.else_block {
+                        self.read(&block.statements);
+                    }
+                }
+                Statement::Try(t) => {
+                    self.read(&t.try_block.statements);
+                    for clause in &t.catch_clauses {
+                        self.read(&clause.block.statements);
+                    }
+                    if let Some(finally) = &t.finally_clause {
+                        self.read(&finally.block.statements);
+                    }
+                }
+                Statement::Match(m) => {
+                    for case in &m.cases {
+                        if let Some(block) = &case.block {
+                            self.read(&block.statements);
+                        }
+                    }
+                }
+                Statement::TuiBlock(t) => self.read(&t.body.statements),
+                _ => {}
+            }
+        }
     }
 }
