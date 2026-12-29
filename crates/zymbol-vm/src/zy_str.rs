@@ -304,6 +304,20 @@ impl ZyStr {
         heap.crumbs = OnceCell::new();
     }
 
+    /// `piece` where character `i` is. What follows it moves, when the two are
+    /// not of one width: a text is UTF-8.
+    pub fn replace_char(&mut self, i: usize, piece: &str) {
+        let n = self.char_len();
+        let (from, to) = (self.char_byte(i), self.char_byte(i + 1));
+        let heap = self.own_heap();
+        heap.s.replace_range(from..to, piece);
+        let chars = zymbol_common::text::char_len(piece);
+        heap.chars.set(n - 1 + chars);
+        if chars != 1 || piece.len() != to - from {
+            heap.crumbs = OnceCell::new();
+        }
+    }
+
     /// Whether the two hold the same heap buffer — `Rc::ptr_eq` for a string.
     /// Two inline strings share nothing, so they never do.
     #[inline]
@@ -609,7 +623,13 @@ mod edit_tests {
         for turn in 0..6000 {
             let kept = (next(5) == 0).then(|| (text.clone(), model.clone()));
             let n = model.len();
-            match next(4) {
+            match next(5) {
+                4 if n > 0 => {
+                    let i = next(n);
+                    let piece = pieces[next(pieces.len())];
+                    text.replace_char(i, piece);
+                    model.splice(i..=i, piece.chars());
+                }
                 0 | 1 if n < 4000 => {
                     let piece = pieces[next(pieces.len())];
                     text.push_str(piece);

@@ -141,14 +141,13 @@ impl<W: Write> Interpreter<W> {
         if let (Value::NamedTuple(fields), Value::String(key)) =
             (&mut *collection, &index_value)
         {
-            // By hash, and `shift_remove` so the rest keep their order (GLB-132).
-            match fields.get_index_of(key.as_str()) {
-                Some(i) => { zymbol_common::count::make_mut_dict(fields).shift_remove_index(i); }
+            // By hash (GLB-132), and without moving the others (GLB-183).
+            match fields.slot_of(key.as_str()) {
+                Some(i) => { zymbol_common::count::make_mut_dict(fields).remove_at(i); }
                 None => {
-                    let available: Vec<String> = fields.keys().cloned().collect();
                     return Err(RuntimeError::kinded(
                         "Key",
-                        crate::variables::missing_key_msg(key, &available),
+                        fields.missing_key(key),
                         span,
                     ));
                 }
@@ -217,27 +216,6 @@ impl<W: Write> Interpreter<W> {
                     });
                 }
                 zymbol_common::count::make_mut(tup).remove(i as usize);
-                Ok(())
-            }
-            Value::NamedTuple(fields) => {
-                let len = fields.len();
-                let i = if index == 0 {
-                    return Err(RuntimeError::Generic {
-                        message: "index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)".to_string(),
-                        span: span,
-                    });
-                } else if index < 0 {
-                    len as i64 + index
-                } else {
-                    index - 1
-                };
-                if i < 0 || i as usize >= len {
-                    return Err(RuntimeError::Generic {
-                        message: format!("index out of bounds: index {} for named tuple of length {}", index, len),
-                        span: span,
-                    });
-                }
-                zymbol_common::count::make_mut_dict(fields).shift_remove_index(i as usize);
                 Ok(())
             }
             Value::String(s) => {
@@ -366,8 +344,8 @@ impl<W: Write> Interpreter<W> {
     /// `m[i>j>…]$~ v` on `m` where it lives — the receiver of the statement,
     /// handed over by `assign_update` (GLB-140). The path is checked first,
     /// reading and copying nothing; a path of arrays, tuples and dictionaries
-    /// whose every step is there is then written level by level, each level
-    /// copied only if somebody else holds it. Anything else — a text on the
+    /// whose every step is there, down to a character of a text, is then written level by level, each level
+    /// copied only if somebody else holds it. Anything else — a text half
     /// way, a step that is not there, a position into a dictionary — goes the
     /// way it always went, `deep_update_value` on a copy, so it fails with the
     /// same words, and a refusal leaves `col` as it was.
@@ -384,7 +362,7 @@ impl<W: Write> Interpreter<W> {
             *col = new_val;
             return Ok(());
         };
-        if !deep_path_in_place(col, inner, last) {
+        if !deep_path_in_place(col, inner, last, &new_val) {
             let updated = deep_update_value(col.clone(), indices, new_val, span)?;
             *col = updated;
             return Ok(());
@@ -423,6 +401,9 @@ impl<W: Write> Interpreter<W> {
                     None => { m.insert(key.to_string(), new_val); }
                 }
             }
+            // A character of a text, written where the text is, as `s[i]$~ c`
+            // is: it copied the text for each one (ZYTW-021).
+            (text @ Value::String(_), step) => Self::update_in(text, step.clone(), new_val, span)?,
             _ => unreachable!("deep_path_in_place checked the last step"),
         }
         Ok(())
@@ -1285,8 +1266,8 @@ impl<W: Write> Interpreter<W> {
                 Ok(Value::Tuple(tup))
             }
             Value::NamedTuple(mut fields) => {
-                if let Some(pos) = fields.iter().position(|(_, v)| self.values_equal(v, &value)) {
-                    zymbol_common::count::make_mut_dict(&mut fields).shift_remove_index(pos);
+                if let Some(pos) = fields.slot_where(|v| self.values_equal(v, &value)) {
+                    zymbol_common::count::make_mut_dict(&mut fields).remove_at(pos);
                 }
                 Ok(Value::NamedTuple(fields))
             }
@@ -1687,10 +1668,10 @@ pub(crate) fn place_in<'a>(col: &'a mut Value, path: &[Value]) -> Option<&'a mut
 
 /// Whether `deep_update_in` can write this path where it is: every step before
 /// the last lands on an element that is there, through an array, a tuple or a
-/// dictionary, and the last one addresses an element of an array or a tuple
-/// that is there, or a key of a dictionary — which is added if it is not. Any
+/// dictionary, and the last one addresses an element of an array or a tuple, or
+/// a character of a text, that is there, or a key of a dictionary — which is added if it is not. Any
 /// other shape is `deep_update_value`'s, errors included.
-fn deep_path_in_place(col: &Value, inner: &[Value], last: &Value) -> bool {
+fn deep_path_in_place(col: &Value, inner: &[Value], last: &Value, new_val: &Value) -> bool {
     let mut at = col;
     for step in inner {
         at = match (at, step) {
@@ -1713,6 +1694,9 @@ fn deep_path_in_place(col: &Value, inner: &[Value], last: &Value) -> bool {
         (Value::Array(arr), Value::Int(n)) => position(*n, arr.len()).is_some(),
         (Value::Tuple(tup), Value::Int(n)) => position(*n, tup.len()).is_some(),
         (Value::NamedTuple(_), Value::String(_)) => true,
+        (Value::String(st), Value::Int(n)) => {
+            matches!(new_val, Value::Char(_) | Value::String(_)) && position(*n, st.char_len()).is_some()
+        }
         _ => false,
     }
 }
@@ -1767,10 +1751,9 @@ fn get_at_step(col: &Value, step: &Value, span: zymbol_span::Span) -> Result<Val
         return match fields.get(key.as_str()) {
             Some(v) => Ok(v.clone()),
             None => {
-                let available: Vec<String> = fields.keys().cloned().collect();
                 Err(RuntimeError::kinded(
                     "Key",
-                    crate::variables::missing_key_msg(key, &available),
+                    fields.missing_key(key),
                     span,
                 ))
             }
@@ -1827,19 +1810,16 @@ fn get_at_idx(col: &Value, index: i64, span: zymbol_span::Span) -> Result<Value>
     let container = match col {
         Value::Array(_) => "array",
         Value::String(_) => "string",
-        Value::NamedTuple(_) => "named tuple",
         _ => "tuple",
     };
     let (len, get_fn): (usize, Box<dyn Fn(usize) -> Value>) = match col {
         Value::Array(arr)  => (arr.len(), Box::new(|i| arr[i].clone())),
         Value::Tuple(tup)  => (tup.len(), Box::new(|i| tup[i].clone())),
-        Value::NamedTuple(fields) => (fields.len(), Box::new(|i| fields[i].clone())),
         // A string IS an array of characters and is walked like one
         // (decided 2026-09-22): a step into it yields the character there.
-        Value::String(st) => {
-            let chars: Vec<char> = st.chars().collect();
-            (chars.len(), Box::new(move |i| Value::Char(chars[i])))
-        }
+        Value::String(st) => (st.char_len(), Box::new(|i| {
+            Value::Char(st[st.char_byte(i)..].chars().next().expect("a position resolve_idx answered"))
+        })),
         other => return Err(RuntimeError::kinded(
             "Type",
             // Writing through a step that lands on a non-collection fails for
@@ -1869,16 +1849,9 @@ fn set_at_idx(col: Value, index: i64, new_val: Value, span: zymbol_span::Span) -
             zymbol_common::count::make_mut(&mut tup)[i] = new_val;
             Ok(Value::Tuple(tup))
         }
-        Value::NamedTuple(mut fields) => {
-            let len = fields.len();
-            let i = resolve_idx(index, len, span, "named tuple")?;
-            zymbol_common::count::make_mut_dict(&mut fields)[i] = new_val;
-            Ok(Value::NamedTuple(fields))
-        }
         // The write half of the same rule. Only a char or a string goes in,
         // as `$+ on string requires char or string element` already says.
-        Value::String(st) => {
-            let mut chars: Vec<char> = st.chars().collect();
+        Value::String(mut st) => {
             let piece = match &new_val {
                 Value::Char(c) => c.to_string(),
                 Value::String(s2) => s2.to_string(),
@@ -1888,12 +1861,10 @@ fn set_at_idx(col: Value, index: i64, new_val: Value, span: zymbol_span::Span) -
                     span,
                 )),
             };
-            let i = resolve_idx(index, chars.len(), span, "string")?;
-            let mut out = String::new();
-            for (n, c) in chars.drain(..).enumerate() {
-                if n == i { out.push_str(&piece); } else { out.push(c); }
-            }
-            Ok(Value::String(out.into()))
+            let i = resolve_idx(index, st.char_len(), span, "string")?;
+            let (from, to) = (st.char_byte(i), st.char_byte(i + 1));
+            st.edit().replace_range(from..to, &piece);
+            Ok(Value::String(st))
         }
         other => Err(RuntimeError::kinded(
             "Type",

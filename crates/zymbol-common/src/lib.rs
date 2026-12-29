@@ -19,6 +19,7 @@ pub mod errkind;
 pub mod filepart;
 pub mod keys;
 pub mod memory;
+pub mod dict;
 pub mod nest;
 pub mod native;
 pub mod net;
@@ -43,7 +44,8 @@ pub const TEXT_AS_NUMBER_HELP: &str = "\nhelp: to read a text as a number, write
 use indexmap::IndexMap;
 use std::fmt;
 
-pub use nest::{Dict, Items, Nest};
+pub use dict::Dict;
+pub use nest::{Items, Nest};
 
 /// Symbol is an interned string represented as a 32-bit integer
 /// This allows for fast comparison and reduces memory usage

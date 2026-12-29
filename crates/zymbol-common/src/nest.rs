@@ -7,7 +7,7 @@
 //! overflow when the program ended, the tree-walker at forty million, with no
 //! memory pressure at all.
 //!
-//! [`Items`] (an array's, a tuple's, a closure's captures) and [`Dict`] (a
+//! [`Items`] (an array's, a tuple's, a closure's captures) and [`crate::Dict`] (a
 //! dictionary's) are the collections' contents. Each counts, on its thread, how
 //! many releases of collections are under way. Up to [`DEEP`] the release is
 //! the derived one: a counter up and down per collection, nothing per element —
@@ -24,8 +24,6 @@
 use std::cell::Cell;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-
-use indexmap::IndexMap;
 
 /// A value that may hold a collection.
 pub trait Nest: Sized {
@@ -51,11 +49,11 @@ thread_local! {
 
 /// One release of a collection under way; the count goes back down when it
 /// ends. `.0` is how many were already under way.
-struct Level(u32);
+pub(crate) struct Level(u32);
 
 impl Level {
     #[inline]
-    fn enter() -> Level {
+    pub(crate) fn enter() -> Level {
         Level(DEPTH.with(|d| {
             let n = d.get();
             d.set(n + 1);
@@ -64,7 +62,7 @@ impl Level {
     }
 
     #[inline]
-    fn deep(&self) -> bool {
+    pub(crate) fn deep(&self) -> bool {
         self.0 >= DEEP
     }
 }
@@ -77,7 +75,7 @@ impl Drop for Level {
 }
 
 /// Release `pending`, and everything only it owns, one level at a time.
-fn release<V: Nest>(mut pending: Vec<V>) {
+pub(crate) fn release<V: Nest>(mut pending: Vec<V>) {
     while let Some(mut v) = pending.pop() {
         v.take_nested(&mut pending);
         // `v` is released here; its collection, if it was the last owner, is empty
@@ -179,111 +177,10 @@ impl<V: Nest + fmt::Debug> fmt::Debug for Items<V> {
     }
 }
 
-type Map<V> = IndexMap<String, V, foldhash::fast::RandomState>;
-
-/// A dictionary's contents: its keys in the order they were added, each found
-/// by hash (GLB-132). It was a `Vec<(String, V)>` searched pair by pair, which
-/// made adding n keys cost n². The order is what `#(…)` prints, so a key is
-/// only ever removed with `shift_remove` — `swap_remove` would move the last
-/// key into the hole. Keys are unique (GLB-131).
-///
-/// Hashed with foldhash, seeded at random per process, rather than the
-/// standard library's SipHash (2026-10-18): hashing the key was a quarter of
-/// `d["k"]`, and a key of up to 7 bytes lives inside its `ZyStr` with no room to
-/// keep its hash, as Python keeps it in the string. foldhash is what hashbrown
-/// uses by default: fast, and resistant enough to keys chosen to collide. The
-/// order a dictionary prints is the order its keys were added, whatever the
-/// hash, so no output depends on the seed.
-#[derive(Clone, Default)]
-pub struct Dict<V: Nest>(Map<V>);
-
-impl<V: Nest> Dict<V> {
-    pub fn new() -> Self {
-        Dict(Map::default())
-    }
-
-    pub fn with_capacity(n: usize) -> Self {
-        Dict(Map::with_capacity_and_hasher(n, Default::default()))
-    }
-
-    /// For [`Nest::take_nested`]: move the values that own collections to
-    /// `pending`, and release the rest.
-    pub fn drain_nested_into(&mut self, pending: &mut Vec<V>) {
-        for (_, v) in self.0.drain(..) {
-            if v.owns_nest() {
-                pending.push(v);
-            }
-        }
-    }
-}
-
-impl<V: Nest> Drop for Dict<V> {
-    fn drop(&mut self) {
-        if self.0.is_empty() {
-            return;
-        }
-        let fields = std::mem::take(&mut self.0);
-        let level = Level::enter();
-        if !level.deep() {
-            drop(fields);
-        } else {
-            release(fields.into_iter().map(|(_, v)| v).filter(V::owns_nest).collect());
-        }
-    }
-}
-
-impl<V: Nest> Deref for Dict<V> {
-    type Target = Map<V>;
-    #[inline]
-    fn deref(&self) -> &Map<V> {
-        &self.0
-    }
-}
-
-impl<V: Nest> DerefMut for Dict<V> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Map<V> {
-        &mut self.0
-    }
-}
-
-impl<V: Nest> FromIterator<(String, V)> for Dict<V> {
-    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
-        Dict(iter.into_iter().collect())
-    }
-}
-
-impl<V: Nest> IntoIterator for Dict<V> {
-    type Item = (String, V);
-    type IntoIter = indexmap::map::IntoIter<String, V>;
-    fn into_iter(mut self) -> Self::IntoIter {
-        std::mem::take(&mut self.0).into_iter()
-    }
-}
-
-impl<'a, V: Nest> IntoIterator for &'a Dict<V> {
-    type Item = (&'a String, &'a V);
-    type IntoIter = indexmap::map::Iter<'a, String, V>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl<V: Nest + PartialEq> PartialEq for Dict<V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<V: Nest + fmt::Debug> fmt::Debug for Dict<V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Dict;
     use std::rc::Rc;
 
     #[derive(Clone, Debug, PartialEq)]

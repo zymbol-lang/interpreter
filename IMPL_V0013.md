@@ -137,9 +137,27 @@ review of what costs the square of its size. `zyquality/cost/sweep.py` writes th
 - **In `zymbol.js`**, which has no counts, an element carries the collection that holds it (`by`); the mark is worth nothing
   unless every level above is held once too (ZYJS-083).
 - **What stays, and why**, is `KNOWN` in the sweep: `x = f(x, v)` and an accumulator of `$<` are copies the value model asks
-  for, as Python's `x + [v]` is; the front of an array is a memmove; `x#?` of an array looks at every element. **GLB-183 is
-  open**: removing a key of a dictionary moves the ones after it.
+  for, as Python's `x + [v]` is; the front of an array is a memmove; `x#?` of an array looks at every element.
 - **The suite `complexity`** asks it on every run of the gate, by exact counts, in twenty seconds.
+
+### Any two things that are cheap alone are cheap together (2026-12-29)
+
+The sweep was a list, and what it did not have was one spelling away from what it had. `zyquality/cost/mix.py` lists only
+the parts: the operations, where in a value a collection lives, and where in a program. It asks the product of any two,
+47,000 cells in a minute and a half, and the rule needs no table: if neither is quadratic alone, both together are not. Asked of v0.0.12,
+429 of those cells failed 104 times.
+
+- **`Dict` is ours** (`zymbol_common::dict`, GLB-183): slots in the order the keys came and a `hashbrown` table that says
+  which. Removing empties a slot; past half of them empty, they are closed at once. No program sees a position, because a
+  dictionary has none (decision 11). Reading a key costs 1 % to 7 % more instructions in the VM than v0.0.12.
+- **A loop asks for one element each turn**: `IterOver`, `IterNext` and `IterNextPair` took the places of `StrChars`,
+  `StrCharNext` and `IterPairs`; there are still 177 instructions.
+- **An error that lands in `:!` lets go of what the body left in registers** (`let_go_of_failed`), which costs nothing
+  where there is no error.
+- **What a count does not see** has a mode of its own, the suite `walks`: the processor's instructions of each operation over
+  1,000 elements and over 64,000, with valgrind. It is for reading everything without copying anything.
+- **What this does not promise**: an operation nobody wrote in `ATOMS` is not asked. The browser's engines are asked by the
+  clock and by hand (`--clock`), each operation alone.
 
 ## What is measured
 

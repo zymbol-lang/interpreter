@@ -77,6 +77,8 @@ indexmap = "2.2"
 # The hasher of `zymbol_common::Dict` (2026-10-18): already in the lock
 # through hashbrown, so it brings in no new crate.
 foldhash = "0.1.5"
+# The table of `zymbol_common::Dict` (GLB-183): the one `indexmap` brings.
+hashbrown = { version = "0.17", default-features = false }
 # `kill(2)` for `zymbol run --timeout` (GLB-150): already in the lock, so it
 # brings in no new crate.
 libc = "0.2"

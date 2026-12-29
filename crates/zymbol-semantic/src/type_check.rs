@@ -3887,7 +3887,13 @@ impl TypeChecker {
                     // assigned `[Any]`.
                     base_type
                 } else {
-                    ZymbolType::String
+                    for item in &op.items {
+                        self.infer_expr(item);
+                    }
+                    // Only a text is known to give a text. Of a value nothing is
+                    // known of — a call's — this said String, and `x = mk(3)`,
+                    // `x$++ 7 8`, `?? x[1] { 1 => … }` was refused (GLB-187).
+                    if base_type == ZymbolType::String { base_type } else { ZymbolType::Unknown }
                 }
             }
 

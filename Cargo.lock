@@ -3589,6 +3589,7 @@ name = "zymbol-common"
 version = "0.0.13"
 dependencies = [
  "foldhash",
+ "hashbrown 0.17.1",
  "indexmap",
  "libc",
  "mio",

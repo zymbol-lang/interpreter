@@ -1290,8 +1290,7 @@ fn vm_index_get(coll: &Value, index: &Value) -> Result<Value, VmError> {
             Some(v) => return Ok(v.clone()),
             None => {
                 let key = key.as_str().to_string();
-                let available: Vec<String> = fields.keys().cloned().collect();
-                return Err(VmError::KeyMsg(missing_key_msg(&key, &available)));
+                return Err(VmError::KeyMsg(fields.missing_key(&key)));
             }
         }
     }
@@ -1338,14 +1337,6 @@ fn vm_index_get(coll: &Value, index: &Value) -> Result<Value, VmError> {
             }
             items[i as usize].clone()
         }
-        Value::NamedTuple(fields) => {
-            let i = if idx == 0 { return Err(VmError::IndexZero);
-            } else if idx < 0 { fields.len() as i64 + idx } else { idx - 1 };
-            if i < 0 || i as usize >= fields.len() {
-                return Err(VmError::IndexOutOfBounds { index: idx, length: fields.len() , container: "named tuple" });
-            }
-            fields[i as usize].clone()
-        }
         Value::String(s) => {
             // The count is kept by the text (PERF-05 b); an ASCII
             // text is read at its byte, any other from its nearest crumb
@@ -1378,9 +1369,7 @@ fn vm_field_get(target: &Value, field_name: &str) -> Result<Value, VmError> {
             match fields.get(field_name) {
                 Some(v) => v.clone(),
                 None => {
-                    let field_name = field_name.to_string();
-                    let available: Vec<String> = fields.keys().cloned().collect();
-                    return Err(VmError::KeyMsg(missing_key_msg(&field_name, &available)));
+                    return Err(VmError::KeyMsg(fields.missing_key(field_name)));
                 }
             }
         }
@@ -2937,24 +2926,6 @@ impl<W: Write> VM<W> {
                     }
                     self.detached_at = None;
                 }
-                &Instruction::IterPairs(dst, src) => {
-                    let val = match &self.value_stack[base + src as usize] {
-                        Value::NamedTuple(nt) => Value::Array(Rc::new(
-                            nt.iter()
-                                .map(|(k, v)| Value::Tuple(Rc::new(Items::from(vec![
-                                    Value::String(ZyStr::new(k.clone())), v.clone(),
-                                ]))))
-                                .collect::<Items<_>>(),
-                        )),
-                        Value::String(s) => Value::Array(Rc::new(
-                            Items::from(s.chars().map(Value::Char).collect::<Vec<_>>()),
-                        )),
-                        Value::Array(arr) => Value::Array(arr.clone()),
-                        Value::Tuple(t) => Value::Tuple(t.clone()),
-                        other => raise!(VmError::TypeMsg(format!("can only iterate over ranges, arrays, strings, tuples and dictionaries, got {}", other.type_label()))),
-                    };
-                    wreg!(dst, val);
-                }
                 &Instruction::AssertMutable(reg, name_idx) => {
                     if let Value::Tuple(_) = rreg!(reg) {
                         let name = self.string_rcs[name_idx as usize].as_str();
@@ -3006,15 +2977,6 @@ impl<W: Write> VM<W> {
                                     raise!(VmError::TypeMsg(dict_not_positional(
                                         "d[n]$~ value", first.as_deref())));
                                 }
-                                #[allow(unreachable_patterns)]
-                                Value::Int(idx) => {
-                                    let i = if idx == 0 { raise!(VmError::IndexZero);
-                                    } else if idx < 0 { fields.len() as i64 + idx } else { idx - 1 };
-                                    if i < 0 || i as usize >= fields.len() {
-                                        raise!(VmError::IndexOutOfBounds { index: idx, length: fields.len() , container: "named tuple" });
-                                    }
-                                    fields[i as usize] = val;
-                                }
                                 Value::String(name) => {
                                     // By hash (GLB-132). A key that is there keeps
                                     // its place; one that is not gets added last.
@@ -3046,14 +3008,13 @@ impl<W: Write> VM<W> {
                     {
                         let key = key.as_str().to_string();
                         if !fields.contains_key(&key) {
-                            let available: Vec<String> = fields.keys().cloned().collect();
-                            raise!(VmError::KeyMsg(missing_key_msg(&key, &available)));
+                            raise!(VmError::KeyMsg(fields.missing_key(&key)));
                         }
                         // In place, and only once the key is known to be there:
                         // it cloned the whole dictionary to remove one key
-                        // (GLB-132). `shift_remove`, so the rest keep their order.
+                        // (GLB-132), and without moving the others (GLB-183).
                         if let Value::NamedTuple(rc) = &mut self.value_stack[base + arr_reg as usize] {
-                            zymbol_common::count::make_mut_dict(rc).shift_remove(&key);
+                            zymbol_common::count::make_mut_dict(rc).remove(&key);
                         }
                         continue;
                     }
@@ -3133,8 +3094,8 @@ impl<W: Write> VM<W> {
                         // A dictionary, by value: the first entry that holds
                         // it, as in an array (COLLECTIONS.md; ZYVM-017).
                         Value::NamedTuple(mut rc_fields) => {
-                            if let Some(pos) = rc_fields.iter().position(|(_, v)| v.equals(&val)) {
-                                zymbol_common::count::make_mut_dict(&mut rc_fields).shift_remove_index(pos);
+                            if let Some(pos) = rc_fields.slot_where(|v| v.equals(&val)) {
+                                zymbol_common::count::make_mut_dict(&mut rc_fields).remove_at(pos);
                             }
                             self.value_stack[base + arr_reg as usize] = Value::NamedTuple(rc_fields);
                         }
@@ -3252,7 +3213,7 @@ impl<W: Write> VM<W> {
                     let len_of = match &self.value_stack[base + arr_reg as usize] {
                         Value::Array(a) => Some(a.len()),
                         Value::Tuple(t) => Some(t.len()),
-                        Value::String(st) => Some(st.chars().count()),
+                        Value::String(st) => Some(st.char_len()),
                         _ => None,
                     };
                     let (lo, hi) = match len_of {
@@ -3287,7 +3248,7 @@ impl<W: Write> VM<W> {
                     let len_of = match &self.value_stack[base + arr_reg as usize] {
                         Value::Array(a) => Some(a.len()),
                         Value::Tuple(t) => Some(t.len()),
-                        Value::String(st) => Some(st.chars().count()),
+                        Value::String(st) => Some(st.char_len()),
                         _ => None,
                     };
                     let (lo, hi) = match len_of {
@@ -3594,54 +3555,45 @@ impl<W: Write> VM<W> {
                     };
                     wreg!(dst, Value::String(ZyStr::new(result)));
                 }
-                &Instruction::StrChars(dst, src) => {
-                    // String → Array<Char> (O(N) once per loop start).
-                    // Array/Tuple/NamedTuple → Rc clone, O(1) pass-through.
+                &Instruction::IterOver(dst, src) => {
+                    // One reference more: what the loop walks is what this was
+                    // when it began, whatever its body does to the variable.
                     let val = match &self.value_stack[base + src as usize] {
-                        Value::String(s) => {
-                            let chars: Vec<Value> = s.chars().map(Value::Char).collect();
-                            Value::Array(Rc::new(Items::from(chars)))
-                        }
-                        Value::Array(arr)       => Value::Array(arr.clone()),
-                        Value::Tuple(t)         => Value::Tuple(t.clone()),
-                        // A dictionary yields its KEYS, in insertion order —
-                        // `for k in d` as Python spells it (decision 8). It used
-                        // to pass the dictionary through unchanged, so the
-                        // indexed read below handed back the VALUES, while the
-                        // tree-walker refused to walk one at all: three engines,
-                        // two answers, and neither was the decided one.
-                        //
-                        // With `d[k]` available the key is enough to reach the
-                        // value, so no destructuring pattern has to enter `@`.
-                        Value::NamedTuple(nt) => Value::Array(Rc::new(
-                            Items::from(nt.iter().map(|(k, _)| Value::String(ZyStr::new(k.clone()))).collect::<Vec<_>>()),
-                        )),
+                        v @ (Value::Array(_) | Value::Tuple(_) | Value::String(_) | Value::NamedTuple(_)) => v.clone(),
                         other => raise!(VmError::TypeMsg(format!("can only iterate over ranges, arrays, strings, tuples and dictionaries, got {}", other.type_label()))),
                     };
                     wreg!(dst, val);
                 }
-                &Instruction::StrCharNext(dst, str_reg, cur_reg) => {
-                    let (ch, next) = match (&self.value_stack[base + str_reg as usize],
-                                            &self.value_stack[base + cur_reg as usize]) {
-                        (Value::String(s), Value::Int(at)) => {
-                            let at = *at as usize;
-                            // The loop counts characters and stops at the
-                            // last, so a cursor past the end or inside a
-                            // character is the compiler's bug, not the
-                            // program's: refused, never answered with '\0'.
-                            match s.as_str().get(at..).and_then(|rest| rest.chars().next()) {
-                                Some(c) => (c, at + c.len_utf8()),
-                                None => raise!(VmError::PlainMsg(format!(
-                                    "internal: string cursor {} outside the text", at))),
-                            }
-                        }
-                        (o, _) => raise!(VmError::TypeError {
-                            expected: "String",
-                            got: o.type_name().to_string(),
-                        }),
+                &Instruction::IterNext(dst, src, cur_reg) | &Instruction::IterNextPair(dst, src, cur_reg) => {
+                    // The loop counts its turns and stops at the last, so a
+                    // cursor past the end is the compiler's bug, not the
+                    // program's: refused, never answered with a made-up value.
+                    let at = match &self.value_stack[base + cur_reg as usize] {
+                        Value::Int(at) => *at as usize,
+                        _ => usize::MAX,
                     };
-                    wreg!(cur_reg, Value::Int(next as i64));
-                    wreg!(dst, Value::Char(ch));
+                    let next = match &self.value_stack[base + src as usize] {
+                        Value::Array(v) | Value::Tuple(v) => v.get(at).map(|v| (v.clone(), at + 1)),
+                        Value::String(s) => s.as_str().get(at..).and_then(|rest| rest.chars().next())
+                            .map(|c| (Value::Char(c), at + c.len_utf8())),
+                        // A dictionary yields its KEYS, in insertion order —
+                        // `for k in d` as Python spells it (decision 8) — and
+                        // `(key, value)` to a loop whose variable is a pattern.
+                        Value::NamedTuple(d) => d.next_from(at).map(|(then, k, v)| {
+                            let key = Value::String(ZyStr::new(k.clone()));
+                            match instr {
+                                Instruction::IterNextPair(..) =>
+                                    (Value::Tuple(Rc::new(Items::from(vec![key, v.clone()]))), then),
+                                _ => (key, then),
+                            }
+                        }),
+                        _ => None,
+                    };
+                    let Some((val, then)) = next else {
+                        raise!(VmError::PlainMsg("internal: a loop walked past the end of its collection".to_string()))
+                    };
+                    wreg!(cur_reg, Value::Int(then as i64));
+                    wreg!(dst, val);
                 }
                 // ── String modification operators ─────────────────────────────
                 &Instruction::StrFindPos(dst, str_reg, pat_reg) => {
@@ -5768,14 +5720,6 @@ fn dict_not_positional(op: &str, first_key: Option<&str>) -> String {
     )
 }
 
-fn missing_key_msg(key: &str, available: &[String]) -> String {
-    if available.is_empty() {
-        format!("no key '{}' in dictionary — it is empty", key)
-    } else {
-        format!("no key '{}' in dictionary — available: {}", key, available.join(", "))
-    }
-}
-
 /// Write `new_val` at `path` inside `col`, in place.
 ///
 /// Every check happens on the way down, before the single write at the end of
@@ -5900,18 +5844,13 @@ fn vm_deep_set_in(col: &mut Value, path: &[Value], new_val: Value, single: bool)
                     return Ok(());
                 }
             }
-            let (from, to) = (st.char_byte(i), st.char_byte(i + 1));
-            let mut out = String::with_capacity(st.len() + piece.len());
-            out.push_str(&st.as_str()[..from]);
-            out.push_str(&piece);
-            out.push_str(&st.as_str()[to..]);
-            *col = Value::String(ZyStr::new(out));
+            st.replace_char(i, &piece);
             Ok(())
         }
         Value::NamedTuple(rc) => {
             match step {
-                Value::String(name) => match rc.get_index_of(name.as_str()) {
-                    Some(i) => vm_deep_set_in(&mut zymbol_common::count::make_mut_dict(rc)[i], rest, new_val, false),
+                Value::String(name) => match rc.slot_of(name.as_str()) {
+                    Some(i) => vm_deep_set_in(zymbol_common::count::make_mut_dict(rc).at_mut(i), rest, new_val, false),
                     // A key that is not there gets ADDED, as it does in Python.
                     // The array refuses the same move (decision 13) and the two
                     // are not inconsistent: an array is addressed by POSITION,
@@ -5924,8 +5863,7 @@ fn vm_deep_set_in(col: &mut Value, path: &[Value], new_val: Value, single: bool)
                     // is `##Key`"). It walked on into a `Unit` it made, and
                     // said "cannot index into Unit" (GLB-141).
                     None if !rest.is_empty() => {
-                        let available: Vec<String> = rc.keys().cloned().collect();
-                        Err(VmError::KeyMsg(missing_key_msg(name.as_str(), &available)))
+                        Err(VmError::KeyMsg(rc.missing_key(name.as_str())))
                     }
                     None => {
                         let mut fresh = Value::Unit;

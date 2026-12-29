@@ -2272,10 +2272,9 @@ impl<W: Write> Interpreter<W> {
                     // to refuse. The register VM already raised here.
                     let Some(val) = pairs.get(field).cloned()
                     else {
-                        let available: Vec<String> = pairs.keys().cloned().collect();
                         return Err(RuntimeError::kinded(
                             "Key",
-                            crate::variables::missing_key_msg(field, &available),
+                            pairs.missing_key(field),
                             span,
                         ));
                     };

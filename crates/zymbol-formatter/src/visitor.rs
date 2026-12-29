@@ -1373,6 +1373,7 @@ impl<'a> FormatVisitor<'a> {
 
     /// Returns true when a collection expression needs outer parens
     /// to prevent a following postfix operator from binding to the wrong sub-expression.
+    /// Not `v$-[1]`, which ends where its bracket does: `v$-[1][1]` (GLB-184).
     fn expr_needs_postfix_parens(expr: &Expr) -> bool {
         matches!(expr,
             Expr::CollectionSortCustom(_)
@@ -1383,7 +1384,6 @@ impl<'a> FormatVisitor<'a> {
             | Expr::CollectionReduce(_)
             | Expr::CollectionAppend(_)
             | Expr::CollectionInsert(_)
-            | Expr::CollectionRemoveAt(_)
             | Expr::CollectionRemoveAll(_)
             | Expr::CollectionUpdate(_)
         )

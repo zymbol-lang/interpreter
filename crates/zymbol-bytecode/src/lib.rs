@@ -81,15 +81,17 @@ pub enum Instruction {
     StrContains(Reg, Reg, Reg),
     /// dst = str[lo_reg..=hi_reg] → String (exclusive hi like Python)
     StrSlice(Reg, Reg, Reg),
-    /// dst = explode String → Array<Char>; Array/Tuple → Rc clone (no-op).
-    /// Emitted before every for-each loop to convert strings to char arrays once
-    /// (O(N)), avoiding the O(N²) pattern of ArrayGet on String per iteration.
-    StrChars(Reg, Reg),
-    /// (dst, str, cursor): dst = the Char that starts at byte offset `cursor`
-    /// of `str`, and `cursor` moves past it. O(1), no allocation. The
-    /// string-specific for-each loop walks its text with it; finding the i-th
-    /// character on every turn instead made the walk quadratic (ZYVM-025).
-    StrCharNext(Reg, Reg, Reg),
+    /// (dst, src): what a for-each loop walks — one more reference to it, or
+    /// `##Type` when it cannot be walked. O(1): nothing is prepared, so a loop
+    /// that looks at the first element and leaves pays for one. It turned a
+    /// text into an array of characters and a dictionary into one of its keys,
+    /// and taking the oldest key of a dictionary, which only a loop can do,
+    /// cost all of them every time (GLB-186).
+    IterOver(Reg, Reg),
+    /// (dst, src, cursor): dst = the element at `cursor`, which moves past it.
+    /// A dictionary gives its key. The cursor is a place and not a count: a
+    /// byte of a text, a slot of a dictionary, an index of an array.
+    IterNext(Reg, Reg, Reg),
     /// dst = str$??pat → Array<Int>  — all char-indices where pat is found
     StrFindPos(Reg, Reg, Reg),
     /// dst = str$++[pos:text] → String  — insert text at char position
@@ -500,13 +502,11 @@ pub enum Instruction {
     /// `DeepSetInPlace` of a path of one step: `(dst_root, index, val, target_name)`.
     SetOneInPlace(Reg, Reg, Reg, StrIdx),
 
-    /// `(dst, src)` — normalise an iterable for a `@ (a, b):x` loop.
-    ///
-    /// Same as `StrChars` except on a DICTIONARY, where it yields
-    /// `(clave, valor)` pairs instead of bare keys. `@ k:d` keeps yielding keys
-    /// (decision 8); the pattern form is what asks for both, and the pair is the
-    /// language's own answer to "several values that travel together".
-    IterPairs(Reg, Reg),
+    /// `IterNext` for a `@ (a, b):x` loop: a DICTIONARY gives `(key, value)`
+    /// instead of the bare key. `@ k:d` keeps yielding keys (decision 8); the
+    /// pattern form is what asks for both, and the pair is the language's own
+    /// answer to "several values that travel together".
+    IterNextPair(Reg, Reg, Reg),
 
     /// `(receiver, name)` — refuse an in-place edit on a positional tuple.
     ///

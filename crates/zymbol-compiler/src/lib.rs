@@ -425,6 +425,25 @@ impl FunctionCtx {
         }
     }
 
+    /// An error has landed: the code from `begin` on stopped half way, and the
+    /// instruction that would have let go of what it was reading never ran.
+    /// The temporaries that code may have left holding a collection are let go
+    /// here — each was one more owner, and the first edit after a caught error
+    /// copied the whole of it (ZYVM-039). Nothing reads them again: what a name
+    /// is bound to, and what the statements around still use, is left alone.
+    fn let_go_of_failed(&mut self, begin: usize) {
+        let kept: HashSet<Reg> = self.register_map.values().chain(&self.live_temps).copied().collect();
+        let mut held = Vec::new();
+        for r in self.instructions[begin..].iter().filter_map(takes_a_value) {
+            if !kept.contains(&r) && !held.contains(&r) {
+                held.push(r);
+            }
+        }
+        for r in held {
+            self.emit(Instruction::LoadUnit(r));
+        }
+    }
+
     /// Look up which register holds a variable.
     fn get_reg(&self, name: &str) -> Result<Reg, CompileError> {
         self.register_map
@@ -2496,7 +2515,7 @@ impl Compiler {
     ) -> Result<(), CompileError> {
         // `@ (k, v):x { … }` desugars to `@ __zy_par:x { (k, v) = __zy_par; … }`,
         // which reuses the foreach compilation and the destructure compilation
-        // unchanged. The only piece that is genuinely new is `IterPairs`, which
+        // unchanged. The only piece that is genuinely new is `IterNextPair`, which
         // hands a DICTIONARY over as `(clave, valor)` pairs — `@ k:d` still
         // yields keys (decision 8).
         if let Some(pattern) = &lp.iterator_pattern {
@@ -4947,11 +4966,19 @@ impl Compiler {
             return Ok((self.compile_expr(value, ctx)?, edit));
         }
         let elem = match value {
-            Expr::CollectionAppend(ca) if inside(&ca.collection) => {
-                let elem = self.compile_element(&ca.collection, ctx)?;
-                let r = self.compile_expr(&ca.element, ctx)?;
-                edit.operands.push(r);
-                edit.steps.push(Instruction::ArrayPush(elem, r));
+            // One append or a chain of them, checked as they are at the top
+            // level: `m[1]$~ (m[1]$+ a$+ b)` copied `m[1]` (ZYVM-040).
+            Expr::CollectionAppend(_) if inside(append_chain(value).0) => {
+                let (root, elements) = append_chain(value);
+                let elem = self.compile_element(root, ctx)?;
+                for element in &elements {
+                    let r = self.compile_expr(element, ctx)?;
+                    if elements.len() > 1 {
+                        ctx.emit(Instruction::AssertAppend(elem, r));
+                    }
+                    edit.operands.push(r);
+                    edit.steps.push(Instruction::ArrayPush(elem, r));
+                }
                 elem
             }
             Expr::ConcatBuild(cb) if inside(&cb.base) => {
@@ -5634,60 +5661,24 @@ impl Compiler {
         let iter_var = lp.iterator_var.as_ref().unwrap();
         let iterable = lp.iterable.as_ref().unwrap();
 
-        let mut r_coll = self.compile_expr(iterable, ctx)?;
-        let coll_is_string = ctx.get_reg_type(r_coll) == StaticType::String;
+        let mark = ctx.live_temps.len();
+        let r_src = self.compile_expr(iterable, ctx)?;
+        // Over a register of the loop's own: when the iterable is a bare name,
+        // `r_src` IS the variable, and a body that rewrote it was walked over
+        // the new value with the length of the old one (ZYVM-024). Over the
+        // temporary it came in, otherwise, which would be one more owner.
+        let r_coll = ctx.dst_over(r_src, mark)?;
+        ctx.emit(Instruction::IterOver(r_coll, r_src));
 
         let r_len = ctx.alloc_temp()?;
         let r_idx = ctx.alloc_temp()?;
         let (r_item, item_slot) = self.binding_target(iter_var, ctx)?;
         let r_cmp = ctx.alloc_temp()?;
-
-        let mut r_cursor = None;
-        if coll_is_string {
-            // String-specific path: StrLen + StrCharNext, 0-based index, and a
-            // byte cursor that StrCharNext moves past each character.
-            // Avoids StrChars Vec<Value::Char> allocation — critical when this
-            // loop appears inside another loop (N outer × O(len) allocs otherwise).
-            //
-            // Over a register of the loop's own, like the generic path below:
-            // when the iterable is a bare name `r_coll` IS the variable, and a
-            // body that rewrote it was walked over the new text, with the
-            // length of the old one — past its end every turn gave '\0'
-            // (ZYVM-024). The copy is one reference count.
-            let r_snap = ctx.alloc_temp()?;
-            ctx.emit(Instruction::CopyReg(r_snap, r_coll));
-            r_coll = r_snap;
-            ctx.emit(Instruction::StrLen(r_len, r_coll));
-            // 1-based, as the generic path: the index only counts the turns
-            // here, and `IterStep` is one rule for both.
-            ctx.emit(Instruction::LoadInt(r_idx, 1));
-            let r_cur = ctx.alloc_temp()?;
-            ctx.emit(Instruction::LoadInt(r_cur, 0));
-            r_cursor = Some(r_cur);
-        } else {
-            // Generic path: StrChars normalises the collection once — O(1) for an
-            // array, String→Array<Char>, and dictionary→array of KEYS.
-            //
-            // Into a FRESH register, not over `r_coll`. When the iterable is a
-            // bare name, `r_coll` IS that variable's register, so writing the
-            // normalised form back over it replaced the variable for the rest of
-            // the loop. Nobody could see it while the normalisation was a no-op
-            // for arrays and the String path was taken statically — but the
-            // moment a dictionary normalised to its keys, `@ k:d { … d[k] … }`
-            // indexed the key array instead of the dictionary and answered
-            // "expected Int, got String".
-            let r_iter = ctx.alloc_temp()?;
-            // `__zy_par` is the desugared pattern loop: a dictionary has to be
-            // handed over as pairs there, and as bare keys everywhere else.
-            if iter_var == "__zy_par" {
-                ctx.emit(Instruction::IterPairs(r_iter, r_coll));
-            } else {
-                ctx.emit(Instruction::StrChars(r_iter, r_coll));
-            }
-            r_coll = r_iter;
-            ctx.emit(Instruction::ArrayLen(r_len, r_coll));
-            ctx.emit(Instruction::LoadInt(r_idx, 1));  // 1-based: start at 1
-        }
+        ctx.emit(Instruction::ArrayLen(r_len, r_coll));
+        // `r_idx` counts the turns, `r_cur` is the place (ZYVM-025).
+        ctx.emit(Instruction::LoadInt(r_idx, 1));
+        let r_cur = ctx.alloc_temp()?;
+        ctx.emit(Instruction::LoadInt(r_cur, 0));
 
         let pre_loop_hot = ctx.hot_vars.clone();
         // Tested once on the way in — an empty collection runs nothing — and
@@ -5702,32 +5693,24 @@ impl Compiler {
             try_depth: ctx.try_stack.len(),
         });
 
-        if coll_is_string {
-            // The character at the cursor, not the r_idx-th one: finding it
-            // scanned the text from the start on every turn (ZYVM-025).
-            let r_cur = r_cursor.expect("the string path sets its cursor");
-            ctx.emit(Instruction::StrCharNext(r_item, r_coll, r_cur));
-            self.finish_binding(iter_var, r_item, item_slot, ctx);
-            self.compile_block(&lp.body, ctx)?;
-            let inc_label = ctx.current_label();
-            ctx.emit(Instruction::IterStep(r_idx, r_len, body_label));
-            let loop_end = ctx.current_label();
-            ctx.patch_jump(exit_patch, loop_end);
-            let lctx = ctx.loop_stack.pop().unwrap();
-            for pos in lctx.break_patches    { ctx.patch_jump(pos, loop_end); }
-            for pos in lctx.continue_patches { ctx.patch_jump(pos, inc_label); }
+        // `__zy_par` is the desugared pattern loop: a dictionary is handed over
+        // as pairs there, and as bare keys everywhere else.
+        ctx.emit(if iter_var == "__zy_par" {
+            Instruction::IterNextPair(r_item, r_coll, r_cur)
         } else {
-            ctx.emit(Instruction::ArrayGet(r_item, r_coll, r_idx));
-            self.finish_binding(iter_var, r_item, item_slot, ctx);
-            self.compile_block(&lp.body, ctx)?;
-            let inc_label = ctx.current_label();
-            ctx.emit(Instruction::IterStep(r_idx, r_len, body_label));
-            let loop_end = ctx.current_label();
-            ctx.patch_jump(exit_patch, loop_end);
-            let lctx = ctx.loop_stack.pop().unwrap();
-            for pos in lctx.break_patches    { ctx.patch_jump(pos, loop_end); }
-            for pos in lctx.continue_patches { ctx.patch_jump(pos, inc_label); }
-        }
+            Instruction::IterNext(r_item, r_coll, r_cur)
+        });
+        self.finish_binding(iter_var, r_item, item_slot, ctx);
+        self.compile_block(&lp.body, ctx)?;
+        let inc_label = ctx.current_label();
+        ctx.emit(Instruction::IterStep(r_idx, r_len, body_label));
+        let loop_end = ctx.current_label();
+        ctx.patch_jump(exit_patch, loop_end);
+        let lctx = ctx.loop_stack.pop().unwrap();
+        for pos in lctx.break_patches    { ctx.patch_jump(pos, loop_end); }
+        for pos in lctx.continue_patches { ctx.patch_jump(pos, inc_label); }
+        // The loop is over, and so is its hold on what it walked.
+        ctx.emit(Instruction::LoadUnit(r_coll));
         ctx.reset_postfix_hot_after_loop(&pre_loop_hot);
         Ok(())
     }
@@ -5862,6 +5845,7 @@ impl Compiler {
         let handler = ctx.current_label();
         ctx.patch_try_begin(try_begin_pos, handler);
         ctx.emit(Instruction::TryLand(save, r_err));
+        ctx.let_go_of_failed(try_begin_pos);
         // Map "_err" to r_err so a clause can read it
         ctx.register_map.insert("_err".to_string(), r_err);
 
@@ -5920,6 +5904,7 @@ impl Compiler {
             }
             let r_err2 = ctx.alloc_temp()?;
             ctx.emit(Instruction::TryLand(g, r_err2));
+            ctx.let_go_of_failed(handler as usize);
         }
 
         // ── finally, then whatever is still pending ──
@@ -5942,6 +5927,7 @@ impl Compiler {
             ctx.patch_try_begin(begin, failed);
             let r_err3 = ctx.alloc_temp()?;
             ctx.emit(Instruction::TryLand(cleanup, r_err3));
+            ctx.let_go_of_failed(begin);
             ctx.emit(Instruction::TryCause(cleanup, save, guard.unwrap_or(save)));
             ctx.emit(Instruction::TryRethrow(cleanup));
             let after = ctx.current_label();
@@ -6812,6 +6798,19 @@ fn reads_what_it_writes(ins: &Instruction) -> bool {
         | I::CmpEq(d, a, _) | I::CmpNe(d, a, _) | I::CmpEqImm(d, a, _) | I::CmpNeImm(d, a, _) if d == a)
 }
 
+/// The register into which `ins` puts a value that may be, or hold, a collection
+/// somebody else has too.
+fn takes_a_value(ins: &Instruction) -> Option<Reg> {
+    use Instruction as I;
+    match ins {
+        I::CopyReg(d, _) | I::MoveReg(d, _) | I::LoadGlobal(d, _) | I::ArrayGet(d, _, _) | I::NamedTupleGet(d, _, _)
+        | I::IterOver(d, _) | I::IterNext(d, _, _) | I::IterNextPair(d, _, _) | I::HofItems(d, _, _, _)
+        | I::ArraySlice(d, _, _) | I::ArraySliceCount(d, _, _) | I::MakeTuple(d, _) | I::MakeNamedTuple(d, _, _)
+        | I::NewArray(d) | I::Call(d, _, _) | I::CallDynamic(d, _, _) | I::CallBuiltin(d, _, _) => Some(*d),
+        _ => None,
+    }
+}
+
 /// Make `ins` write `to` where it writes `from`, if it is one of the
 /// instructions that read every operand before writing their destination —
 /// which each of these arms of the VM does (`wreg!` last). Anything else is
@@ -6895,7 +6894,6 @@ fn max_reg_used(instructions: &[Instruction]) -> Option<u16> {
             Instruction::DeepSetInPlace(d, a, i, _) => { upd(*d); upd(*a); upd(*i); }
             Instruction::SetOne(d, a, i) | Instruction::SetOneInPlace(d, a, i, _) | Instruction::DetachAt(d, a, i, _) => { upd(*d); upd(*a); upd(*i); }
             Instruction::AssertMutable(r, _) => { upd(*r); }
-            Instruction::IterPairs(d, s) => { upd(*d); upd(*s); }
             Instruction::DestructureRest(d, s, _, _) => { upd(*d); upd(*s); }
             Instruction::DestructureTail(d, s, _, _, _) => { upd(*d); upd(*s); }
             Instruction::ArrayRemove(d, a) | Instruction::ArrayRemoveValue(d, a)
@@ -6918,11 +6916,11 @@ fn max_reg_used(instructions: &[Instruction]) -> Option<u16> {
             Instruction::StrSplitCount(d, s, p) => { upd(*d); upd(*s); upd(*p); }
             Instruction::StrSplitMap(d, s, p, f) | Instruction::StrSplitFilter(d, s, p, f) => { upd(*d); upd(*s); upd(*p); upd(*f); }
             Instruction::StrSplitReduce(d, s, p, i, f) => { upd(*d); upd(*s); upd(*p); upd(*i); upd(*f); }
-            Instruction::StrLen(d, s) | Instruction::StrChars(d, s) => { upd(*d); upd(*s); }
+            Instruction::StrLen(d, s) | Instruction::IterOver(d, s) => { upd(*d); upd(*s); }
             Instruction::StrRepeat(d, s, n) => { upd(*d); upd(*s); upd(*n); }
             Instruction::StrSplit(d, s, p) | Instruction::StrContains(d, s, p)
             | Instruction::StrSlice(d, s, p) | Instruction::StrFindPos(d, s, p)
-            | Instruction::ConcatStr(d, s, p) | Instruction::StrCharNext(d, s, p) => { upd(*d); upd(*s); upd(*p); }
+            | Instruction::ConcatStr(d, s, p) | Instruction::IterNext(d, s, p) | Instruction::IterNextPair(d, s, p) => { upd(*d); upd(*s); upd(*p); }
             Instruction::AssertAppend(d, e) => { upd(*d); upd(*e); }
             Instruction::ConcatBuild(d, b, items) => { upd(*d); upd(*b); for &i in items { upd(i); } }
             Instruction::StrInsert(d, s, p, t) | Instruction::StrRemove(d, s, p, t)

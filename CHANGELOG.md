@@ -72,7 +72,18 @@ marked `<~` also when the function comes through a layer that re-exports it.
   ZYJS-083), `s$++ x`, `s = "{s}x"` and `s$-[-1]` on a text (ZYVM-037, ZYTW-020, GLB-181), several
   appends in one line (`a = a$+ x$+ y`; GLB-182), and, in the register VM, any edit of a module's state
   after reading an element of it (`push(X[-1] + 1)`; ZYVM-038). 16,000 turns of `d.a$+ i` asked for
-  6.1 GB; they ask for 4.4 MB. Removing the oldest key of a dictionary still moves the others (GLB-183).
+  6.1 GB; they ask for 4.4 MB.
+- **Removing a key of a dictionary moved every key after it** in the Rust engines: 64,000 keys, oldest first, took
+  10.9 s and take 0.04 s (GLB-183). In `zymbol_vm.js`, asking for the oldest key walked over the ones removed (ZYJS-089).
+- **A loop that looks at the first element and leaves prepared all of them** (GLB-186); after an error caught by `!?` the
+  next edit copied the collection (ZYVM-039); `m[1]$~ (m[1]$+ a$+ b)` copied `m[1]` (ZYVM-040); `t$-[i:n]` counted the
+  characters of the text each time (ZYVM-041); and in the browser's tree-walker, `m[1>i]$~ c` on a text and an edit after a
+  loop copied (ZYJS-086, ZYJS-088).
+- **The error for a key that is not there names the first twenty** keys and how many more there are (GLB-185).
+- `y = v#?[1]`, `y = v$[2..3][1]` and `y = v$-[1][1]` were refused outside `>>` in the Rust engines (GLB-184).
+- In the tree-walker, `m[1>2]` on a text inside a collection gave a text and not a character, so `m[1>2] == 'b'` was false
+  (ZYTW-021), and `@ (a, b):f()` called `f` twice (ZYTW-022).
+- `x$++ 7 8` on a value of unknown type made the checker take `x` for a text, and refuse what came after (GLB-187).
 - Bytes to text and text to bytes, in every function that takes or gives bytes, no longer go one
   character at a time.
 - In the browser's tree-walker, `d$? k`, `s$~~[…]`, `io::read_lines` and `io::read_bytes_at` walked the

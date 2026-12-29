@@ -24,28 +24,6 @@ pub(crate) fn tuple_immutable_msg(name: &str) -> String {
     )
 }
 
-/// The refusal of an absent dictionary key, in one place and one wording.
-///
-/// The three engines used to spell this four different ways — `Named tuple has
-/// no field 'z'. Available fields: a` through the dot, `named tuple has no field
-/// 'z'. Available: a` through the bracket, and just `named tuple has no field
-/// 'z'` in the VM, with no list at all. `forma/diccionarios.zy` § 2b asked for
-/// one text with the available keys in all three; this is it.
-///
-/// The vocabulary is the decision too: it is a **dictionary**, not a named
-/// tuple. A tuple is immutable by definition and this is not (decision 7).
-///
-/// Every site raises it with its kind declared, `##Key` (GLB-097): the message
-/// carries the key asked for and the keys there are, and their words used to
-/// choose the family — a key called `overflow` was a `##Range`.
-pub(crate) fn missing_key_msg(key: &str, available: &[String]) -> String {
-    if available.is_empty() {
-        format!("no key '{}' in dictionary — it is empty", key)
-    } else {
-        format!("no key '{}' in dictionary — available: {}", key, available.join(", "))
-    }
-}
-
 /// Infer the hot-definition neutral value from the assignment's RHS expression.
 fn hot_neutral_from_value(value: &Expr, name: &str) -> Value {
     match value {
@@ -87,6 +65,16 @@ fn push_text(c: &mut Value, piece: &str) -> Result<()> {
         s.push_str(piece);
     }
     Ok(())
+}
+
+/// `x$+ a$+ b`: its appends, the first one done first.
+fn append_chain(op: &zymbol_ast::CollectionAppendExpr) -> Vec<&zymbol_ast::CollectionAppendExpr> {
+    let mut chain = vec![op];
+    while let Expr::CollectionAppend(inner) = chain[chain.len() - 1].collection.unwrap_group() {
+        chain.push(inner);
+    }
+    chain.reverse();
+    chain
 }
 
 /// `x a b` is `((x a) b)`: what it starts from, and the parts in their order.
@@ -289,11 +277,7 @@ impl<W: Write> Interpreter<W> {
     #[inline(never)]
     fn assign_appends(&mut self, assign: &Assignment, op: &zymbol_ast::CollectionAppendExpr) -> Result<bool> {
         let name = assign.name.as_str();
-        let mut chain = vec![op];
-        while let Expr::CollectionAppend(inner) = chain[chain.len() - 1].collection.unwrap_group() {
-            chain.push(inner);
-        }
-        chain.reverse();
+        let chain = append_chain(op);
         if !is_named(name, &chain[0].collection) {
             return Ok(false);
         }
@@ -379,6 +363,25 @@ impl<W: Write> Interpreter<W> {
                 let elem = self.eval_expr(&op.collection)?;
                 let v = self.eval_expr(&op.element)?;
                 (elem, Some(Box::new(move |c: &mut Value| Self::append_in(c, v, op.span))))
+            }
+            // A chain of them, each checked before any is done, as `assign_appends`.
+            Expr::CollectionAppend(op) if inside(append_chain(op)[0].collection.unwrap_group()) => {
+                let chain = append_chain(op);
+                let elem = self.eval_expr(&chain[0].collection)?;
+                let mut probe = match &elem {
+                    Value::String(_) => Value::String(String::new().into()),
+                    Value::Array(_) => Value::array(Vec::new()),
+                    other => other.clone(),
+                };
+                let mut elements = Vec::with_capacity(chain.len());
+                for op in &chain {
+                    let element = self.eval_expr(&op.element)?;
+                    Self::append_in(&mut probe, element.clone(), op.span)?;
+                    elements.push(element);
+                }
+                (elem, Some(Box::new(move |c: &mut Value| {
+                    elements.into_iter().try_for_each(|e| Self::append_in(c, e, op.span))
+                })))
             }
             Expr::CollectionRemoveAt(op) if inside(&op.collection) => {
                 let elem = self.eval_expr(&op.collection)?;

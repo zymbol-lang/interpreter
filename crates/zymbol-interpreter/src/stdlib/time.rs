@@ -250,8 +250,8 @@ mod tests {
                     names,
                     ["year", "month", "day", "hour", "minute", "second", "millisecond", "weekday", "offset"]
                 );
-                assert_eq!(fields[0], Value::Int(2026));
-                assert_eq!(fields[7], Value::Int(7)); // a Sunday
+                assert_eq!(fields.get("year"), Some(&Value::Int(2026)));
+                assert_eq!(fields.get("weekday"), Some(&Value::Int(7))); // a Sunday
             }
             other => panic!("expected a dictionary, got {other:?}"),
         }

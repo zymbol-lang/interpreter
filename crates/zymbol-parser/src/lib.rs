@@ -1227,11 +1227,15 @@ impl Parser {
                 }
             }
 
+            // `[` and `.` the same (GLB-184): `y = v#?[1]` was refused where
+            // `>> v#?[1]` and the browser's engines read it.
             let next = self.peek();
-            if matches!(next.kind, TokenKind::LParen)
-                && next.span.start.line == expr.span().end.line
-                && !matches!(expr.unwrap_group(), Expr::Literal(_))
-            {
+            let goes_on = match next.kind {
+                TokenKind::LParen => !matches!(expr.unwrap_group(), Expr::Literal(_)),
+                TokenKind::LBracket | TokenKind::Dot => true,
+                _ => false,
+            };
+            if goes_on && next.span.start.line == expr.span().end.line {
                 continue 'postfix;
             }
             break 'postfix;

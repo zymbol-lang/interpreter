@@ -224,10 +224,9 @@ fn descend_key(collection: Value, key: &str, op_span: zymbol_span::Span) -> Resu
         Value::NamedTuple(fields) => match fields.get(key) {
             Some(v) => Ok(v.clone()),
             None => {
-                let available: Vec<String> = fields.keys().cloned().collect();
                 Err(RuntimeError::kinded(
                     "Key",
-                    crate::variables::missing_key_msg(key, &available),
+                    fields.missing_key(key),
                     op_span,
                 ))
             }
@@ -286,7 +285,12 @@ fn descend(
             // (GLB-130), nor walked to from the start (GLB-139).
             let len = s.char_len();
             let i = resolve_index(index, len, op_span, "string")?;
-            Ok(Value::String(s.char_range(i, i + 1).into()))
+            // A `Char`, as in the flat `s[i]`: it was a String of one here, so
+            // `m[1>2] == 'b'` was false in this engine alone (ZYTW-021).
+            match s.char_at(i) {
+                Some(c) => Ok(Value::Char(c)),
+                None => unreachable!("resolve_index checked the position"),
+            }
         }
         other => Err(RuntimeError::kinded(
             "Type",

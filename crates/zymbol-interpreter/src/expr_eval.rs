@@ -10,6 +10,50 @@ use zymbol_ast::{Expr, IdentifierExpr, IndexExpr};
 use crate::{Interpreter, Result, RuntimeError, Value};
 use std::io::Write;
 
+/// What a for-each loop walks, one element a turn. It holds the collection as
+/// it was when the loop began, whatever the body does to the variable, and
+/// prepares nothing: a loop that takes the first element and leaves copied
+/// every element to begin with (GLB-186).
+pub(crate) enum Walk {
+    Taken(std::vec::IntoIter<Value>),
+    Items(std::rc::Rc<zymbol_common::Items<Value>>, usize),
+    /// The byte where the next character starts.
+    Text(zymbol_common::text::Text, usize),
+    /// The slot where the next key may be.
+    Keys(std::rc::Rc<zymbol_common::Dict<Value>>, usize),
+    Pairs(std::rc::Rc<zymbol_common::Dict<Value>>, usize),
+}
+
+impl Iterator for Walk {
+    type Item = Value;
+    #[inline]
+    fn next(&mut self) -> Option<Value> {
+        match self {
+            Walk::Taken(items) => items.next(),
+            Walk::Items(items, at) => {
+                let v = items.get(*at)?.clone();
+                *at += 1;
+                Some(v)
+            }
+            Walk::Text(s, at) => {
+                let c = s.as_str().get(*at..)?.chars().next()?;
+                *at += c.len_utf8();
+                Some(Value::Char(c))
+            }
+            Walk::Keys(d, at) => {
+                let (next, k, _) = d.next_from(*at)?;
+                *at = next;
+                Some(Value::String(k.clone().into()))
+            }
+            Walk::Pairs(d, at) => {
+                let (next, k, v) = d.next_from(*at)?;
+                *at = next;
+                Some(Value::tuple(vec![Value::String(k.clone().into()), v.clone()]))
+            }
+        }
+    }
+}
+
 impl<W: Write> Interpreter<W> {
     /// Evaluate an iterable expression: an array, string, tuple or dictionary.
     ///
@@ -19,15 +63,15 @@ impl<W: Write> Interpreter<W> {
     /// and with it the only two sites that said `range start/end must be an
     /// integer`. What a non-integer bound actually reports is `loops.rs`'s
     /// `range bounds must be integers`, which names both bounds in one message.
-    pub(crate) fn eval_iterable(&mut self, expr: &Expr) -> Result<Vec<Value>> {
-        // Try to evaluate as expression - might be an array, string, or identifier
+    pub(crate) fn eval_iterable(&mut self, expr: &Expr) -> Result<Walk> {
         let value = self.eval_expr(expr)?;
         match value {
-            Value::Array(elements) => Ok(crate::own_elements(elements)),
-            Value::String(s) => {
-                // Convert string to array of chars for iteration
-                Ok(s.chars().map(Value::Char).collect())
-            }
+            // Nobody else has it: its elements are taken out of it.
+            Value::Array(items) | Value::Tuple(items) => Ok(match std::rc::Rc::try_unwrap(items) {
+                Ok(items) => Walk::Taken(items.into_iter()),
+                Err(shared) => Walk::Items(shared, 0),
+            }),
+            Value::String(s) => Ok(Walk::Text(s, 0)),
             // A dictionary yields its KEYS, in insertion order — `for k
             // in d` as Python spells it. With `d[k]` available the key
             // is enough to reach the value, so no destructuring pattern
@@ -37,14 +81,7 @@ impl<W: Write> Interpreter<W> {
             // when the program already knows what it holds, which is the
             // definition of a record — the thing decision 7 stopped it
             // from being.
-            Value::NamedTuple(fields) => Ok(fields
-                .iter()
-                .map(|(k, _)| Value::String(k.clone().into()))
-                .collect()),
-            // A positional tuple is walked too (decision 21): the type
-            // system is dynamic and `#?` validates each element, so
-            // walking a mixed collection is not walking blind.
-            Value::Tuple(items) => Ok(items.to_vec()),
+            Value::NamedTuple(fields) => Ok(Walk::Keys(fields, 0)),
             _ => Err(RuntimeError::kinded(
                 "Type",
                 format!(
@@ -132,10 +169,9 @@ impl<W: Write> Interpreter<W> {
                 if let Some(v) = fields.get(&member.field) {
                     return Ok(v.clone());
                 }
-                let available: Vec<String> = fields.keys().cloned().collect();
                 return Err(RuntimeError::kinded(
                     "Key",
-                    crate::variables::missing_key_msg(&member.field, &available),
+                    fields.missing_key(&member.field),
                     member.span,
                 ));
             }
@@ -152,12 +188,9 @@ impl<W: Write> Interpreter<W> {
                     return Ok(v.clone());
                 }
                 // Field not found
-                let available_fields: Vec<String> = fields.iter()
-                    .map(|(name, _)| name.clone())
-                    .collect();
                 Err(RuntimeError::kinded(
                     "Key",
-                    crate::variables::missing_key_msg(&member.field, &available_fields),
+                    fields.missing_key(&member.field),
                     member.span,
                 ))
             }
@@ -194,16 +227,11 @@ impl<W: Write> Interpreter<W> {
     /// (decision 8) — the pattern form is what asks for both, and the pair is
     /// the language's own answer to "several values that travel together"
     /// (decision 24).
-    pub(crate) fn eval_iterable_pairs(&mut self, expr: &zymbol_ast::Expr) -> Result<Vec<Value>> {
-        if let Ok(v) = self.eval_expr(expr) {
-            if let Value::NamedTuple(fields) = v {
-                return Ok(fields
-                    .iter()
-                    .map(|(k, val)| Value::tuple(vec![Value::String(k.clone().into()), val.clone()]))
-                    .collect());
-            }
-        }
-        self.eval_iterable(expr)
+    pub(crate) fn eval_iterable_pairs(&mut self, expr: &zymbol_ast::Expr) -> Result<Walk> {
+        Ok(match self.eval_iterable(expr)? {
+            Walk::Keys(fields, at) => Walk::Pairs(fields, at),
+            other => other,
+        })
     }
 
     /// Evaluate array/tuple indexing
@@ -318,10 +346,9 @@ impl<W: Write> Interpreter<W> {
             if let Some(v) = fields.get(key.as_str()) {
                 return Ok(Some(v));
             }
-            let available: Vec<String> = fields.keys().cloned().collect();
             return Err(RuntimeError::kinded(
                 "Key",
-                crate::variables::missing_key_msg(key, &available),
+                fields.missing_key(key),
                 span,
             ));
         }
@@ -399,24 +426,7 @@ impl<W: Write> Interpreter<W> {
                     }),
                 }
             }
-            Value::NamedTuple(fields) => {
-                // Unreachable: a named tuple with an Int index already returned
-                // above, and every other index kind is rejected. Kept so the
-                // shape of the match matches the shape of the values — and with
-                // the wording it always had, down to naming the length after
-                // the tuple.
-                let len = fields.len();
-                match Self::resolve_index(index, len, span)? {
-                    Some(i) => Ok(Some(&fields[i])),
-                    None => Err(RuntimeError::Generic {
-                        message: format!(
-                            "named tuple index out of bounds: index {} for tuple of length {}",
-                            index, len
-                        ),
-                        span,
-                    }),
-                }
-            }
+            // A dictionary with an Int index already returned above.
             _ => Ok(None),
         }
     }

@@ -110,8 +110,10 @@ its own and not a copy in each engine:
 - `memory` — the memory guard (D-35, `zymbol-design/MEMORY_LIMITS.md`): the two lines,
   the reading the allocator asks for every 16 MiB, `##Memory`'s messages and `std/mem`;
   the readers of each system are `zymbol-host`'s;
-- `nest` — `Items` and `Dict`, the contents of every collection of both engines: a
-  `Vec` and an `IndexMap` whose release never recurses (GLB-154). Past 256 nested
+- `nest` and `dict` — `Items` and `Dict`, the contents of every collection of both engines: a
+  `Vec` and a dictionary whose release never recurses (GLB-154). `Dict` (`dict.rs`)
+  keeps its keys in the order they came and removes one without moving the
+  others (GLB-183). Past 256 nested
   releases on a thread, a collection's last-owned collections are emptied from a list.
 
 **Dependencies**: none
