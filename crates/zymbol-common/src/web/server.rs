@@ -21,6 +21,7 @@ const BODY_LIMIT: usize = 16 * 1024 * 1024;
 /// ([`make_room`]); the next one gets a 503.
 const CONNECTIONS: usize = 100_000;
 /// Descriptors left for the rest of the program.
+#[cfg(unix)]
 const SPARE: usize = 256;
 /// The whole of the headers, from their first byte.
 const HEAD_TIME: Duration = Duration::from_secs(10);
