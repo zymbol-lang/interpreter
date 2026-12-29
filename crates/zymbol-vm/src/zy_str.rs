@@ -236,6 +236,74 @@ impl ZyStr {
         true
     }
 
+    /// The heap text to write into, this value its sole owner: the one it has,
+    /// or a copy when another holds it or it is inline. What it knew about
+    /// itself is right as long as the caller keeps it so.
+    fn own_heap(&mut self) -> &mut Heap {
+        let sole = !self.is_inline()
+            // SAFETY: pointer from Rc::into_raw, alive while self is alive; the
+            // strong count is read without building a second owner.
+            && unsafe { Rc::strong_count(&*ManuallyDrop::new(Rc::from_raw(self.heap_ptr()))) == 1 };
+        if !sole {
+            let copy = Heap::new(self.as_str().to_string());
+            if !self.is_inline() {
+                // SAFETY: as above.
+                copy.chars.set(unsafe { (*self.heap_ptr()).chars.get() });
+            }
+            *self = ZyStr((Rc::into_raw(Rc::new(copy)) as u64).to_le_bytes());
+        }
+        // SAFETY: the sole owner, borrowed mutably through `&mut self`.
+        unsafe { &mut *(self.heap_ptr() as *mut Heap) }
+    }
+
+    /// `piece` at the end, where the text is when nothing else holds it. Its
+    /// count and its crumbs grow with it: `s = s x` beside `s$#` or `s[-1]`
+    /// counted the whole text again on every turn.
+    pub fn push_str(&mut self, piece: &str) {
+        if self.is_inline() {
+            let mut s = String::with_capacity(self.len() + piece.len());
+            s.push_str(self.as_str());
+            s.push_str(piece);
+            *self = ZyStr::new(s);
+            return;
+        }
+        let heap = self.own_heap();
+        let known = heap.chars.get();
+        if known != UNKNOWN {
+            if let Some(crumbs) = heap.crumbs.get_mut() {
+                zymbol_common::text::crumbs_grow(crumbs, known, heap.s.len(), piece);
+            }
+            heap.chars.set(known + zymbol_common::text::char_len(piece));
+        }
+        heap.s.push_str(piece);
+    }
+
+    /// Characters `lo..hi` (0-based, `lo <= hi <= char_len()`) out, where the
+    /// text is when nothing else holds it.
+    pub fn remove_chars(&mut self, lo: usize, hi: usize) {
+        let n = self.char_len();
+        let (from, to) = (self.char_byte(lo), self.char_byte(hi));
+        let heap = self.own_heap();
+        heap.s.drain(from..to);
+        heap.chars.set(n - (hi - lo));
+        if !heap.crumbs.get_mut().is_some_and(|c| zymbol_common::text::crumbs_shrink(c, lo, hi, n)) {
+            heap.crumbs = OnceCell::new();
+        }
+    }
+
+    /// `piece` before character `i` (0-based, `i <= char_len()`).
+    pub fn insert_str(&mut self, i: usize, piece: &str) {
+        let n = self.char_len();
+        if i == n {
+            return self.push_str(piece);
+        }
+        let at = self.char_byte(i);
+        let heap = self.own_heap();
+        heap.s.insert_str(at, piece);
+        heap.chars.set(n + zymbol_common::text::char_len(piece));
+        heap.crumbs = OnceCell::new();
+    }
+
     /// Whether the two hold the same heap buffer — `Rc::ptr_eq` for a string.
     /// Two inline strings share nothing, so they never do.
     #[inline]
@@ -518,5 +586,60 @@ mod tests {
         let z = ZyStr::new(s.clone());
         let rc = z.to_rc();
         assert_eq!(rc.as_str(), s.as_str());
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    /// Growing, cutting and inserting keep the count and the crumbs, so each
+    /// edit is compared with the same one on a plain list of characters — and
+    /// asked for positions on both sides of it, which is what would be wrong.
+    #[test]
+    fn edits_in_place_agree_with_a_list_of_characters() {
+        let mut seed = 20261229u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let pieces = ["a", "é", "€x", "𐍈", "", "0123456789", &"ñandú ".repeat(30)];
+        let mut text = ZyStr::new(String::new());
+        let mut model: Vec<char> = Vec::new();
+        for turn in 0..6000 {
+            let kept = (next(5) == 0).then(|| (text.clone(), model.clone()));
+            let n = model.len();
+            match next(4) {
+                0 | 1 if n < 4000 => {
+                    let piece = pieces[next(pieces.len())];
+                    text.push_str(piece);
+                    model.extend(piece.chars());
+                }
+                2 => {
+                    let i = next(n + 1);
+                    let piece = pieces[next(pieces.len())];
+                    text.insert_str(i, piece);
+                    model.splice(i..i, piece.chars());
+                }
+                _ => {
+                    let lo = next(n + 1);
+                    let hi = if next(3) == 0 { n } else { (lo + next(200)).min(n) };
+                    text.remove_chars(lo, hi);
+                    model.drain(lo..hi);
+                }
+            }
+            assert_eq!(text.as_str(), model.iter().collect::<String>(), "turn {turn}");
+            if next(3) > 0 {
+                assert_eq!(text.char_len(), model.len(), "turn {turn}");
+                for i in [0, next(model.len()), model.len().wrapping_sub(1), model.len()] {
+                    let i = i.min(model.len());
+                    let byte: usize = model[..i].iter().map(|c| c.len_utf8()).sum();
+                    assert_eq!(text.char_byte(i), byte, "turn {turn}, character {i}");
+                }
+            }
+            if let Some((kept, was)) = kept {
+                assert_eq!(kept.as_str(), was.iter().collect::<String>(), "another owner saw turn {turn}");
+            }
+        }
     }
 }

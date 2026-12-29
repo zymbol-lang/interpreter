@@ -73,6 +73,21 @@ pub fn byte_from_crumb(s: &str, crumbs: &[usize], i: usize) -> usize {
     }
 }
 
+/// `crumbs`, once `piece` is added at the end of a text of `chars` characters
+/// and `bytes` bytes. Without it, a text that grows and is asked for a position
+/// in the same loop walked itself whole on every turn.
+pub fn crumbs_grow(crumbs: &mut Vec<usize>, chars: usize, bytes: usize, piece: &str) {
+    let first = chars.next_multiple_of(CRUMB_EVERY) - chars;
+    crumbs.extend(piece.char_indices().skip(first).step_by(CRUMB_EVERY).map(|(b, _)| bytes + b));
+}
+
+/// `crumbs`, once characters `lo..hi` of a text of `chars` are gone, and whether
+/// they still say the truth: only when nothing came after what went.
+pub fn crumbs_shrink(crumbs: &mut Vec<usize>, lo: usize, hi: usize, chars: usize) -> bool {
+    crumbs.truncate(lo.div_ceil(CRUMB_EVERY));
+    hi == chars
+}
+
 /// The tree-walker's text: shared, so reading a variable does not copy it
 /// (ZYTW-016), and addressed by character through a kept count and crumbs, so
 /// `s[i]` and a slice do not walk it from the start (GLB-139).
@@ -184,6 +199,44 @@ impl Text {
         inner.chars.set(None);
         inner.crumbs = std::cell::OnceCell::new();
         &mut inner.s
+    }
+
+    /// `piece` at the end, where the text is when nothing else holds it. What
+    /// the text knows about itself grows with it: `s = s x` beside `s$#` or
+    /// `s[-1]` walked the whole text to count it again on every turn.
+    pub fn push_str(&mut self, piece: &str) {
+        let known = self.0.chars.get();
+        // A copy, taken when another holds the text, has no crumbs.
+        let inner = std::rc::Rc::make_mut(&mut self.0);
+        if let Some(n) = known {
+            if let Some(crumbs) = inner.crumbs.get_mut() {
+                crumbs_grow(crumbs, n, inner.s.len(), piece);
+            }
+            inner.chars.set(Some(n + char_len(piece)));
+        }
+        inner.s.push_str(piece);
+    }
+
+    /// Characters `lo..hi` (0-based, `lo <= hi <= char_len()`) out, where the
+    /// text is when nothing else holds it.
+    pub fn remove_chars(&mut self, lo: usize, hi: usize) {
+        let n = self.char_len();
+        let (from, to) = (self.char_byte(lo), self.char_byte(hi));
+        let inner = std::rc::Rc::make_mut(&mut self.0);
+        inner.s.drain(from..to);
+        inner.chars.set(Some(n - (hi - lo)));
+        if !inner.crumbs.get_mut().is_some_and(|c| crumbs_shrink(c, lo, hi, n)) {
+            inner.crumbs = std::cell::OnceCell::new();
+        }
+    }
+
+    /// `piece` before character `i` (0-based, `i <= char_len()`).
+    pub fn insert_str(&mut self, i: usize, piece: &str) {
+        if i == self.char_len() {
+            return self.push_str(piece);
+        }
+        let at = self.char_byte(i);
+        self.edit().insert_str(at, piece);
     }
 
     /// The `String`, without a copy when this is its sole owner.
@@ -423,5 +476,58 @@ mod set_char_tests {
         drop(other);
         assert!(!t.set_char_in_place(0, 'é'));
         assert_eq!(t.as_str(), "abcdefghij");
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    /// Growing, cutting and inserting keep the count and the crumbs, so each
+    /// edit is compared with the same one on a plain list of characters — and
+    /// asked for positions on both sides of it, which is what would be wrong.
+    #[test]
+    fn edits_in_place_agree_with_a_list_of_characters() {
+        let mut seed = 20261229u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let pieces = ["a", "é", "€x", "𐍈", "", "0123456789", &"ñandú ".repeat(30)];
+        let mut text = Text::new(String::new());
+        let mut model: Vec<char> = Vec::new();
+        for turn in 0..6000 {
+            let kept = (next(5) == 0).then(|| (text.clone(), model.clone()));
+            let n = model.len();
+            match next(4) {
+                0 | 1 if n < 4000 => {
+                    let piece = pieces[next(pieces.len())];
+                    text.push_str(piece);
+                    model.extend(piece.chars());
+                }
+                2 => {
+                    let i = next(n + 1);
+                    let piece = pieces[next(pieces.len())];
+                    text.insert_str(i, piece);
+                    model.splice(i..i, piece.chars());
+                }
+                _ => {
+                    let lo = next(n + 1);
+                    let hi = if next(3) == 0 { n } else { (lo + next(200)).min(n) };
+                    text.remove_chars(lo, hi);
+                    model.drain(lo..hi);
+                }
+            }
+            assert_eq!(text.as_str(), model.iter().collect::<String>(), "turn {turn}");
+            if next(3) > 0 {
+                assert_eq!(text.char_len(), model.len(), "turn {turn}");
+                for i in [0, next(model.len()), model.len().wrapping_sub(1), model.len()] {
+                    assert_eq!(text.char_at(i), model.get(i).copied(), "turn {turn}, character {i}");
+                }
+            }
+            if let Some((kept, was)) = kept {
+                assert_eq!(kept.as_str(), was.iter().collect::<String>(), "another owner saw turn {turn}");
+            }
+        }
     }
 }

@@ -67,6 +67,16 @@ marked `<~` also when the function comes through a layer that re-exports it.
 - On Windows, `--timeout` wrote the "SUCCESS: …" of `taskkill` among the program's output when a
   `<\ \>` was running (GLB-175).
 - `t$+ x` on a text copied the whole text every time in the register VM (ZYVM-035).
+- **Editing copied the whole collection, or the whole text, on every turn of a loop** in eight ordinary
+  forms: a list inside a dictionary or another list (`d.a$+ v`, `m[1]$+ v`, `d.t$++ "a"`; ZYVM-036,
+  ZYJS-083), `s$++ x`, `s = "{s}x"` and `s$-[-1]` on a text (ZYVM-037, ZYTW-020, GLB-181), several
+  appends in one line (`a = a$+ x$+ y`; GLB-182), and, in the register VM, any edit of a module's state
+  after reading an element of it (`push(X[-1] + 1)`; ZYVM-038). 16,000 turns of `d.a$+ i` asked for
+  6.1 GB; they ask for 4.4 MB. Removing the oldest key of a dictionary still moves the others (GLB-183).
+- Bytes to text and text to bytes, in every function that takes or gives bytes, no longer go one
+  character at a time.
+- In the browser's tree-walker, `d$? k`, `s$~~[…]`, `io::read_lines` and `io::read_bytes_at` walked the
+  whole value on each call (ZYJS-084).
 - A `>>` without `¶` ran into a next line starting with `!?`, `\`, `@!`, `@>`, `><`, a constant or a
   numeral mode (GLB-161).
 - `net::get` and `post` refused an answer of more than 10 MiB in the Rust engines; in the browser, one

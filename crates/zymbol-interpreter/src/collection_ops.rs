@@ -101,8 +101,8 @@ impl<W: Write> Interpreter<W> {
             )),
             Value::String(s) => {
                 match element {
-                    Value::Char(c) => s.edit().push(c),
-                    Value::String(ref suffix) => s.edit().push_str(suffix),
+                    Value::Char(c) => s.push_str(c.encode_utf8(&mut [0u8; 4])),
+                    Value::String(ref suffix) => s.push_str(suffix),
                     _ => return Err(RuntimeError::kinded(
                         "Type",
                         format!("$+ on string requires char or string element, got {}", element.type_label()),
@@ -241,8 +241,7 @@ impl<W: Write> Interpreter<W> {
                 Ok(())
             }
             Value::String(s) => {
-                let mut chars: Vec<char> = s.chars().collect();
-                let len = chars.len();
+                let len = s.char_len();
                 let i = if index == 0 {
                     return Err(RuntimeError::Generic {
                         message: "index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)".to_string(),
@@ -259,8 +258,7 @@ impl<W: Write> Interpreter<W> {
                         span: span,
                     });
                 }
-                chars.remove(i as usize);
-                *s = chars.iter().collect();
+                s.remove_chars(i as usize, i as usize + 1);
                 Ok(())
             }
             other => Err(RuntimeError::kinded(
@@ -1242,27 +1240,21 @@ impl<W: Write> Interpreter<W> {
                 span,
             )),
             Value::String(s) => {
-                let mut chars: Vec<char> = s.chars().collect();
-                if i > chars.len() {
+                if i > s.char_len() {
                     return Err(RuntimeError::Generic {
-                        message: format!("$+[{}] index out of bounds for string of length {}", index, chars.len()),
+                        message: format!("$+[{}] index out of bounds for string of length {}", index, s.char_len()),
                         span,
                     });
                 }
                 match element {
-                    Value::Char(c) => chars.insert(i, c),
-                    Value::String(ref ins) => {
-                        for (j, c) in ins.chars().enumerate() {
-                            chars.insert(i + j, c);
-                        }
-                    }
+                    Value::Char(c) => s.insert_str(i, c.encode_utf8(&mut [0u8; 4])),
+                    Value::String(ref ins) => s.insert_str(i, ins),
                     _ => return Err(RuntimeError::kinded(
                         "Type",
                         format!("$+[i] on string requires char or string element, got {}", element.type_label()),
                         span,
                     )),
                 }
-                *collection = Value::String(chars.iter().collect::<String>().into());
                 Ok(())
             }
             _ => Err(RuntimeError::kinded(
@@ -1536,9 +1528,7 @@ impl<W: Write> Interpreter<W> {
                 span,
             )),
             Value::String(s) => {
-                let mut chars: Vec<char> = s.chars().collect();
-                chars.drain(start..end);
-                *collection = Value::String(chars.iter().collect());
+                s.remove_chars(start, end);
                 Ok(())
             }
             _ => unreachable!(),
@@ -1677,6 +1667,22 @@ fn natural_unordered(items: &[Value]) -> Option<(&Value, &Value)> {
         }
     }
     None
+}
+
+/// The place `path` leads to inside `col`, when nothing but `col` holds any
+/// collection on the way: writing there is then seen by nobody else, and copies
+/// nothing. `None` otherwise, and for a path that leads nowhere.
+pub(crate) fn place_in<'a>(col: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> {
+    let Some((step, rest)) = path.split_first() else { return Some(col) };
+    let inner = match (col, step) {
+        (Value::Array(rc) | Value::Tuple(rc), Value::Int(n)) => {
+            let i = position(*n, rc.len())?;
+            std::rc::Rc::get_mut(rc)?.get_mut(i)?
+        }
+        (Value::NamedTuple(rc), Value::String(key)) => std::rc::Rc::get_mut(rc)?.get_mut(key.as_str())?,
+        _ => return None,
+    };
+    place_in(inner, rest)
 }
 
 /// Whether `deep_update_in` can write this path where it is: every step before

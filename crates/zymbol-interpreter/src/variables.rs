@@ -77,6 +77,33 @@ fn is_named(name: &str, e: &Expr) -> bool {
     matches!(e.unwrap_group(), Expr::Identifier(id) if id.name == name)
 }
 
+/// An element read to be edited, and the edit, its operands already evaluated;
+/// with no edit, a value as it is.
+type ElementValue<'a> = (Value, Option<Box<dyn FnOnce(&mut Value) -> Result<()> + 'a>>);
+
+/// `piece` at the end of a text.
+fn push_text(c: &mut Value, piece: &str) -> Result<()> {
+    if let Value::String(s) = c {
+        s.push_str(piece);
+    }
+    Ok(())
+}
+
+/// `x a b` is `((x a) b)`: what it starts from, and the parts in their order.
+fn concat_chain(bin: &zymbol_ast::BinaryExpr) -> (&Expr, Vec<&Expr>) {
+    let mut parts: Vec<&Expr> = vec![&bin.right];
+    let mut root = bin.left.unwrap_group();
+    while let Expr::Binary(b) = root {
+        if b.op != BinaryOp::Concat {
+            break;
+        }
+        parts.push(&b.right);
+        root = b.left.unwrap_group();
+    }
+    parts.reverse();
+    (root, parts)
+}
+
 /// An operand that only reads: the shapes `arr$+ x`, `arr[i + 1]$~ v` and
 /// `n = n + 1` have. Evaluating one cannot write a variable. Anything not
 /// listed is not "impure" — it is asked properly, by
@@ -166,7 +193,7 @@ impl<W: Write> Interpreter<W> {
         // not its own, which leaves it to the general path below. They are
         // separate so that each stays small: folded into this function, the
         // variable lookups stopped being inlined and `s = s + i` paid for it.
-        let done = match &assign.value {
+        let done = match assign.value.unwrap_group() {
             Expr::Index(idx) => self.assign_element_read(assign, idx)?,
             Expr::CollectionAppend(op) => self.assign_append(assign, op)?,
             Expr::CollectionRemoveAt(op) => self.assign_remove_at(assign, op)?,
@@ -175,6 +202,7 @@ impl<W: Write> Interpreter<W> {
             Expr::CollectionUpdate(op) => self.assign_update(assign, op)?,
             Expr::ConcatBuild(op) => self.assign_concat_build(assign, op)?,
             Expr::Binary(bin) => self.assign_binary(assign, bin)?,
+            Expr::Literal(lit) => self.assign_interpolated(assign, lit)?,
             _ => false,
         };
         if done {
@@ -225,6 +253,9 @@ impl<W: Write> Interpreter<W> {
     #[inline(never)]
     fn assign_append(&mut self, assign: &Assignment, op: &zymbol_ast::CollectionAppendExpr) -> Result<bool> {
         let name = assign.name.as_str();
+        if let Expr::CollectionAppend(_) = op.collection.unwrap_group() {
+            return self.assign_appends(assign, op);
+        }
         if let Expr::Identifier(ident) = op.collection.unwrap_group() {
             if ident.name == assign.name {
                 let read = self.receiver_read_first(name, &[&op.element]);
@@ -249,6 +280,200 @@ impl<W: Write> Interpreter<W> {
             }
         }
         Ok(false)
+    }
+
+    /// `arr = arr$+ x$+ y`: all of them onto the collection where it is. Only
+    /// the first had a path of its own, and the rest copied the collection
+    /// (GLB-182). Each element is refused where its append would refuse it,
+    /// before any is done, so a refusal leaves the receiver as it was.
+    #[inline(never)]
+    fn assign_appends(&mut self, assign: &Assignment, op: &zymbol_ast::CollectionAppendExpr) -> Result<bool> {
+        let name = assign.name.as_str();
+        let mut chain = vec![op];
+        while let Expr::CollectionAppend(inner) = chain[chain.len() - 1].collection.unwrap_group() {
+            chain.push(inner);
+        }
+        chain.reverse();
+        if !is_named(name, &chain[0].collection) {
+            return Ok(false);
+        }
+        let mut probe = match self.get_variable(name) {
+            Some(Value::Array(_)) => Value::array(Vec::new()),
+            Some(Value::String(_)) => Value::String(String::new().into()),
+            _ => return Ok(false),
+        };
+        let operands: Vec<&Expr> = chain.iter().map(|op| &*op.element).collect();
+        let read = self.receiver_read_first(name, &operands);
+        let mut elements = Vec::with_capacity(chain.len());
+        for op in &chain {
+            let element = self.eval_expr(&op.element)?;
+            Self::append_in(&mut probe, element.clone(), op.span)?;
+            elements.push(element);
+        }
+        drop(probe);
+        self.edit_receiver_done(name, read, &chain[0].collection, |c| {
+            elements.into_iter().try_for_each(|e| Self::append_in(c, e, op.span))
+        })
+    }
+
+    /// `s = "{s}x"` is `s = s x` in another spelling, and copied the whole text
+    /// where that one does not (GLB-181).
+    #[inline(never)]
+    fn assign_interpolated(&mut self, assign: &Assignment, lit: &zymbol_ast::LiteralExpr) -> Result<bool> {
+        let name = assign.name.as_str();
+        let zymbol_common::Literal::InterpolatedString(s) = &lit.value else { return Ok(false) };
+        let rest = s.strip_prefix('{').and_then(|s| s.strip_prefix(name)).and_then(|s| s.strip_prefix('}'));
+        let (Some(rest), Some(Value::String(_))) = (rest, self.get_variable(name)) else { return Ok(false) };
+        let rest = zymbol_ast::LiteralExpr {
+            value: zymbol_common::Literal::InterpolatedString(rest.to_string()),
+            span: lit.span,
+        };
+        let piece = self.eval_literal(&rest)?;
+        if let (Value::String(piece), Some(Value::String(s))) = (piece, self.get_variable_mut(name)) {
+            s.push_str(&piece);
+        }
+        Ok(true)
+    }
+
+    /// `s = s a b`, the text accumulator with more than one piece a turn: only
+    /// `s = s a` was written onto the text, and this copied it (ZYTW-020).
+    #[inline(never)]
+    fn assign_concat_chain(&mut self, assign: &Assignment, bin: &zymbol_ast::BinaryExpr) -> Result<bool> {
+        let name = assign.name.as_str();
+        let (root, parts) = concat_chain(bin);
+        if !is_named(name, root) || !matches!(self.get_variable(name), Some(Value::String(_))) {
+            return Ok(false);
+        }
+        let read = self.receiver_read_first(name, &parts);
+        let mut pieces = String::new();
+        for part in parts {
+            let v = self.eval_expr(part)?;
+            pieces.push_str(&self.value_to_concat_str(&v));
+        }
+        self.edit_receiver_done(name, read, root, |c| {
+            if let Value::String(s) = c {
+                s.push_str(&pieces);
+            }
+            Ok(())
+        })
+    }
+
+    /// The value `X[p]$~ value` writes, and the edit left to run on it.
+    ///
+    /// `d.a$+ v`, `m[1]$++ x y`, `d.t$~ (d.t "x")`: the value edits an element
+    /// of a collection. Computed whole and then written, it cost the element's
+    /// size every time — its place and the value in hand were two owners —
+    /// which is a list kept in a record, the shape of most programs' state
+    /// (ZYVM-036, the same in the VM). So the element is read and the operands
+    /// evaluated, in their order, and the edit is handed back for `put_element`.
+    fn element_value<'a>(&mut self, value: &'a Expr) -> Result<ElementValue<'a>> {
+        let inside = |e: &Expr| match e.unwrap_group() {
+            Expr::Index(_) => true,
+            Expr::DeepIndex(di) => di.path.steps.iter().all(|s| s.range_end.is_none()),
+            Expr::MemberAccess(ma) => !ma.is_module_access,
+            _ => false,
+        };
+        let value = value.unwrap_group();
+        Ok(match value {
+            Expr::CollectionAppend(op) if inside(&op.collection) => {
+                let elem = self.eval_expr(&op.collection)?;
+                let v = self.eval_expr(&op.element)?;
+                (elem, Some(Box::new(move |c: &mut Value| Self::append_in(c, v, op.span))))
+            }
+            Expr::CollectionRemoveAt(op) if inside(&op.collection) => {
+                let elem = self.eval_expr(&op.collection)?;
+                let i = self.eval_expr(&op.index)?;
+                (elem, Some(Box::new(move |c: &mut Value| Self::remove_at_in(c, i, op.span))))
+            }
+            Expr::CollectionInsert(op) if inside(&op.collection) => {
+                let elem = self.eval_expr(&op.collection)?;
+                let i = self.eval_expr(&op.index)?;
+                let v = self.eval_expr(&op.element)?;
+                (elem, Some(Box::new(move |c: &mut Value| Self::insert_in(c, i, v, op.span))))
+            }
+            Expr::CollectionRemoveRange(op) if inside(&op.collection) => {
+                let elem = self.eval_expr(&op.collection)?;
+                let length = Self::remove_range_length(&elem, op.span)?;
+                let (start, end) = self.remove_range_bounds(op, length)?;
+                (elem, Some(Box::new(move |c: &mut Value| Self::remove_range_in(c, start, end, op.span))))
+            }
+            Expr::ConcatBuild(op) if inside(&op.base) => {
+                let elem = self.eval_expr(&op.base)?;
+                match elem {
+                    Value::String(_) => {
+                        let pieces = self.concat_pieces(op.items.iter())?;
+                        (elem, Some(Box::new(move |c: &mut Value| push_text(c, &pieces))))
+                    }
+                    Value::Array(_) => {
+                        let items = op.items.iter().map(|e| self.eval_expr(e)).collect::<Result<Vec<_>>>()?;
+                        (elem, Some(Box::new(move |c: &mut Value| {
+                            if let Value::Array(arr) = c {
+                                zymbol_common::count::make_mut(arr).extend(items);
+                            }
+                            Ok(())
+                        })))
+                    }
+                    other => return Err(RuntimeError::kinded(
+                        "Type",
+                        format!("$++ requires a string or array as base, got {}", other.type_label()),
+                        op.span,
+                    )),
+                }
+            }
+            Expr::Binary(bin) if bin.op == BinaryOp::Concat && inside(concat_chain(bin).0) => {
+                let (root, parts) = concat_chain(bin);
+                let mut elem = self.eval_expr(root)?;
+                if !matches!(elem, Value::String(_)) {
+                    let first = self.eval_expr(parts[0])?;
+                    let text = self.value_to_concat_str(&elem) + &self.value_to_concat_str(&first);
+                    elem = Value::String((text + &self.concat_pieces(parts[1..].iter().copied())?).into());
+                    return Ok((elem, None));
+                }
+                let pieces = self.concat_pieces(parts.into_iter())?;
+                (elem, Some(Box::new(move |c: &mut Value| push_text(c, &pieces))))
+            }
+            _ => (self.eval_expr(value)?, None),
+        })
+    }
+
+    fn concat_pieces<'a>(&mut self, items: impl Iterator<Item = &'a Expr>) -> Result<String> {
+        let mut pieces = String::new();
+        for item in items {
+            let v = self.eval_expr(item)?;
+            pieces.push_str(&self.value_to_concat_str(&v));
+        }
+        Ok(pieces)
+    }
+
+    /// Write what `element_value` gave at `path` of `col`. An edit runs where
+    /// the element lives: its place lets go of it, so the value in hand is its
+    /// only owner, and gets it back whether the edit was done or refused. When
+    /// the place holds something else, or somebody shares the way to it, the
+    /// edit works on a copy and `write` puts it in, as any other value.
+    fn put_element(
+        col: &mut Value,
+        path: &[Value],
+        (mut elem, edit): ElementValue<'_>,
+        write: impl FnOnce(&mut Value, Value) -> Result<()>,
+    ) -> Result<()> {
+        let Some(edit) = edit else { return write(col, elem) };
+        if let Some(place) = crate::collection_ops::place_in(col, path) {
+            let same = match (&*place, &elem) {
+                (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+                (Value::Tuple(a), Value::Tuple(b)) => Rc::ptr_eq(a, b),
+                (Value::NamedTuple(a), Value::NamedTuple(b)) => Rc::ptr_eq(a, b),
+                (Value::String(a), Value::String(b)) => zymbol_common::text::Text::ptr_eq(a, b),
+                _ => false,
+            };
+            if same {
+                *place = Value::Unit;
+                let done = edit(&mut elem);
+                *place = elem;
+                return done;
+            }
+        }
+        edit(&mut elem)?;
+        write(col, elem)
     }
 
     /// `arr$-[i]`, and `d$-["k"]` on a dictionary: removed where it is.
@@ -329,17 +554,19 @@ impl<W: Write> Interpreter<W> {
             Expr::Index(idx) if is_named(name, &idx.array) => {
                 let read = self.receiver_read_first(name, &[&idx.index, &op.value]);
                 let index_val = self.eval_expr(&idx.index)?;
-                let new_value = self.eval_expr(&op.value)?;
+                let new_value = self.element_value(&op.value)?;
                 self.edit_receiver_done(name, read, &idx.array, |c| {
-                    Self::update_in(c, index_val, new_value, op.span)
+                    let path = std::slice::from_ref(&index_val);
+                    Self::put_element(c, path, new_value, |c, v| Self::update_in(c, index_val.clone(), v, op.span))
                 })
             }
             Expr::MemberAccess(ma) if !ma.is_module_access && is_named(name, &ma.object) => {
                 let read = self.receiver_read_first(name, &[&op.value]);
-                let new_value = self.eval_expr(&op.value)?;
+                let new_value = self.element_value(&op.value)?;
                 let key = Value::String(ma.field.clone().into());
                 self.edit_receiver_done(name, read, &ma.object, |c| {
-                    Self::update_in(c, key, new_value, op.span)
+                    let path = std::slice::from_ref(&key);
+                    Self::put_element(c, path, new_value, |c, v| Self::update_in(c, key.clone(), v, op.span))
                 })
             }
             // Left to right, as the general path: the receiver, then the
@@ -354,9 +581,9 @@ impl<W: Write> Interpreter<W> {
                 operands.push(&op.value);
                 let read = self.receiver_read_first(name, &operands);
                 let indices = self.eval_nav_steps(di, op.span)?;
-                let new_value = self.eval_expr(&op.value)?;
+                let new_value = self.element_value(&op.value)?;
                 self.edit_receiver_done(name, read, &di.array, |c| {
-                    Self::deep_update_in(c, &indices, new_value, op.span)
+                    Self::put_element(c, &indices, new_value, |c, v| Self::deep_update_in(c, &indices, v, op.span))
                 })
             }
             _ => Ok(false),
@@ -397,7 +624,7 @@ impl<W: Write> Interpreter<W> {
             let span = op.span;
             return self.edit_receiver_done(name, read, &op.base, |c| match c {
                 Value::String(s) => {
-                    s.edit().push_str(&pieces);
+                    s.push_str(&pieces);
                     Ok(())
                 }
                 Value::Array(arr) => {
@@ -427,6 +654,9 @@ impl<W: Write> Interpreter<W> {
         if matches!(bin.op, BinaryOp::And | BinaryOp::Or) {
             return Ok(false);
         }
+        if bin.op == BinaryOp::Concat && matches!(bin.left.unwrap_group(), Expr::Binary(_)) {
+            return self.assign_concat_chain(assign, bin);
+        }
         if let Expr::Identifier(lhs_ident) = bin.left.unwrap_group() {
             let first_use = (lhs_ident.hot || lhs_ident.pre_hot)
                 && self.get_variable(name).is_none();
@@ -452,7 +682,7 @@ impl<W: Write> Interpreter<W> {
                     // that is already there, when it is one.
                     let piece = self.value_to_concat_str(&rhs_val);
                     if let Some(Value::String(curr)) = self.get_variable_mut(name) {
-                        curr.edit().push_str(&piece);
+                        curr.push_str(&piece);
                         return Ok(true);
                     }
                 } else {
@@ -556,6 +786,7 @@ impl<W: Write> Interpreter<W> {
             (Some(Value::Array(now)), Value::Array(then)) => Rc::ptr_eq(now, then),
             (Some(Value::Tuple(now)), Value::Tuple(then)) => Rc::ptr_eq(now, then),
             (Some(Value::NamedTuple(now)), Value::NamedTuple(then)) => Rc::ptr_eq(now, then),
+            (Some(Value::String(now)), Value::String(then)) if zymbol_common::text::Text::ptr_eq(now, then) => true,
             (Some(now), then) => now == then,
             (None, _) => false,
         }

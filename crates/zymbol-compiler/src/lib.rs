@@ -146,6 +146,66 @@ enum Receiver {
     State(u16),
 }
 
+/// An edit of an element, computed up to the edit itself: what
+/// `compile_element_value` leaves for the write to run.
+#[derive(Default)]
+struct ElementEdit {
+    operands: Vec<Reg>,
+    steps: Vec<Instruction>,
+}
+
+impl ElementEdit {
+    /// `regs`, and what the edit still has to read.
+    fn keeping(&self, regs: &[Reg]) -> Vec<Reg> {
+        [regs, &self.operands].concat()
+    }
+
+    /// The place at `step` of `root` lets go of `elem`, and `elem` is edited.
+    fn emit_before(&self, root: Reg, step: Reg, elem: Reg, deep: bool, ctx: &mut FunctionCtx) {
+        if !self.steps.is_empty() {
+            ctx.emit(Instruction::DetachAt(root, step, elem, deep));
+            for step in &self.steps {
+                ctx.emit(step.clone());
+            }
+        }
+    }
+
+    /// Once written, the register is not another owner of it: left there, the
+    /// next edit of the same element would copy it.
+    fn emit_after(&self, elem: Reg, ctx: &mut FunctionCtx) {
+        if !self.steps.is_empty() {
+            ctx.emit(Instruction::LoadUnit(elem));
+        }
+    }
+}
+
+/// `x$+ a$+ b`, the same way.
+fn append_chain(value: &Expr) -> (&Expr, Vec<&Expr>) {
+    let mut elements: Vec<&Expr> = Vec::new();
+    let mut root = value.unwrap_group();
+    while let Expr::CollectionAppend(ca) = root {
+        elements.push(&ca.element);
+        root = ca.collection.unwrap_group();
+    }
+    elements.reverse();
+    (root, elements)
+}
+
+/// `x a b` is `((x a) b)`: what it starts from, and the parts in their order.
+fn concat_chain(value: &Expr) -> (&Expr, Vec<&Expr>) {
+    let mut parts: Vec<&Expr> = Vec::new();
+    let mut root = value.unwrap_group();
+    while let Expr::Binary(b) = root {
+        if b.op != BinaryOp::Concat {
+            break;
+        }
+        parts.push(&b.right);
+        root = b.left.unwrap_group();
+    }
+    parts.reverse();
+    (root, parts)
+}
+
 /// What `ZYMBOL_POISON_TEMPS` leaves in a temporary whose statement ended.
 const POISON: i64 = 5_333_666_999;
 
@@ -206,6 +266,10 @@ struct FunctionCtx {
     /// second load, and that temporary kept the whole table alive and shared.
     /// The ones the edit does not use are cleared just before it.
     state_temps: Vec<(u16, Reg)>,
+    /// Temporaries holding an element read out of a collection, which may be a
+    /// collection itself: `d.a[1]` leaves `d.a` in one. Same danger, same cure
+    /// — see `let_go_of_operands`.
+    elem_temps: Vec<Reg>,
     /// Postfix-hot variables (x° only): scoped to their loop, reset to Unit when loop ends
     postfix_hot_vars: HashSet<String>,
     /// Source position of every emitted instruction, one entry per instruction.
@@ -245,6 +309,7 @@ impl FunctionCtx {
             pinned: HashSet::new(),
             params: HashSet::new(),
             state_temps: Vec::new(),
+            elem_temps: Vec::new(),
             postfix_hot_vars: HashSet::new(),
             destroyable: HashSet::new(),
             collection_temps: HashSet::new(),
@@ -305,6 +370,22 @@ impl FunctionCtx {
         };
         self.live_temps.push(r);
         Ok(r)
+    }
+
+    /// Where to put what an instruction makes of the collection in `operand`:
+    /// over it, when it is a temporary this same expression took since
+    /// `live_temps` was `mark` long. Nothing else reads it again, and writing
+    /// there is what lets go of the collection without an instruction for it.
+    /// Read what is known of `operand` first: from here on it is the result's.
+    fn dst_over(&mut self, operand: Reg, mark: usize) -> Result<Reg, CompileError> {
+        if !self.live_temps[mark..].contains(&operand) {
+            return self.alloc_temp();
+        }
+        self.state_temps.retain(|&(_, r)| r != operand);
+        self.elem_temps.retain(|&r| r != operand);
+        self.collection_temps.remove(&operand);
+        self.set_reg_type(operand, StaticType::Unknown);
+        Ok(operand)
     }
 
     /// Two temporaries at `r` and `r + 1`, for the instructions that take one
@@ -1395,10 +1476,17 @@ impl Compiler {
         let written = zymbol_semantic::names_written_through_output(stmt);
         let saved = std::mem::replace(&mut ctx.pinned, written);
         let saved_temps = std::mem::take(&mut ctx.state_temps);
+        let saved_elems = std::mem::take(&mut ctx.elem_temps);
         let mark = ctx.live_temps.len();
         let out = self.compile_stmt_inner(stmt, ctx);
+        // After a `<~` nothing runs, and what `?`, `??` and `@` read of their
+        // own was a condition, or is held on purpose while they run.
+        if !matches!(stmt, Statement::Return(_) | Statement::If(_) | Statement::Loop(_) | Statement::Match(_)) {
+            Self::let_go_of_operands((0, 0), Reg::MAX, ctx);
+        }
         ctx.pinned = saved;
         ctx.state_temps = saved_temps;
+        ctx.elem_temps = saved_elems;
         ctx.release_temps(mark);
         out
     }
@@ -1978,6 +2066,39 @@ impl Compiler {
                 }
                 Receiver::Copy => {}
             },
+            // `a = a$+ x$+ y`: all of them onto `a` where it is. Only the first
+            // was, in a copy of its own (GLB-182). `AssertAppend` refuses each
+            // element where its append would, before any is done, so a refusal
+            // leaves `a` as it was.
+            Expr::CollectionAppend(ca) if matches!(ca.collection.unwrap_group(), Expr::CollectionAppend(_)) => {
+                let (root, elements) = append_chain(value);
+                let (reg, slot) = match receiver_of(root) {
+                    Receiver::Own(mirror) => (ctx.get_reg(name)?, mirror),
+                    Receiver::State(g) => (self.compile_expr(root, ctx)?, Some(g)),
+                    Receiver::Copy => (0, None),
+                };
+                if !matches!(receiver_of(root), Receiver::Copy) {
+                    let mut regs = Vec::with_capacity(elements.len());
+                    for element in &elements {
+                        let r = self.compile_concat_parts(&[element], reg, ctx)?[0];
+                        ctx.emit(Instruction::AssertAppend(reg, r));
+                        regs.push(r);
+                    }
+                    if let Receiver::State(g) = receiver_of(root) {
+                        Self::release_state_temps(g, &[&[reg], &regs[..]].concat(), ctx);
+                    }
+                    if let Some(g) = slot {
+                        ctx.emit(Instruction::DetachGlobal(g, reg));
+                    }
+                    for r in regs {
+                        ctx.emit(Instruction::ArrayPush(reg, r));
+                    }
+                    if let Some(g) = slot {
+                        ctx.emit(Instruction::StoreGlobal(g, reg));
+                    }
+                    return Ok(());
+                }
+            }
             Expr::CollectionAppend(ca) => {
                 if let Receiver::State(g) = receiver_of(&ca.collection) {
                     let t = self.compile_expr(&ca.collection, ctx)?;
@@ -1996,16 +2117,7 @@ impl Compiler {
             // (ZYVM-023). The chain is `((s x) y)`: its leftmost leaf is the
             // receiver, and the rest are appended to it one by one.
             Expr::Binary(bin) if bin.op == BinaryOp::Concat => {
-                let mut parts: Vec<&Expr> = Vec::new();
-                let mut root: &Expr = value.unwrap_group();
-                while let Expr::Binary(b) = root {
-                    if b.op != BinaryOp::Concat {
-                        break;
-                    }
-                    parts.push(&b.right);
-                    root = b.left.unwrap_group();
-                }
-                parts.reverse();
+                let (root, parts) = concat_chain(value);
                 match receiver_of(root) {
                     Receiver::Own(mirror) => {
                         let reg = ctx.get_reg(name)?;
@@ -2038,13 +2150,47 @@ impl Compiler {
                     Receiver::Copy => {}
                 }
             }
+            // `s = "{s}x"` is `s = s x` in another spelling (GLB-181).
+            Expr::Literal(lit) => {
+                if let zymbol_common::Literal::InterpolatedString(s) = &lit.value {
+                    let rest = s.strip_prefix('{').and_then(|s| s.strip_prefix(name)).and_then(|s| s.strip_prefix('}'));
+                    let own = own_local && !self.destroyed_locally(name, ctx);
+                    if let (Some(rest), true) = (rest.filter(|r| !r.is_empty()), own || state.is_some()) {
+                        let (reg, slot) = match state {
+                            Some(g) => {
+                                let t = ctx.alloc_temp()?;
+                                ctx.emit(Instruction::LoadGlobal(t, g));
+                                ctx.state_temps.push((g, t));
+                                (t, Some(g))
+                            }
+                            None => (ctx.get_reg(name)?, mirror),
+                        };
+                        let rest = zymbol_common::Literal::InterpolatedString(rest.to_string());
+                        let piece = self.compile_literal(&zymbol_ast::LiteralExpr { value: rest, span: lit.span }, ctx)?;
+                        if let Some(g) = state {
+                            Self::release_state_temps(g, &[reg, piece], ctx);
+                        }
+                        if let Some(g) = slot {
+                            ctx.emit(Instruction::DetachGlobal(g, reg));
+                        }
+                        ctx.emit(Instruction::ConcatStr(reg, reg, piece));
+                        if let Some(g) = slot {
+                            ctx.emit(Instruction::StoreGlobal(g, reg));
+                        }
+                        if state.is_none() {
+                            ctx.set_reg_type(reg, StaticType::String);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             _ => {}
         }
         // Optimise: arr = arr$+ elem → ArrayPush in-place (O(1), no clone).
         // Not when the statement writes `arr` through `<~`: the element is
         // evaluated before the push, and the push would land on what the call
         // wrote back — the receiver read after its operand.
-        if let Expr::CollectionAppend(ca) = value {
+        if let Expr::CollectionAppend(ca) = value.unwrap_group() {
             if let Expr::Identifier(ident) = ca.collection.unwrap_group() {
                 if ident.name == name && !ctx.pinned.contains(name) {
                     // Hot/pre_hot RHS self-ref (arr = arr°$+ i  or  arr = °arr$+ i):
@@ -2136,8 +2282,15 @@ impl Compiler {
             // value, and writing over its producer would change the name.
             let src_is_temp = !ctx.register_map.values().any(|&r| r == src);
             let retargeted = retarget && src_is_temp
-                && ctx.instructions.last_mut().is_some_and(|ins| retarget_dst(ins, src, dst));
-            if !retargeted {
+                && ctx.instructions.last_mut().is_some_and(|ins| !reads_what_it_writes(ins) && retarget_dst(ins, src, dst));
+            if retarget && src_is_temp {
+                ctx.elem_temps.retain(|&r| r != src);
+            }
+            if retarget && src_is_temp && !retargeted {
+                // Written over the collection it was read from: sent straight
+                // to `dst`, the collection would stay behind in `src`.
+                ctx.emit(Instruction::MoveReg(dst, src));
+            } else if !retargeted {
                 ctx.emit(Instruction::CopyReg(dst, src));
             }
         }
@@ -2766,6 +2919,57 @@ impl Compiler {
         expr: &Expr,
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
+        let before = (ctx.state_temps.len(), ctx.elem_temps.len());
+        let r = self.compile_expr_inner(expr, ctx)?;
+        match expr {
+            // The name or the parentheses are the value itself.
+            Expr::Identifier(_) | Expr::Literal(_) | Expr::Group(_) => {}
+            // `dst_over` let go of the collection; what is left is an address.
+            Expr::Unary(_) | Expr::Index(_) | Expr::DeepIndex(_) | Expr::MemberAccess(_)
+            | Expr::CollectionLength(_) | Expr::CollectionSlice(_) => Self::forget_operands(before, r, ctx),
+            Expr::Binary(bin) if !matches!(bin.op, BinaryOp::Eq | BinaryOp::Neq) => {
+                Self::forget_operands(before, r, ctx)
+            }
+            _ => Self::let_go_of_operands(before, r, ctx),
+        }
+        Ok(r)
+    }
+
+    /// The module state and the elements read since the two lists were `from`
+    /// long were operands of what has just been computed into `result`, and
+    /// are not read again. A register that kept one was one more owner of the
+    /// collection: `y = pila[1]`, `push(pila[-1])` or `d.a[1]` left it there,
+    /// and the next edit of `pila` or `d.a` — here, or in the function called —
+    /// copied all of it, every time (ZYVM-038).
+    fn let_go_of_operands(from: (usize, usize), result: Reg, ctx: &mut FunctionCtx) {
+        let state = ctx.state_temps[from.0..].iter().map(|&(_, r)| r);
+        let held: Vec<Reg> = state.chain(ctx.elem_temps[from.1..].iter().copied()).collect();
+        Self::forget_operands(from, result, ctx);
+        for reg in held {
+            if reg != result {
+                ctx.emit(Instruction::LoadUnit(reg));
+            }
+        }
+    }
+
+    /// The same for operands that were numbers, booleans or text, or the
+    /// operator refused them: there is no collection to let go of, and no loop
+    /// pays for an instruction that does.
+    fn forget_operands(from: (usize, usize), result: Reg, ctx: &mut FunctionCtx) {
+        let state: Vec<_> = ctx.state_temps.drain(from.0..).filter(|&(_, r)| r == result).collect();
+        ctx.state_temps.extend(state);
+        let had = ctx.elem_temps[from.1..].contains(&result);
+        ctx.elem_temps.truncate(from.1);
+        if had {
+            ctx.elem_temps.push(result);
+        }
+    }
+
+    fn compile_expr_inner(
+        &mut self,
+        expr: &Expr,
+        ctx: &mut FunctionCtx,
+    ) -> Result<Reg, CompileError> {
         match expr {
             // Grouping parens are transparent
             Expr::Group(group) => self.compile_expr(&group.expr, ctx),
@@ -3147,6 +3351,7 @@ impl Compiler {
     fn compile_nav_path(
         &mut self,
         r_base: Reg,
+        mark: usize,
         path: &zymbol_ast::NavPath,
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
@@ -3154,8 +3359,9 @@ impl Compiler {
         for step in &path.steps {
             let r_idx = self.compile_expr(&step.index, ctx)?;
             ctx.emit(Instruction::NavStepCheck(current, r_idx));
-            let dst = ctx.alloc_temp()?;
+            let dst = ctx.dst_over(current, mark)?;
             ctx.emit(Instruction::ArrayGet(dst, current, r_idx));
+            ctx.elem_temps.push(dst);
             current = dst;
         }
         Ok(current)
@@ -3182,6 +3388,7 @@ impl Compiler {
                     let r_idx = self.compile_expr(&step.index, ctx)?;
                     let dst = ctx.alloc_temp()?;
                     ctx.emit(Instruction::ArrayGet(dst, current, r_idx));
+                    ctx.elem_temps.push(dst);
                     current = dst;
                 }
                 ctx.emit(Instruction::ArrayPush(r_collect, current));
@@ -3194,6 +3401,7 @@ impl Compiler {
                     let r_idx = self.compile_expr(&step.index, ctx)?;
                     let dst = ctx.alloc_temp()?;
                     ctx.emit(Instruction::ArrayGet(dst, r_mid, r_idx));
+                    ctx.elem_temps.push(dst);
                     r_mid = dst;
                 }
 
@@ -3238,6 +3446,7 @@ impl Compiler {
                 // Get element at loop counter r_i
                 let r_elem = ctx.alloc_temp()?;
                 ctx.emit(Instruction::ArrayGet(r_elem, r_mid, r_i));
+                ctx.elem_temps.push(r_elem);
 
                 // Recurse: apply remaining steps steps[k+1..] to r_elem
                 self.compile_nav_path_collect(r_elem, &steps[k + 1..], r_collect, ctx)?;
@@ -3257,8 +3466,9 @@ impl Compiler {
         di: &DeepIndexExpr,
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
+        let mark = ctx.live_temps.len();
         let r_arr = self.compile_expr(&di.array, ctx)?;
-        self.compile_nav_path(r_arr, &di.path, ctx)
+        self.compile_nav_path(r_arr, mark, &di.path, ctx)
     }
 
     fn compile_flat_extract(
@@ -3373,14 +3583,19 @@ impl Compiler {
         // compiling it again: twice compiled is twice run, and `(f() + 0.5) + 1`
         // called `f` twice (BUG-VMJS-005).
         let mut left_done: Option<Reg> = None;
+        let mark = ctx.live_temps.len();
         if let (true, Expr::Literal(lit)) = (imm_op, bin.right.unwrap_group()) {
             if let Literal::Int(imm) = lit.value {
                 if (i32::MIN as i64..=i32::MAX as i64).contains(&imm) {
                     let imm = imm as i32;
+                    let mark = ctx.live_temps.len();
                     let r_l = self.compile_expr(&bin.left, ctx)?;
                     let ty_l = ctx.get_reg_type(r_l);
                     if ty_l != StaticType::Float && ty_l != StaticType::String {
-                        let dst = ctx.alloc_temp()?;
+                        let dst = match bin.op {
+                            BinaryOp::Eq | BinaryOp::Neq => ctx.dst_over(r_l, mark)?,
+                            _ => ctx.alloc_temp()?,
+                        };
                         let opt_instr: Option<Instruction> = match bin.op {
                             BinaryOp::Add => { ctx.set_reg_type(dst, StaticType::Int); Some(Instruction::AddIntImm(dst, r_l, imm)) }
                             BinaryOp::Sub => { ctx.set_reg_type(dst, StaticType::Int); Some(Instruction::SubIntImm(dst, r_l, imm)) }
@@ -3446,10 +3661,14 @@ impl Compiler {
             self.compile_expr(&bin.left, ctx)?
         };
         let r_r = self.compile_expr(&bin.right, ctx)?;
-        let dst = ctx.alloc_temp()?;
 
         let ty_l = ctx.get_reg_type(r_l);
         let ty_r = ctx.get_reg_type(r_r);
+        let dst = match bin.op {
+            // Of two collections the longer may be read no further than its length.
+            BinaryOp::Eq | BinaryOp::Neq if r_l != r_r => ctx.dst_over(r_l, mark)?,
+            _ => ctx.alloc_temp()?,
+        };
         let is_float = ty_l == StaticType::Float || ty_r == StaticType::Float;
 
         let instr = match bin.op {
@@ -4009,10 +4228,12 @@ impl Compiler {
         idx: &zymbol_ast::IndexExpr,
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
+        let mark = ctx.live_temps.len();
         let r_arr = self.compile_expr(&idx.array, ctx)?;
         let r_idx = self.compile_expr(&idx.index, ctx)?;
-        let dst = ctx.alloc_temp()?;
+        let dst = ctx.dst_over(r_arr, mark)?;
         ctx.emit(Instruction::ArrayGet(dst, r_arr, r_idx));
+        ctx.elem_temps.push(dst);
         Ok(dst)
     }
 
@@ -4040,6 +4261,7 @@ impl Compiler {
                 let field_idx = self.intern_string(&ma.field);
                 let dst = ctx.alloc_temp()?;
                 ctx.emit(Instruction::NamedTupleGet(dst, r_obj, field_idx));
+                ctx.elem_temps.push(dst);
                 return Ok(dst);
             }
             let key = format!("{}.{}", obj.name, ma.field);
@@ -4065,10 +4287,12 @@ impl Compiler {
                     obj.name.clone(), ma.field.clone(), shown));
             }
         }
+        let mark = ctx.live_temps.len();
         let r_obj = self.compile_expr(&ma.object, ctx)?;
         let field_idx = self.intern_string(&ma.field);
-        let dst = ctx.alloc_temp()?;
+        let dst = ctx.dst_over(r_obj, mark)?;
         ctx.emit(Instruction::NamedTupleGet(dst, r_obj, field_idx));
+        ctx.elem_temps.push(dst);
         Ok(dst)
     }
 
@@ -4528,9 +4752,11 @@ impl Compiler {
             ctx.set_reg_type(dst, StaticType::Int);
             return Ok(dst);
         }
+        let mark = ctx.live_temps.len();
         let r = self.compile_expr(&cl.collection, ctx)?;
-        let dst = ctx.alloc_temp()?;
-        if ctx.get_reg_type(r) == StaticType::String {
+        let ty = ctx.get_reg_type(r);
+        let dst = ctx.dst_over(r, mark)?;
+        if ty == StaticType::String {
             ctx.emit(Instruction::StrLen(dst, r));
         } else {
             ctx.emit(Instruction::ArrayLen(dst, r));
@@ -4571,10 +4797,11 @@ impl Compiler {
         cc: &zymbol_ast::CollectionContainsExpr,
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
+        let mark = ctx.live_temps.len();
         let r_coll = self.compile_expr(&cc.collection, ctx)?;
         let r_elem = self.compile_expr(&cc.element, ctx)?;
         let ty_coll = ctx.get_reg_type(r_coll);
-        let dst = ctx.alloc_temp()?;
+        let dst = ctx.dst_over(r_coll, mark)?;
         if ty_coll == StaticType::String {
             ctx.emit(Instruction::StrContains(dst, r_coll, r_elem));
         } else {
@@ -4645,8 +4872,6 @@ impl Compiler {
         Ok(r_cmp)
     }
 
-    /// Clear the temporaries this statement loaded module state `g` into, except
-    /// the ones the edit about to run reads. See `FunctionCtx::state_temps`.
     /// The operands appended to a text by `s = s x y`, every one of them
     /// evaluated before the first append writes `recv`: left to right, `y` sees
     /// the `s` the statement started with. An operand that IS the receiver's
@@ -4672,6 +4897,8 @@ impl Compiler {
         Ok(regs)
     }
 
+    /// Clear the temporaries this statement loaded module state `g` into, except
+    /// the ones the edit about to run reads. See `FunctionCtx::state_temps`.
     fn release_state_temps(g: u16, keep: &[Reg], ctx: &mut FunctionCtx) {
         let stale: Vec<Reg> = ctx.state_temps.iter()
             .filter(|&&(slot, reg)| slot == g && !keep.contains(&reg))
@@ -4690,6 +4917,97 @@ impl Compiler {
         // A bare `$~` expression is the functional update: it derives a new
         // collection and a tuple is a legal target.
         self.compile_collection_update_as(cu, None, Receiver::Copy, ctx)
+    }
+
+    /// The value `X[p]$~ value` writes, and the edit left to run on it.
+    ///
+    /// `d.a$+ v`, `m[1]$++ x y`, `d.t$~ (d.t "x")`: the value edits an element
+    /// of a collection. Computed whole and then written, it cost the element's
+    /// size every time — the place and the register were two owners — which is
+    /// a list kept in a record, the shape of most programs' state (ZYVM-036).
+    /// So the element is read and its operands computed, in their order, and
+    /// the edit itself is handed back: it runs once the place has let go of the
+    /// element (`DetachAt`), right before the write. Nothing here has to know
+    /// that the element edited is the one written: `DetachAt` looks.
+    fn compile_element_value(
+        &mut self,
+        value: &Expr,
+        receiver: Receiver,
+        ctx: &mut FunctionCtx,
+    ) -> Result<(Reg, ElementEdit), CompileError> {
+        let inside = |e: &Expr| match e.unwrap_group() {
+            Expr::Index(_) => true,
+            Expr::DeepIndex(di) => di.path.steps.iter().all(|s| s.range_end.is_none()),
+            Expr::MemberAccess(ma) => !ma.is_module_access,
+            _ => false,
+        };
+        let mut edit = ElementEdit::default();
+        let value = value.unwrap_group();
+        if matches!(receiver, Receiver::Copy) {
+            return Ok((self.compile_expr(value, ctx)?, edit));
+        }
+        let elem = match value {
+            Expr::CollectionAppend(ca) if inside(&ca.collection) => {
+                let elem = self.compile_element(&ca.collection, ctx)?;
+                let r = self.compile_expr(&ca.element, ctx)?;
+                edit.operands.push(r);
+                edit.steps.push(Instruction::ArrayPush(elem, r));
+                elem
+            }
+            Expr::ConcatBuild(cb) if inside(&cb.base) => {
+                let elem = self.compile_element(&cb.base, ctx)?;
+                for item in &cb.items {
+                    edit.operands.push(self.compile_expr(item, ctx)?);
+                }
+                edit.steps.push(Instruction::ConcatBuild(elem, elem, edit.operands.clone()));
+                elem
+            }
+            Expr::CollectionRemoveAt(ra) if inside(&ra.collection) => {
+                let elem = self.compile_element(&ra.collection, ctx)?;
+                let r = self.compile_expr(&ra.index, ctx)?;
+                edit.operands.push(r);
+                edit.steps.push(Instruction::ArrayRemove(elem, r));
+                elem
+            }
+            Expr::CollectionInsert(ci) if inside(&ci.collection) => {
+                let elem = self.compile_element(&ci.collection, ctx)?;
+                let r_idx = self.compile_expr(&ci.index, ctx)?;
+                let r = self.compile_expr(&ci.element, ctx)?;
+                edit.operands.extend([r_idx, r]);
+                edit.steps.push(Instruction::ArrayInsert(elem, r_idx, r));
+                elem
+            }
+            Expr::CollectionRemoveRange(cr) if inside(&cr.collection) => {
+                let elem = self.compile_element(&cr.collection, ctx)?;
+                let r_lo = self.compile_remove_range_bounds(cr, elem, ctx)?;
+                edit.operands.extend([r_lo, r_lo + 1]);
+                edit.steps.push(Self::remove_range_instruction(cr, elem, r_lo));
+                elem
+            }
+            Expr::Binary(bin) if bin.op == BinaryOp::Concat => {
+                let (root, parts) = concat_chain(value);
+                if !inside(root) {
+                    return Ok((self.compile_expr(value, ctx)?, edit));
+                }
+                let elem = self.compile_element(root, ctx)?;
+                edit.operands = self.compile_concat_parts(&parts, elem, ctx)?;
+                edit.steps.extend(edit.operands.iter().map(|&r| Instruction::ConcatStr(elem, elem, r)));
+                elem
+            }
+            _ => return Ok((self.compile_expr(value, ctx)?, edit)),
+        };
+        Ok((elem, edit))
+    }
+
+    /// An element of a collection, in a register that is no name's.
+    fn compile_element(&mut self, e: &Expr, ctx: &mut FunctionCtx) -> Result<Reg, CompileError> {
+        let r = self.compile_expr(e, ctx)?;
+        if !ctx.register_map.values().any(|&named| named == r) {
+            return Ok(r);
+        }
+        let t = ctx.alloc_temp()?;
+        ctx.emit(Instruction::CopyReg(t, r));
+        Ok(t)
     }
 
     /// `compile_collection_update`, told whether the source form was the
@@ -4749,12 +5067,14 @@ impl Compiler {
                 // Same evaluation order as the tree-walker: collection, index, value
                 let r_arr = self.compile_expr(&idx_expr.array, ctx)?;
                 let r_idx = self.compile_expr(&idx_expr.index, ctx)?;
-                let r_val = self.compile_expr(&cu.value, ctx)?;
+                let (r_val, edit) = self.compile_element_value(&cu.value, receiver, ctx)?;
                 if let Receiver::State(g) = receiver {
-                    Self::release_state_temps(g, &[r_arr, r_idx, r_val], ctx);
+                    Self::release_state_temps(g, &edit.keeping(&[r_arr, r_idx, r_val]), ctx);
                 }
                 let dst = land(ctx, r_arr)?;
+                edit.emit_before(dst, r_idx, r_val, false, ctx);
                 ctx.emit(set_one(dst, r_idx, r_val));
+                edit.emit_after(r_val, ctx);
                 Ok(dst)
             }
             // Deep: arr[i>j>…]$~ val
@@ -4776,12 +5096,14 @@ impl Compiler {
                     let r_i = self.compile_expr(&step.index, ctx)?;
                     ctx.emit(Instruction::ArrayPush(r_path, r_i));
                 }
-                let r_val = self.compile_expr(&cu.value, ctx)?;
+                let (r_val, edit) = self.compile_element_value(&cu.value, receiver, ctx)?;
                 if let Receiver::State(g) = receiver {
-                    Self::release_state_temps(g, &[r_root, r_path, r_val], ctx);
+                    Self::release_state_temps(g, &edit.keeping(&[r_root, r_path, r_val]), ctx);
                 }
                 let dst = land(ctx, r_root)?;
+                edit.emit_before(dst, r_path, r_val, true, ctx);
                 ctx.emit(deep_set(dst, r_path, r_val));
+                edit.emit_after(r_val, ctx);
                 Ok(dst)
             }
             // By name: d.k$~ val — the same access as d["k"]$~ val, so it
@@ -4793,12 +5115,14 @@ impl Compiler {
                 let r_key = ctx.alloc_temp()?;
                 let key_idx = self.intern_string(&ma.field);
                 ctx.emit(Instruction::LoadStr(r_key, key_idx));
-                let r_val = self.compile_expr(&cu.value, ctx)?;
+                let (r_val, edit) = self.compile_element_value(&cu.value, receiver, ctx)?;
                 if let Receiver::State(g) = receiver {
-                    Self::release_state_temps(g, &[r_obj, r_key, r_val], ctx);
+                    Self::release_state_temps(g, &edit.keeping(&[r_obj, r_key, r_val]), ctx);
                 }
                 let dst = land(ctx, r_obj)?;
+                edit.emit_before(dst, r_key, r_val, false, ctx);
                 ctx.emit(set_one(dst, r_key, r_val));
+                edit.emit_after(r_val, ctx);
                 Ok(dst)
             }
             _ => Err(CompileError::Unsupported("collection update on non-index expr".into())),
@@ -4810,6 +5134,7 @@ impl Compiler {
         cs: &zymbol_ast::CollectionSliceExpr,
         ctx: &mut FunctionCtx,
     ) -> Result<Reg, CompileError> {
+        let mark = ctx.live_temps.len();
         let r_coll = self.compile_expr(&cs.collection, ctx)?;
         // Pre-allocate both bounds consecutively BEFORE any compile_expr calls, so
         // r_hi == r_lo + 1 is always guaranteed (VM reads lo_reg and lo_reg+1).
@@ -4837,8 +5162,8 @@ impl Compiler {
                 ctx.emit(Instruction::ArrayLen(r_hi, r_coll));
             }
         }
-        let dst = ctx.alloc_temp()?;
         let coll_ty = ctx.get_reg_type(r_coll);
+        let dst = ctx.dst_over(r_coll, mark)?;
         if coll_ty == StaticType::String {
             ctx.emit(if cs.count_based { Instruction::StrSliceCount(dst, r_coll, r_lo) }
                      else { Instruction::StrSlice(dst, r_coll, r_lo) });
@@ -6478,6 +6803,15 @@ fn ends_in_one_instruction(e: &Expr) -> bool {
     }
 }
 
+/// Whether `ins` puts what it reads out of a collection over the collection,
+/// as `FunctionCtx::dst_over` has it.
+fn reads_what_it_writes(ins: &Instruction) -> bool {
+    use Instruction as I;
+    matches!(ins, I::ArrayGet(d, a, _) | I::NamedTupleGet(d, a, _) | I::ArrayLen(d, a) | I::StrLen(d, a)
+        | I::ArraySlice(d, a, _) | I::ArraySliceCount(d, a, _) | I::StrSlice(d, a, _) | I::StrSliceCount(d, a, _)
+        | I::CmpEq(d, a, _) | I::CmpNe(d, a, _) | I::CmpEqImm(d, a, _) | I::CmpNeImm(d, a, _) if d == a)
+}
+
 /// Make `ins` write `to` where it writes `from`, if it is one of the
 /// instructions that read every operand before writing their destination —
 /// which each of these arms of the VM does (`wreg!` last). Anything else is
@@ -6559,7 +6893,7 @@ fn max_reg_used(instructions: &[Instruction]) -> Option<u16> {
             Instruction::ArrayGet(d, a, i) | Instruction::ArraySet(d, a, i)
             | Instruction::DeepSet(d, a, i) => { upd(*d); upd(*a); upd(*i); }
             Instruction::DeepSetInPlace(d, a, i, _) => { upd(*d); upd(*a); upd(*i); }
-            Instruction::SetOne(d, a, i) | Instruction::SetOneInPlace(d, a, i, _) => { upd(*d); upd(*a); upd(*i); }
+            Instruction::SetOne(d, a, i) | Instruction::SetOneInPlace(d, a, i, _) | Instruction::DetachAt(d, a, i, _) => { upd(*d); upd(*a); upd(*i); }
             Instruction::AssertMutable(r, _) => { upd(*r); }
             Instruction::IterPairs(d, s) => { upd(*d); upd(*s); }
             Instruction::DestructureRest(d, s, _, _) => { upd(*d); upd(*s); }
@@ -6589,6 +6923,7 @@ fn max_reg_used(instructions: &[Instruction]) -> Option<u16> {
             Instruction::StrSplit(d, s, p) | Instruction::StrContains(d, s, p)
             | Instruction::StrSlice(d, s, p) | Instruction::StrFindPos(d, s, p)
             | Instruction::ConcatStr(d, s, p) | Instruction::StrCharNext(d, s, p) => { upd(*d); upd(*s); upd(*p); }
+            Instruction::AssertAppend(d, e) => { upd(*d); upd(*e); }
             Instruction::ConcatBuild(d, b, items) => { upd(*d); upd(*b); for &i in items { upd(i); } }
             Instruction::StrInsert(d, s, p, t) | Instruction::StrRemove(d, s, p, t)
             | Instruction::StrReplace(d, s, p, t) => { upd(*d); upd(*s); upd(*p); upd(*t); }

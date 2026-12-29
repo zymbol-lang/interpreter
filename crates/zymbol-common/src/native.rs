@@ -45,17 +45,44 @@ pub fn hard<T>(message: impl Into<String>) -> Result<T, Hard> {
 }
 
 /// The bytes a text of bytes holds, or the first Char that is none.
+///
+/// Neither this nor [`text_of`] asks each byte which kind it is: on data with
+/// no pattern — a picture, an archive — the processor guesses that wrong half
+/// the time, and the two were most of what serving such a file cost.
 pub fn bytes_of(text: &str) -> Result<Vec<u8>, char> {
-    let mut bytes = Vec::with_capacity(text.len());
-    for c in text.chars() {
-        bytes.push(u8::try_from(c).map_err(|_| c)?);
+    let raw = text.as_bytes();
+    // U+00FF is C3 BF: a byte from C4 on starts a Char past it.
+    if raw.iter().fold(0u8, |most, &b| most.max(b)) >= 0xC4 {
+        return Err(text.chars().find(|&c| c as u32 > 0xFF).expect("a lead byte past C3"));
     }
-    Ok(bytes)
+    let mut out = vec![0u8; raw.len()];
+    let (mut at, mut before) = (0, 0u8);
+    for &b in raw {
+        // Every byte is written, and the one that ends a Char is kept.
+        out[at] = if b & 0xC0 == 0x80 { (before << 6) | (b & 0x3F) } else { b };
+        at += (b < 0xC0) as usize;
+        before = b;
+    }
+    out.truncate(at);
+    Ok(out)
 }
 
 /// Bytes as a program holds them: one Char 0x00–0xFF each.
 pub fn text_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| char::from(b)).collect()
+    let high = bytes.iter().filter(|&&b| b >= 0x80).count();
+    // One over: the second byte is written always, and kept from 0x80 on.
+    let mut out = vec![0u8; bytes.len() + high + 1];
+    let mut at = 0;
+    for &b in bytes {
+        let two = b >> 7;
+        out[at] = if two == 1 { 0xC0 | (b >> 6) } else { b };
+        out[at + 1] = 0x80 | (b & 0x3F);
+        at += 1 + two as usize;
+    }
+    out.truncate(at);
+    debug_assert!(std::str::from_utf8(&out).is_ok());
+    // SAFETY: what is kept for each byte is the UTF-8 of the Char of its code.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// `f` once this process exits, by any way but a signal. On Windows, by

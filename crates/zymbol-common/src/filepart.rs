@@ -139,9 +139,7 @@ pub fn text_of_bytes(bytes: Vec<u8>) -> Result<String, String> {
         return Ok(String::from_utf8(bytes).expect("ASCII is UTF-8"));
     }
     crate::memory::admit(bytes.len() + high)?;
-    let mut text = String::with_capacity(bytes.len() + high);
-    text.extend(bytes.iter().map(|&b| char::from(b)));
-    Ok(text)
+    Ok(crate::native::text_of(&bytes))
 }
 
 #[cfg(test)]
@@ -209,5 +207,11 @@ mod tests {
     fn bytes_become_one_char_each() {
         assert_eq!(text_of_bytes(b"abc".to_vec()), Ok("abc".into()));
         assert_eq!(text_of_bytes(vec![0x41, 0xFF]), Ok("A\u{FF}".into()));
+        let every: Vec<u8> = (0..=255).chain((0..=255).rev()).collect();
+        let text = text_of_bytes(every.clone()).unwrap();
+        assert_eq!(text, every.iter().map(|&b| char::from(b)).collect::<String>());
+        assert_eq!(crate::native::bytes_of(&text), Ok(every));
+        assert_eq!(crate::native::bytes_of(""), Ok(vec![]));
+        assert_eq!(crate::native::bytes_of("aÿĀ€"), Err('Ā'));
     }
 }

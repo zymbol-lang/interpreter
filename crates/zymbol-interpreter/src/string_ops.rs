@@ -150,7 +150,7 @@ impl<W: Write> Interpreter<W> {
                 for item in &op.items {
                     let v = self.eval_expr(item)?;
                     let part = self.value_to_concat_str(&v);
-                    s.edit().push_str(&part);
+                    s.push_str(&part);
                 }
                 Ok(Value::String(s))
             }

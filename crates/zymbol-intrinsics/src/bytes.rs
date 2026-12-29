@@ -8,15 +8,7 @@
 //! trip returns the bytes it was given. ZyBF settled the same question for its
 //! tape the same way (GAP-BF-001, GLB-109).
 
-/// Each byte as the character of that code.
-pub fn text_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| char::from(b)).collect()
-}
-
-/// Each character as one byte, or the first that is no byte.
-pub fn bytes_of(text: &str) -> Result<Vec<u8>, char> {
-    text.chars().map(|c| u8::try_from(c).map_err(|_| c)).collect()
-}
+pub use zymbol_common::native::{bytes_of, text_of};
 
 /// What `io::write_bytes` says about a character that is no byte. "out of
 /// range" makes it a `##Range` (`zymbol_common::errkind`), as `|n|` is for

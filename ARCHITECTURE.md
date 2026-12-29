@@ -254,8 +254,8 @@ struct Interpreter {
 ### Register VM Execution
 
 #### `zymbol-bytecode`
-Instruction set definition: 174 instruction variants (counted 2026-11-23: `ReadKeyMods`, D-14,
-and `ShowCursor`, D-16, are the last before `Halt`); the table names the
+Instruction set definition: 177 instruction variants (counted 2026-12-29: `DetachAt`, which
+makes a place let go of the element about to be edited, and `AssertAppend` are the last before `Halt`); the table names the
 ones a reader meets first.
 
 | Category | Instructions |

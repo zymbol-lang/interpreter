@@ -15,3 +15,6 @@ time = { version = "0.3", default-features = false, features = ["std", "local-of
 # `std/text`'s graphemes (D-19): UAX #29, the same crate `std/term` already measures
 # with, so the clusters it cuts and the widths it reports are of one Unicode version.
 unicode-segmentation.workspace = true
+# One conversion between bytes and the text that holds them, for `std/io`, `std/web`
+# and `std/proc` alike.
+zymbol-common.workspace = true

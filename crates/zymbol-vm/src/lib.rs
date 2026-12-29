@@ -446,8 +446,7 @@ impl Value {
     fn refined_type_symbol(&self) -> &'static str {
         match self {
             Value::Array(items) => {
-                let bases: Vec<&'static str> = items.iter().map(Value::tw_type_name).collect();
-                zymbol_common::typesym::array_symbol(bases.into_iter())
+                zymbol_common::typesym::array_symbol(items.iter().map(Value::tw_type_name))
             }
             other => other.tw_type_name(),
         }
@@ -460,7 +459,7 @@ impl Value {
         let count = match self {
             Value::Int(n) => n.to_string().len() as i64,
             Value::Float(fl) => num::float_text(*fl).len() as i64,
-            Value::String(s) => s.as_ref().chars().count() as i64,
+            Value::String(s) => s.char_len() as i64,
             Value::Char(_) | Value::Bool(_) => 1,
             Value::Array(a) => a.as_ref().len() as i64,
             Value::Tuple(t) => t.as_ref().len() as i64,
@@ -1561,6 +1560,12 @@ pub struct VM<W: Write> {
     /// `DetachGlobal`, cleared by the `StoreGlobal` that follows the edit; if
     /// the edit fails instead, the value goes back to the slot (ZYVM-003).
     detached_global: Option<(u16, usize)>,
+    /// An element taken out of its collection for an edit in place: the
+    /// register of the collection, the path to the element, and the register
+    /// that holds it meanwhile. Set by `DetachAt`, cleared by the write that
+    /// puts the edited element back; if the edit fails instead, the element
+    /// goes back untouched (ZYVM-036).
+    detached_at: Option<(usize, Rc<Items<Value>>, usize)>,
     /// Absolute value-stack slots of function locals ended with `\` that have
     /// not been assigned since (ZYVM-005). Empty unless a program destroys one.
     destroyed_slots: std::collections::HashSet<usize>,
@@ -1620,6 +1625,7 @@ impl<W: Write> VM<W> {
             global_vars: Vec::new(),
             destroyed_globals: std::collections::HashMap::new(),
             detached_global: None,
+            detached_at: None,
             destroyed_slots: std::collections::HashSet::new(),
             cli_args: Vec::new(),
             subscript_runner: None,
@@ -1919,6 +1925,14 @@ impl<W: Write> VM<W> {
                 // An edit of module state that failed: the value it was
                 // editing goes back to its slot, untouched — the edit
                 // instructions validate before they write.
+                // The element first: its collection may be what the slot below
+                // gets back.
+                if let Some((root, path, abs)) = self.detached_at.take() {
+                    let v = self.value_stack[abs].clone();
+                    if let Some(place) = place_in(&mut self.value_stack[root], &path) {
+                        *place = v;
+                    }
+                }
                 if let Some((g, abs)) = self.detached_global.take() {
                     // A clone, not a move: the register may be a script
                     // variable's own, whose mirror slot was detached, and it
@@ -2335,9 +2349,8 @@ impl<W: Write> VM<W> {
 
                 // ── String ops ──────────────────────────────────────────────
                 &Instruction::ConcatStr(dst, a, b) => {
-                    // In-place buffer reuse: only valid when dst == a, so the left
-                    // register is overwritten anyway. try_into_string reuses the heap
-                    // buffer when Rc::strong_count == 1, avoiding O(N) allocs in loops.
+                    // Onto the left text where it is: only when dst == a, so the
+                    // left register is overwritten anyway.
                     let can_reuse = dst == a && a != b;
                     let result = if can_reuse {
                         let left = std::mem::replace(
@@ -2345,32 +2358,16 @@ impl<W: Write> VM<W> {
                             Value::Unit,
                         );
                         match (left, unsafe { self.value_stack.get_unchecked(base + b as usize) }) {
-                            (Value::String(l), Value::String(r)) => {
-                                let r_str = r.as_str().to_string();
-                                let mut s = l.try_into_string();
-                                s.push_str(&r_str);
-                                s
-                            }
-                            // A character too, or a byte loop that builds a
-                            // buffer — `b = b 0x80` — copied the whole text on
-                            // every append through the arm below (ZYVM-034).
-                            (Value::String(l), Value::Char(c)) => {
-                                let c = *c;
-                                let mut s = l.try_into_string();
-                                s.push(c);
-                                s
-                            }
-                            (Value::String(l), Value::Int(n)) => {
-                                let n = *n;
-                                let mut s = l.try_into_string();
-                                push_numeral_int(&mut s, n, self.numeral_mode);
-                                s
-                            }
-                            (Value::String(l), Value::Float(f)) => {
-                                let f = *f;
-                                let mut s = l.try_into_string();
-                                push_numeral_float(&mut s, f, self.numeral_mode);
-                                s
+                            // Whatever the right side is: a kind left out copied
+                            // the whole text on every append (ZYVM-034).
+                            (Value::String(mut l), r) => {
+                                match r {
+                                    Value::String(r) => l.push_str(r.as_str()),
+                                    Value::Char(c) => l.push_str(c.encode_utf8(&mut [0u8; 4])),
+                                    r => l.push_str(&self.numeral_repr(r)),
+                                }
+                                wreg!(dst, Value::String(l));
+                                continue;
                             }
                             (l, r) => {
                                 let ls = self.numeral_repr(&l);
@@ -2429,6 +2426,21 @@ impl<W: Write> VM<W> {
                         let items: Vec<Value> = item_regs.iter().map(|&ir| rreg!(ir).clone()).collect();
                         if let Value::Array(arr) = &mut self.value_stack[base + dst as usize] {
                             zymbol_common::count::make_mut(arr).extend(items);
+                        }
+                        continue;
+                    }
+                    // A text too: `s$++ x` and `s = s$++ x` copied the whole text
+                    // on every append, where `s = s x` did not (ZYVM-037).
+                    if dst == base_reg && matches!(rreg!(base_reg), Value::String(_)) {
+                        let mut piece = String::new();
+                        for &ir in item_regs {
+                            match rreg!(ir) {
+                                Value::String(s) => piece.push_str(s.as_str()),
+                                v => piece.push_str(&self.numeral_repr(v)),
+                            }
+                        }
+                        if let Value::String(s) = &mut self.value_stack[base + dst as usize] {
+                            s.push_str(&piece);
                         }
                         continue;
                     }
@@ -2863,44 +2875,19 @@ impl<W: Write> VM<W> {
                 }
                 &Instruction::ArrayPush(arr_reg, val_reg) => {
                     let val = unsafe { self.value_stack.get_unchecked(base + val_reg as usize).clone() };
-                    match unsafe { self.value_stack.get_unchecked_mut(base + arr_reg as usize) } {
-                        Value::Array(rc_arr) => zymbol_common::count::make_mut(rc_arr).push(val),
-                        Value::Tuple(rc_tup) => zymbol_common::count::make_mut(rc_tup).push(val),
-                        Value::String(s) => {
-                            // $+ on string: d $+ s → string concatenation, in
-                            // the text's own buffer when nothing else holds it.
-                            // Cloning it here meant something always did, and
-                            // every append copied the whole text (ZYVM-035).
-                            match val {
-                                Value::String(r) => {
-                                    let mut buf = std::mem::replace(s, ZyStr::new(String::new())).try_into_string();
-                                    buf.push_str(r.as_str());
-                                    *s = ZyStr::new(buf);
-                                }
-                                Value::Char(c) => {
-                                    let mut buf = std::mem::replace(s, ZyStr::new(String::new())).try_into_string();
-                                    buf.push(c);
-                                    *s = ZyStr::new(buf);
-                                }
-                                // Strict (D2 revoked, 2026-09-20): a string is
-                                // made of characters, so `$+` takes a Char or a
-                                // String and nothing else. Writing whatever
-                                // `Display` produced turned `"ab"$+ 5` into
-                                // `ab5` — the juxtaposition of the language
-                                // smuggled in through an append, which the
-                                // tree-walker has always refused.
-                                other => raise!(VmError::TypeMsg(format!(
-                                    "$+ on string requires char or string element, got {}",
-                                    other.type_label()
-                                ))),
-                            }
+                    match (unsafe { self.value_stack.get_unchecked_mut(base + arr_reg as usize) }, &val) {
+                        (Value::Array(rc_arr), _) => zymbol_common::count::make_mut(rc_arr).push(val),
+                        (Value::Tuple(rc_tup), _) => zymbol_common::count::make_mut(rc_tup).push(val),
+                        // $+ on string: d $+ s → string concatenation, in the
+                        // text's own buffer when nothing else holds it. Cloning
+                        // it here meant something always did, and every append
+                        // copied the whole text (ZYVM-035).
+                        (Value::String(s), Value::String(r)) => s.push_str(r.as_str()),
+                        (Value::String(s), Value::Char(c)) => s.push_str(c.encode_utf8(&mut [0u8; 4])),
+                        (other, val) => {
+                            let refusal = append_refusal(other, val);
+                            raise!(refusal.expect("what takes an append is above"));
                         }
-                        // A dictionary is addressed by key, so an append has no
-                        // name to give what it adds. Worded as the tree-walker
-                        // words it rather than as a generic "unsupported".
-                        Value::NamedTuple(_) => raise!(VmError::TypeMsg(
-                            "$+ is not supported on named tuples — no field name available".to_string())),
-                        other => raise!(VmError::TypeMsg(format!("cannot append to {} - only arrays, tuples, and strings support $+", other.type_label()))),
                     }
                 }
                 &Instruction::ArrayGet(dst, arr_reg, idx_reg) => {
@@ -2921,6 +2908,7 @@ impl<W: Write> VM<W> {
                     ) {
                         raise!(e);
                     }
+                    self.detached_at = None;
                 }
                 // A path of one step (2026-10-17): `DeepSet` and
                 // `DeepSetInPlace` word for word, with the step borrowed as a
@@ -2933,6 +2921,7 @@ impl<W: Write> VM<W> {
                     ) {
                         raise!(e);
                     }
+                    self.detached_at = None;
                 }
                 &Instruction::SetOneInPlace(dst, step_reg, val_reg, name_idx) => {
                     let val = rreg!(val_reg).clone();
@@ -2946,6 +2935,7 @@ impl<W: Write> VM<W> {
                     ) {
                         raise!(e);
                     }
+                    self.detached_at = None;
                 }
                 &Instruction::IterPairs(dst, src) => {
                     let val = match &self.value_stack[base + src as usize] {
@@ -2986,6 +2976,7 @@ impl<W: Write> VM<W> {
                     ) {
                         raise!(e);
                     }
+                    self.detached_at = None;
                 }
                 &Instruction::ArraySet(arr_reg, idx_reg, val_reg) => {
                     let val = rreg!(val_reg).clone();
@@ -3075,7 +3066,7 @@ impl<W: Write> VM<W> {
                     let len = match &self.value_stack[base + arr_reg as usize] {
                         Value::Array(a) => a.len(),
                         Value::Tuple(t) => t.len(),
-                        Value::String(s) => s.chars().count(),
+                        Value::String(s) => s.char_len(),
                         Value::NamedTuple(rc_fields) => {
                             let first = rc_fields.first().map(|(k, _)| k.clone());
                             raise!(VmError::TypeMsg(dict_not_positional("d$-[n]", first.as_deref())));
@@ -3096,15 +3087,8 @@ impl<W: Write> VM<W> {
                     match &mut self.value_stack[base + arr_reg as usize] {
                         Value::Array(rc_arr) => { zymbol_common::count::make_mut(rc_arr).remove(i); }
                         Value::Tuple(rc_tup) => { zymbol_common::count::make_mut(rc_tup).remove(i); }
-                        slot => {
-                            // A string, by the check above.
-                            let mut chars: Vec<char> = match &*slot {
-                                Value::String(st) => st.chars().collect(),
-                                _ => Vec::new(),
-                            };
-                            chars.remove(i);
-                            *slot = Value::String(ZyStr::new(chars.iter().collect()));
-                        }
+                        Value::String(st) => st.remove_chars(i, i + 1),
+                        _ => unreachable!("refused above"),
                     }
                 }
 
@@ -3222,22 +3206,18 @@ impl<W: Write> VM<W> {
                             }
                             zymbol_common::count::make_mut(rc_tup).insert(i, val);
                         }
-                        slot @ Value::String(_) => {
-                            let mut chars: Vec<char> = match &*slot {
-                                Value::String(st) => st.chars().collect(),
-                                _ => Vec::new(),
-                            };
-                            if i > chars.len() {
-                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for string of length {}", idx, chars.len())));
+                        // Where it is, as the array: it went through a list of
+                        // every character, and a text put in one character at a
+                        // time cost its own length for each of them too.
+                        Value::String(st) => {
+                            if i > st.char_len() {
+                                raise!(VmError::IndexMsg(format!("$+[{}] index out of bounds for string of length {}", idx, st.char_len())));
                             }
                             match val {
-                                Value::Char(c) => { chars.insert(i, c); }
-                                Value::String(ref ins) => {
-                                    for (j, c) in ins.chars().enumerate() { chars.insert(i + j, c); }
-                                }
+                                Value::Char(c) => st.insert_str(i, c.encode_utf8(&mut [0u8; 4])),
+                                Value::String(ref ins) => st.insert_str(i, ins.as_str()),
                                 _ => raise!(VmError::TypeMsg(format!("$+[i] on string requires char or string element, got {}", val.type_label()))),
                             }
-                            *slot = Value::String(ZyStr::new(chars.iter().collect()));
                         }
                         // Same reason as `$+`: a dictionary has no field name
                         // to give what is inserted.
@@ -5058,6 +5038,41 @@ impl<W: Write> VM<W> {
                     }
                 }
 
+                // `d.a$+ v` is `d = d.a$~ (d.a$+ v)`: the element was read into
+                // `elem` and is about to be edited there. If its place still
+                // holds that same value and nothing else shares the way to it,
+                // the place lets go of it, as `DetachGlobal` does with a slot:
+                // `elem` is its only owner and the edit writes in place. If not,
+                // nothing happens here and the edit works on a copy.
+                &Instruction::DetachAt(root, step, elem, deep) => {
+                    let path = match (deep, rreg!(step)) {
+                        (true, Value::Array(p)) => p.clone(),
+                        (_, one) => Rc::new(Items::from(vec![one.clone()])),
+                    };
+                    let (root, elem) = (base + root as usize, base + elem as usize);
+                    // The two are different registers: `elem` is a temporary.
+                    let edited = self.value_stack[elem].clone();
+                    if let Some(place) = place_in(&mut self.value_stack[root], &path) {
+                        let same = match (&*place, &edited) {
+                            (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+                            (Value::Tuple(a), Value::Tuple(b)) => Rc::ptr_eq(a, b),
+                            (Value::NamedTuple(a), Value::NamedTuple(b)) => Rc::ptr_eq(a, b),
+                            (Value::String(a), Value::String(b)) => a.shares_buffer(b),
+                            _ => false,
+                        };
+                        if same {
+                            *place = Value::Unit;
+                            self.detached_at = Some((root, path, elem));
+                        }
+                    }
+                }
+
+                &Instruction::AssertAppend(reg, element) => {
+                    if let Some(e) = append_refusal(rreg!(reg), rreg!(element)) {
+                        raise!(e);
+                    }
+                }
+
                 &Instruction::DestroyGlobal(gvar_idx, name_idx) => {
                     let name = self.string_rcs[name_idx as usize].to_string();
                     if self.destroyed_globals.contains_key(&gvar_idx) {
@@ -5714,10 +5729,8 @@ fn remove_run_in(slot: &mut Value, lo: usize, hi: usize) -> Result<(), VmError> 
             Err(VmError::TypeMsg(dict_not_positional("d$-[a..b]", first.as_deref())))
         }
         Value::String(st) => {
-            let mut chars: Vec<char> = st.chars().collect();
-            if lo <= hi && hi <= chars.len() && lo < hi {
-                chars.drain(lo..hi);
-                *slot = Value::String(ZyStr::new(chars.iter().collect()));
+            if lo < hi && hi <= st.char_len() {
+                st.remove_chars(lo, hi);
             }
             Ok(())
         }
@@ -5777,6 +5790,54 @@ fn missing_key_msg(key: &str, available: &[String]) -> String {
 /// integer`) and a longer path after the step (`a navigation step is a
 /// position (Int) or a dictionary key (String)`), and the two are not the same
 /// sentence (step 4.3).
+/// Why `base$+ element` is refused, if it is.
+fn append_refusal(base: &Value, element: &Value) -> Option<VmError> {
+    Some(match (base, element) {
+        (Value::Array(_) | Value::Tuple(_), _) => return None,
+        (Value::String(_), Value::String(_) | Value::Char(_)) => return None,
+        // Strict (D2 revoked, 2026-09-20): a string is made of characters, so
+        // `$+` takes a Char or a String and nothing else. Writing whatever
+        // `Display` produced turned `"ab"$+ 5` into `ab5` — the juxtaposition
+        // of the language smuggled in through an append, which the tree-walker
+        // has always refused.
+        (Value::String(_), other) => VmError::TypeMsg(format!(
+            "$+ on string requires char or string element, got {}",
+            other.type_label()
+        )),
+        // A dictionary is addressed by key, so an append has no name to give
+        // what it adds. Worded as the tree-walker words it rather than as a
+        // generic "unsupported".
+        (Value::NamedTuple(_), _) => VmError::TypeMsg(
+            "$+ is not supported on named tuples — no field name available".to_string()),
+        (other, _) => VmError::TypeMsg(format!(
+            "cannot append to {} - only arrays, tuples, and strings support $+", other.type_label())),
+    })
+}
+
+/// The place `path` leads to inside `col`, when nothing but `col` holds any
+/// collection on the way: writing there is then seen by nobody else, and copies
+/// nothing. `None` otherwise, and for a path that leads nowhere.
+fn place_in<'a>(col: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> {
+    let Some((step, rest)) = path.split_first() else { return Some(col) };
+    let at = |len: usize| match step {
+        Value::Int(n) if *n > 0 => usize::try_from(*n - 1).ok(),
+        Value::Int(n) => usize::try_from(i64::try_from(len).ok()?.checked_add(*n)?).ok().filter(|_| *n < 0),
+        _ => None,
+    };
+    let inner = match col {
+        Value::Array(rc) | Value::Tuple(rc) => {
+            let i = at(rc.len())?;
+            Rc::get_mut(rc)?.get_mut(i)?
+        }
+        Value::NamedTuple(rc) => match step {
+            Value::String(name) => Rc::get_mut(rc)?.get_mut(name.as_str())?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    place_in(inner, rest)
+}
+
 fn vm_deep_set_in(col: &mut Value, path: &[Value], new_val: Value, single: bool) -> Result<(), VmError> {
     let Some((step, rest)) = path.split_first() else {
         *col = new_val;

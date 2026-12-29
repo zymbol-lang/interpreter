@@ -537,6 +537,19 @@ pub enum Instruction {
     /// the first leaves: it is the cause (D-07). `TryCause(cleanup, save, guard)`.
     TryCause(Reg, Reg, Reg),
 
+    // ── Editing an element of a collection, appended ─────────────────────
+    /// Just before an edit of the element at `step` of the collection in `root`,
+    /// read into `elem`: if its place still holds that same value, the place
+    /// lets go of it, so `elem` is its only owner and the edit writes in place.
+    /// `deep` says that `step` holds the whole path as an array. The `SetOne` or
+    /// `DeepSet` that follows ends the detachment, and the VM puts the element
+    /// back if the edit fails: `DetachAt(root, step, elem, deep)`.
+    DetachAt(Reg, Reg, Reg, bool),
+    /// Of several appends in one statement, `s$+ a$+ b`: refuse what
+    /// `ArrayPush` would, in its words, and append nothing. All of them are
+    /// asked before the first is done: `AssertAppend(receiver, element)`.
+    AssertAppend(Reg, Reg),
+
     // ── Halt ─────────────────────────────────────────────────────────────
     Halt,
 }

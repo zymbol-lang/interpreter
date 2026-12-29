@@ -124,6 +124,23 @@ and `web/tests/test_vm_size.mjs` fails before the limit.
 - **Two needed no code**: typed input was there since v0.0.7 (D-26), and the names of colors stay with the programs (D-25).
 - **Found on the way**: GUIDE and the web's manuals said that color `0` is the terminal's own. It is black in the four engines.
 
+### Nothing copies a whole collection on every turn (2026-12-29)
+
+A load test of `std/web` with files in pieces (`zyquality/load/`) spent its time copying, and the author asked for an express
+review of what costs the square of its size. `zyquality/cost/sweep.py` writes the product, 941 programs in four engines.
+
+- **An edit is done where the collection is when nothing else holds it**, so every defect was a holder nobody needed. An
+  element being edited was held by its place too: `DetachAt` makes the place let go first, and a refused edit puts it back.
+  What an instruction read was held by its register: the result is now written over it (`dst_over`), which costs no
+  instruction, and what is left is let go of by `let_go_of_operands` (ZYVM-036, ZYVM-038).
+- **`a$+ x$+ y`** evaluates and checks each element in order (`AssertAppend`) and then adds them all (GLB-182).
+- **In `zymbol.js`**, which has no counts, an element carries the collection that holds it (`by`); the mark is worth nothing
+  unless every level above is held once too (ZYJS-083).
+- **What stays, and why**, is `KNOWN` in the sweep: `x = f(x, v)` and an accumulator of `$<` are copies the value model asks
+  for, as Python's `x + [v]` is; the front of an array is a memmove; `x#?` of an array looks at every element. **GLB-183 is
+  open**: removing a key of a dictionary moves the ones after it.
+- **The suite `complexity`** asks it on every run of the gate, by exact counts, in twenty seconds.
+
 ## What is measured
 
 **The cost of the 64-bit integer in the browser** (2026-12-25; CPU time, the previous engine and the new one in turn, the
