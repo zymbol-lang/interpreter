@@ -23,7 +23,7 @@ impl Parser {
         let start_span = collection.span();
         self.advance(); // consume $??
 
-        let value = self.parse_postfix()?; // Parse the value to search for
+        let value = self.parse_postfix_structural()?; // The value to search for, as in `$-`
         let span = start_span.to(&value.span());
 
         Ok(Expr::CollectionFindAll(CollectionFindAllExpr::new(
@@ -130,7 +130,7 @@ impl Parser {
         use zymbol_ast::StringRepeatExpr;
         let start_span = string.span();
         self.advance(); // consume $*
-        let count = self.parse_postfix()?;
+        let count = self.parse_postfix_structural()?; // as in `$-`
         let span = start_span.to(&count.span());
         Ok(Expr::StringRepeat(StringRepeatExpr::new(Box::new(string), Box::new(count), span)))
     }
@@ -141,7 +141,7 @@ impl Parser {
         let start_span = string.span();
         self.advance(); // consume $/
 
-        let delimiter = self.parse_postfix()?;
+        let delimiter = self.parse_postfix_structural()?; // as in `$-`: `s$/ ","$#` counts the pieces
         let span = start_span.to(&delimiter.span());
 
         Ok(Expr::StringSplit(StringSplitExpr::new(

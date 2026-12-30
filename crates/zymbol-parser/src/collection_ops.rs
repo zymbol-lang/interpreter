@@ -261,7 +261,7 @@ impl Parser {
         let start_span = collection.span();
         self.advance(); // consume $?
 
-        let element = self.parse_postfix()?; // Parse the element to search
+        let element = self.parse_postfix_structural()?; // The element to search, as in `$-`
         let span = start_span.to(&element.span());
 
         Ok(Expr::CollectionContains(CollectionContainsExpr::new(

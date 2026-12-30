@@ -135,7 +135,7 @@ must stay clean).
 arr = [1, 2, 3]$+ 4$+ 5$+ 6    // ✅ → [1, 2, 3, 4, 5, 6]
 ```
 
-The argument to `$+` — and since v0.0.13 to `$-` and `$--`, so `arr$- 1$- 2` takes out two — is parsed at structural postfix level (index, call, member access) but stops before the next `$` operator, enabling the chain. If the argument itself needs a collection op, wrap it in parentheses:
+The argument to `$+` — and since v0.0.13 to `$-`, `$--`, `$?`, `$??`, `$/` and `$*`, so `arr$- 1$- 2` takes out two and `s$/ ","$#` counts the pieces — is parsed at structural postfix level (index, call, member access) but stops before the next `$` operator, enabling the chain. If the argument itself needs a collection op, wrap it in parentheses:
 
 ```zymbol
 arr = base$+ (other$#)$+ 0    // appends length of other, then 0

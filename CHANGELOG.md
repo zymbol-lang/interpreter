@@ -56,6 +56,9 @@ should miss are refused: a `_name` read in a block inside its own, also when an 
 - **`$-` and `$--` chain, as `$+` does**: `a$- 1$- 2` takes out a 1 and a 2, and `a$- 1$#` counts what
   is left. The value took the next `$` with it, which was an error when it ran, or was silent:
   `a$- 1#?` took out nothing (GLB-207).
+- **So do `$?`, `$??`, `$/` and `$*`**: `s$/ ","$#` counts the pieces and `"ab"$* 2$- "a"` works on the
+  repeated text, with no parentheses. A value with a `$` of its own is now written in them:
+  `"="$* (title$#)` (GLB-207).
 - **A function has its own `_x`**, also when the file has another, and may take it as a parameter:
   the Rust engines refused `f(_x) { <~ _x }` in any program (GLB-208).
 - **In a `:>`, what was already leaving leaves**: an error, a return or a jump written in it no

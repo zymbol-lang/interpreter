@@ -175,7 +175,7 @@ grammar or a premise said which one was right.
 - **`exec` pays for what its cold arms need.** Three checks more in slices and removals made `fib_rec` 10 % slower with the
   same steps; those arms are functions now (`slice_of`, `run_to_remove`), and it is as fast as before them.
 - **Three rules the four had wrong together** were decided by the author on the same day: a function owns its `_x` (GLB-208),
-  does not call a lambda the file holds (GLB-209), and `$-` chains as `$+` does (GLB-207). Of the 4,057 programs of the
+  does not call a lambda the file holds (GLB-209), and `$-` chains as `$+` does (GLB-207), with `$?`, `$??`, `$/` and `$*` since 2026-12-30. Of the 4,057 programs of the
   workspace two changed, both tests of the old behaviour.
 - **What this does not promise**: what the four get wrong together. `ZyDDT` is for that.
 

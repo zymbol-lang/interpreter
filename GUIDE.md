@@ -3157,8 +3157,9 @@ i = 3
 > ```zymbol
 > arr = arr$+ 5$+ 6$+ 7    // ✅ chains left-to-right → [1,2,3,5,6,7]
 > ```
-> So can `$-` and `$--`: `arr$- 5$- 6` takes out a 5 and then a 6. The value ends at the
-> next `$`; one that needs a `$` of its own goes in parentheses, `arr$- (b$#)`.
+> So can `$-`, `$--`, `$?`, `$??`, `$/` and `$*`: `arr$- 5$- 6` takes out a 5 and then a 6,
+> and `"a,b,c"$/ ","$#` is 3. The value ends at the next `$`; one that needs a `$` of its
+> own goes in parentheses, `arr$- (b$#)`.
 
 ### Sort
 
