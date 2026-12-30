@@ -19,9 +19,12 @@ type ScopeId = usize;
 #[derive(Debug, Clone)]
 struct ScopeNode {
     parent: Option<ScopeId>,
-    /// Underscore variables declared in THIS scope (name -> declaration span)
-    underscore_vars: HashMap<String, Span>,
+    /// Underscore variables declared in THIS scope (name -> declaration span,
+    /// and whether it is a constant)
+    underscore_vars: HashMap<String, (Span, bool)>,
     children: Vec<ScopeId>,
+    /// A function's: a `_name` written inside is not the file's.
+    function: bool,
 }
 
 impl ScopeNode {
@@ -30,6 +33,7 @@ impl ScopeNode {
             parent,
             underscore_vars: HashMap::new(),
             children: Vec::new(),
+            function: false,
         }
     }
 }
@@ -66,6 +70,11 @@ impl ScopeTree {
         new_id
     }
 
+    /// The current scope is a function's, whose writes of a `_name` stay in it.
+    fn mark_function(&mut self, function: bool) {
+        self.scopes[self.current].function = function;
+    }
+
     /// Exit current scope (return to parent)
     fn exit_scope(&mut self) {
         if let Some(parent_id) = self.scopes[self.current].parent {
@@ -74,13 +83,16 @@ impl ScopeTree {
     }
 
     /// Declare an underscore variable in current scope
-    fn declare_underscore_var(&mut self, name: String, span: Span) {
-        self.scopes[self.current].underscore_vars.insert(name, span);
+    fn declare_underscore_var(&mut self, name: String, span: Span, is_const: bool) {
+        self.scopes[self.current].underscore_vars.insert(name, (span, is_const));
     }
 
     /// Check if an underscore variable can be accessed from current scope
     /// Returns Ok(()) if valid, Err(Diagnostic) if invalid
-    fn validate_underscore_access(&self, name: &str, usage_span: &Span) -> Result<(), Diagnostic> {
+    ///
+    /// A `write` may be a function's first of a name the file has too, and then
+    /// the name is the function's own (`declared_around`).
+    fn validate_underscore_access(&self, name: &str, usage_span: &Span, write: bool) -> Result<(), Diagnostic> {
         // Check if this _variable is declared in the CURRENT scope
         if self.scopes[self.current].underscore_vars.contains_key(name) {
             return Ok(()); // Valid - accessing in declaration scope
@@ -89,7 +101,7 @@ impl ScopeTree {
         // The nearest block around this one that declares it. The FIRST one in the
         // file was asked instead, so a `_x` in an earlier block that had nothing
         // to do with this one turned the rule off for the name (GLB-204).
-        if let Some(decl_span) = self.declared_around(name) {
+        if let Some(decl_span) = self.declared_around(name, write) {
             return Err(Diagnostic::error(format!(
                 "cannot access underscore variable '{}' from inner scope",
                 name
@@ -126,18 +138,27 @@ impl ScopeTree {
         Ok(())
     }
 
-    /// Whether this block, or one around it, declares this _variable.
+    /// Whether a write to this _variable is one to a variable that this block,
+    /// or one around it, declares.
     fn in_view(&self, name: &str) -> bool {
-        self.scopes[self.current].underscore_vars.contains_key(name) || self.declared_around(name).is_some()
+        self.scopes[self.current].underscore_vars.contains_key(name) || self.declared_around(name, true).is_some()
     }
 
     /// Where the nearest block around the current one declares this _variable.
-    fn declared_around(&self, name: &str) -> Option<&Span> {
+    ///
+    /// A function is a strong environment (MEM-6): what a `write` in it names is
+    /// its own, with or without the `_`, whatever the file calls its variables
+    /// (MEM-2, decided 2026-12-29). A read still finds the file's, and is told
+    /// that it is out of reach. A constant is the exception, as without the `_`:
+    /// it is global (MEM-1), and a write to it is refused.
+    fn declared_around(&self, name: &str, write: bool) -> Option<&Span> {
         let mut scope = &self.scopes[self.current];
+        let mut left_function = false;
         while let Some(parent) = scope.parent {
+            left_function |= scope.function;
             scope = &self.scopes[parent];
-            if let Some(span) = scope.underscore_vars.get(name) {
-                return Some(span);
+            if let Some((span, is_const)) = scope.underscore_vars.get(name) {
+                return (*is_const || !(write && left_function)).then_some(span);
             }
         }
         None
@@ -240,6 +261,8 @@ pub struct VariableAnalyzer {
     /// The hot names a loop declared before its body, and no statement read so
     /// far has written.
     unwritten: HashSet<String>,
+    /// The name a `°` brings into being in the statement being read.
+    born: Option<String>,
     /// The names read where no variable of the name is in sight. The type
     /// checker reports each as undefined, and the same name is not reported as
     /// unused beside it: `r = r + 1` is one mistake.
@@ -273,6 +296,7 @@ impl VariableAnalyzer {
             current_scope_vars: vec![HashSet::new()],
             homes: vec![0],
             unwritten: HashSet::new(),
+            born: None,
             unknown: HashSet::new(),
             functions: HashSet::new(),
             clashes: HashSet::new(),
@@ -356,7 +380,7 @@ impl VariableAnalyzer {
     fn declare_variable(&mut self, name: String, span: Span, is_const: bool) {
         // Underscore variables: register in scope tree for strict scoping
         if name.starts_with('_') {
-            self.scope_tree.declare_underscore_var(name.clone(), span);
+            self.scope_tree.declare_underscore_var(name.clone(), span, is_const);
             // Still track for unused variable warnings (but won't generate them)
             let info = VariableInfo::new(name.clone(), span, is_const, self.scope_depth);
             self.variables.insert(name.clone(), info);
@@ -378,6 +402,9 @@ impl VariableAnalyzer {
     }
 
     /// Record a variable usage (read)
+    ///
+    /// In the statement that marks a name for the first time — `_x° += i` — the
+    /// name is the one being born, and not another of the name around it.
     fn use_variable(&mut self, name: &str, span: Span) {
         // Skip underscore placeholders (but not _variables)
         if name == "_" {
@@ -386,7 +413,7 @@ impl VariableAnalyzer {
 
         // Validate underscore variable access
         if name.starts_with('_') {
-            if let Err(diagnostic) = self.scope_tree.validate_underscore_access(name, &span) {
+            if let Err(diagnostic) = self.scope_tree.validate_underscore_access(name, &span, self.born.as_deref() == Some(name)) {
                 self.semantic_errors.push(diagnostic);
                 return; // Don't track usage if invalid
             }
@@ -410,7 +437,7 @@ impl VariableAnalyzer {
     fn assign_variable(&mut self, name: &str, span: Span) {
         // Validate underscore variable access
         if name.starts_with('_') {
-            if let Err(diagnostic) = self.scope_tree.validate_underscore_access(name, &span) {
+            if let Err(diagnostic) = self.scope_tree.validate_underscore_access(name, &span, true) {
                 self.semantic_errors.push(diagnostic);
                 return; // Don't track assignment if invalid
             }
@@ -442,8 +469,8 @@ impl VariableAnalyzer {
     }
 
     /// Whether a write to `name` inside a function reaches what the file
-    /// declares: a module's state (MEM-4), or a constant or a `_name`, which are
-    /// refused elsewhere and are not a new variable of the function.
+    /// declares: a module's state (MEM-4), or a constant or a module's `_name`,
+    /// which are refused elsewhere and are not a new variable of the function.
     fn reaches_outside(&self, name: &str) -> bool {
         let Some(outside) = &self.outside else {
             return false;
@@ -451,9 +478,8 @@ impl VariableAnalyzer {
         let Some(info) = outside.variables.get(name) else {
             return false;
         };
-        name.starts_with('_')
-            || ((self.is_module || info.is_const)
-                && outside.scope_vars.iter().any(|scope| scope.contains(name)))
+        (self.is_module || info.is_const)
+            && (name.starts_with('_') || outside.scope_vars.iter().any(|scope| scope.contains(name)))
     }
 
     /// Set the file's names aside: what follows is a function's.
@@ -464,6 +490,10 @@ impl VariableAnalyzer {
             homes: std::mem::replace(&mut self.homes, vec![0]),
         });
         self.enter_scope();
+        // Not in a module: there a write to a plain name is one to its state
+        // (MEM-4), so a `_name` of its own beside the module's would be a write
+        // that is lost without a word. It stays refused.
+        self.scope_tree.mark_function(!self.is_module);
     }
 
     /// Put the file's names back; the function's are done, and reported at the end.
@@ -549,7 +579,9 @@ impl VariableAnalyzer {
                 let read_before = self.variables.get(&assignment.name).map(|v| v.usage_spans.len());
                 // First analyze the value expression (to track variable usage)
                 let unknown = first_use && self.unknown.contains(&assignment.name);
+                self.born = first_use.then(|| assignment.name.clone());
                 self.analyze_expr(&assignment.value);
+                self.born = None;
                 if first_use {
                     if !unknown {
                         self.unknown.remove(&assignment.name);
@@ -728,8 +760,11 @@ impl VariableAnalyzer {
                     self.use_variable(&param_name, param.span);
                 }
 
-                // Analyze function body
-                self.analyze_block(&func.body);
+                // The body is the scope of the parameters, not a block inside it:
+                // `f(_x) { <~ _x }` reads its own name.
+                for statement in &func.body.statements {
+                    self.analyze_statement(statement);
+                }
 
                 self.exit_function();
             }
@@ -964,8 +999,11 @@ impl VariableAnalyzer {
                     zymbol_ast::LambdaBody::Expr(expr) => {
                         self.analyze_expr(expr);
                     }
+                    // In the scope of the parameters, as a function's body is.
                     zymbol_ast::LambdaBody::Block(block) => {
-                        self.analyze_block(block);
+                        for statement in &block.statements {
+                            self.analyze_statement(statement);
+                        }
                     }
                 }
 

@@ -30,7 +30,7 @@ retired on 2026-08-17; it appears in this document only as history.
 2. **`>>` never adds a newline.** End with `¶` (or `\\`). `>> ¶` = blank line.
 3. **Juxtaposition concatenates in `>>`; `+` does not.** `>> "n=" n ¶`. `"a" + b` is a type error.
 4. **Unary minus loses to juxtaposition:** `>> "x=" -n ¶` parses as subtraction → error. Write `(-n)`.
-5. **A named function sees only its parameters.** Reading a file-level name inside it is a static error (`'x' is read from outside this function`); pass it in. Constants (`:=`) are global by definition. A lambda reads the scope it is written in and writes only the names it declares.
+5. **A named function sees only its parameters.** Reading a file-level name inside it is a static error (`'x' is read from outside this function`); pass it in. That includes calling a lambda the file holds. Constants (`:=`) are global by definition. A lambda reads the scope it is written in and writes only the names it declares.
 6. **`??` is pattern matching, never a boolean chain.** An arm is *operator + value* (`< 0 =>`, `90..100 =>`), subject implicit. Booleans go through `?` / `_?` / `_`.
 7. **Booleans are `#1` / `#0`. There is no null.** Absence is `##_` (Unit).
 8. **`==` never coerces; ordering does.** `"5" == 5` → `#0`, but `"5" > 4` → `#1` (numeric text in any of 69 digit scripts).

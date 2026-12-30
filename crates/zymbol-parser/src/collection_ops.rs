@@ -96,11 +96,14 @@ impl Parser {
 
     /// Parse collection remove value: collection$- value
     /// Removes the first occurrence of value (by value, not by index)
+    ///
+    /// The value is read as the element of `$+` is, up to the next `$`: `a$- 1$- 2`
+    /// takes out two, and was `a$- (1$- 2)` until 2026-12-29.
     pub(crate) fn parse_collection_remove(&mut self, collection: Expr) -> Result<Expr, Diagnostic> {
         let start_span = collection.span();
         self.advance(); // consume $-
 
-        let value = self.parse_postfix()?;
+        let value = self.parse_postfix_structural()?;
         let span = start_span.to(&value.span());
 
         Ok(Expr::CollectionRemoveValue(CollectionRemoveValueExpr::new(
@@ -125,7 +128,7 @@ impl Parser {
                 .with_help("v0.0.2: s$--[0:6] → s$-[0..6]"));
         }
 
-        let value = self.parse_postfix()?;
+        let value = self.parse_postfix_structural()?; // as in `$-`
         let span = start_span.to(&value.span());
 
         Ok(Expr::CollectionRemoveAll(CollectionRemoveAllExpr::new(

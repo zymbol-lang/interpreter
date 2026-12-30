@@ -13,7 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/) (pre-1.0 series)
 integer division; `#.N` and `#!N` read the digits as written; an error in `:>` no longer replaces
 the one already leaving; a sum past ±(2⁵³ − 1) is an Int and no longer a `##Range`; an output argument is
 marked `<~` also when the function comes through a layer that re-exports it; and four forms nobody
-should miss are refused: a `_name` read in a block inside its own, also when an earlier block used the name; `[, b] = t`, `:! ## Index` written apart, and a name that does not exist inside
+should miss are refused: a `_name` read in a block inside its own, also when an earlier block used the name; a function that calls a lambda held in a variable of the file; `[, b] = t`, `:! ## Index` written apart, and a name that does not exist inside
 `s $/ name` or an argument of `|>`, which failed only when the line ran.
 `IMPL_V0013.md` has the table with the form that replaces each one.
 
@@ -51,6 +51,13 @@ should miss are refused: a `_name` read in a block inside its own, also when an 
   `3`. The checker names `/!` when the result reaches an index, a range or a count (D-01).
 - **`#.N|x|` rounds the digits as written**, a half away from zero: `#.2|1.005|` is `1.01`. `#^.N`
   rounds the same way, and `#!N` cuts the same digits: `#!2|0.29|` is `0.29` (D-06, D-08, D-09).
+- **A function does not call a lambda held in a variable of the file**: it takes it as a parameter.
+  `xs$> double` and `v |> double` were refused inside a function, and `double(v)` ran (GLB-209).
+- **`$-` and `$--` chain, as `$+` does**: `a$- 1$- 2` takes out a 1 and a 2, and `a$- 1$#` counts what
+  is left. The value took the next `$` with it, which was an error when it ran, or was silent:
+  `a$- 1#?` took out nothing (GLB-207).
+- **A function has its own `_x`**, also when the file has another, and may take it as a parameter:
+  the Rust engines refused `f(_x) { <~ _x }` in any program (GLB-208).
 - **In a `:>`, what was already leaving leaves**: an error, a return or a jump written in it no
   longer replaces the first one (D-07, D-10).
 
@@ -144,6 +151,8 @@ should miss are refused: a `_name` read in a block inside its own, also when an 
 - In the browser, a lambda called where it is written was only called inside `>>`: `r = (b -> b + 1)(5)`
   gave the text `<lambd/1>5` (ZYJS-082). And a function could not name an iterator like a variable of
   the file (ZYJS-081).
+- In the browser, the calls between the functions of a module are checked before anything runs, as in a script
+  (ZYJS-105), and a function that reads or writes the module's `_x` is refused, where the write was lost (ZYJS-104).
 
 ## [0.0.12] — 2026-12-24
 

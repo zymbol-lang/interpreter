@@ -910,8 +910,11 @@ Print at a specific terminal position. Cursor is moved but not restored after pr
 
 // Sparse form — omit any slot with a comma
 >>~ (,,, 196) > "red text"             // fg=196, no cursor move
->>~ (1,, 1) > "bold at row 1"          // bold, column stays unchanged
+>>~ (,, 1) > "bold"                    // bold, no cursor move
 ```
+
+The cursor moves only when both the row and the column are given. With one of them alone,
+`>>~ (1,, 1) > "bold"`, it stays where it was.
 
 Variable-based position (tuple variable):
 
@@ -1325,6 +1328,10 @@ args = ""
 
 The `_` prefix is intended for short-lived temporaries that must not leak outside their
 block. The compiler enforces this at the semantic analysis phase.
+
+A function's body is not a block inside the file: it is a space of its own, and may use a
+`_name` that the file uses too ([§9](#function-scope)). A module's `_name` is out of reach of the
+module's functions, for reading and for writing; its state takes a plain name.
 
 ### Explicit Lifetime End
 
@@ -2637,6 +2644,29 @@ x = 5
 
 The caller's `x` never moved: `n~` gave the body a copy to work on.
 
+A name with `_` is no different. What a function writes to `_x`, or takes as a
+parameter `_x`, is its own, whether or not the file has an `_x` too:
+
+```zymbol
+_n = 1
+next(a) {
+    _n = a + 1
+    <~ _n
+}
+>> next(5) " " _n ¶     // → 6 1
+```
+
+And calling a lambda is reading the variable that holds it, so a function does not
+call one that the file holds. It takes it as a parameter:
+
+```zymbol
+double = (n -> n * 2)
+twice(f, n) { <~ f(f(n)) }
+>> twice(double, 3) ¶   // → 12
+```
+
+Until v0.0.13 `double(n)` ran inside a function, and `xs$> double` did not.
+
 > **Exception — constants pierce the isolation.** Top-level `:=` constants are
 > globally scoped by design: they are readable (never writable) inside any
 > function, at any call depth. See "Constant Scope" in section 4.
@@ -2967,8 +2997,8 @@ that variable does not reach it.
 
 **Module state is the other thing.** A module's functions *share* its variables
 and their writes persist — that is what module state is for, and it is the only
-shared mutable state the language has. A script's file variables are captured,
-not shared.
+shared mutable state the language has. A script's file variables are captured
+by its lambdas, not shared.
 
 ---
 
@@ -3127,6 +3157,8 @@ i = 3
 > ```zymbol
 > arr = arr$+ 5$+ 6$+ 7    // ✅ chains left-to-right → [1,2,3,5,6,7]
 > ```
+> So can `$-` and `$--`: `arr$- 5$- 6` takes out a 5 and then a 6. The value ends at the
+> next `$`; one that needs a `$` of its own goes in parentheses, `arr$- (b$#)`.
 
 ### Sort
 

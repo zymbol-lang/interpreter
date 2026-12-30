@@ -1178,7 +1178,9 @@ impl TypeChecker {
     }
 
     fn check_reach_out_of_scope(&mut self, name: &str, span: zymbol_span::Span) {
-        if !self.crosses_strong_boundary(name) {
+        // Of a `_name` the variable analysis has said it already: one mistake,
+        // one error.
+        if name.starts_with('_') || !self.crosses_strong_boundary(name) {
             return;
         }
         self.errors.push(
@@ -1294,7 +1296,7 @@ impl TypeChecker {
                     .with_span(span)
                     .with_help("a constant lives as long as the program; only a variable can be destroyed"));
         } else if self.env.lookup_var(name).is_some() {
-            if self.crosses_strong_boundary(name) {
+            if !name.starts_with('_') && self.crosses_strong_boundary(name) {
                 self.errors.push(
                     Diagnostic::error(format!(
                         "'{}' is destroyed from outside this function", name))
@@ -3419,8 +3421,18 @@ impl TypeChecker {
                     // Inside a function or a lambda a name of its own hides the
                     // function of the file (MEM-2): `g() { f = x -> x + 1  <~ f(2) }`
                     // calls the lambda, and was checked against `f(a, b)`.
-                    if self.env.var_depth(&ident.name).is_some() && !self.crosses_strong_boundary(&ident.name) {
-                        return ZymbolType::Any;
+                    if self.env.var_depth(&ident.name).is_some() {
+                        if !self.crosses_strong_boundary(&ident.name) {
+                            return ZymbolType::Any;
+                        }
+                        // Calling a lambda is reading the variable that holds it,
+                        // and one of the file is out of reach (MEM-2, decided
+                        // 2026-12-29): `xs$> dbl` and `a |> dbl` were refused
+                        // here and `dbl(a)` was not.
+                        if self.env.lookup_function(&ident.name).is_none() {
+                            self.check_reach_out_of_scope(&ident.name, ident.span);
+                            return ZymbolType::Any;
+                        }
                     }
                     self.check_output_arguments(&ident.name, &call.arguments);
                     let slots = self.output_slots.get(&ident.name).cloned();

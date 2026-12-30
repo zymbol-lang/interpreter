@@ -1123,6 +1123,12 @@ collection_postfix =
   ;
 
 (*
+  The value of  $+ ,  $+[i] ,  $-  and  $--  is a primary with its  [ ] ,  .  and  ( ) :
+  it ends at the next  $ .  So  a$- 1$- 2  is  (a$- 1)$- 2 , and a value that needs
+  a  $  of its own is written in parentheses:  a$- (b$#) .
+*)
+
+(*
   HOF callable: lambda expression  OR  bare identifier (function reference).
 *)
 hof_callable = lambda_expr | identifier ;
